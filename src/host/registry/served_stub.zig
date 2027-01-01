@@ -23,15 +23,16 @@ pub const Row = struct {
     structured: bool = true,
 };
 
-/// What a row shows: the entry's own record when a load decided it under the same key, else the prediction.
+/// As in `owner.begin`, a remembered decision needs both the key and the runtime to match.
+/// A new external draft can change the runtime alone.
 pub fn shown(remembered: *const owner.ServedContext, row: Row) owner.ServedContext {
-    if (remembered.key != 0 and remembered.key == row.key and remembered.state == .decided) return remembered.*;
+    if (remembered.key != 0 and remembered.key == row.key and remembered.runtime == row.record.runtime and remembered.state == .decided) return remembered.*;
     return row.record;
 }
 
 /// The prediction for the pack at `path` (`gguf`: the registry holds it as a GGUF its engines serve); null when
 /// nothing serves chat there.
-pub fn predict(io: std.Io, a: std.mem.Allocator, path: []const u8, gguf: bool, ov: *const model_settings.Override) ?Row {
+pub fn predict(io: std.Io, a: std.mem.Allocator, path: []const u8, gguf: bool, ov: *const model_settings.Override, takes_splash: bool) ?Row {
     const launch = owner.launchNow();
     var in: owner.Inputs = .{
         .model_ctx = ov.ctx_size orelse 0,
@@ -66,9 +67,7 @@ pub fn predict(io: std.Io, a: std.mem.Allocator, path: []const u8, gguf: bool, o
         const splash = served.table(.splash).?;
         const launch_cfg = @import("../http/server.zig").launch();
         var v: abi.Verdict = .{};
-        const pick = served.splashPick(io, a, path, "", served.launchSplashAsk(path, ov));
-        if (pick == .takes) {
-            a.free(pick.takes.draft);
+        if (takes_splash) {
             in.runtime = .outside;
             in.runtime_limit = engineAnswer(splash, path, owner.decide(in).manualTokens());
             structured = false;
@@ -103,10 +102,12 @@ const Cache = struct {
 
 var shared: Cache = .{};
 
-/// What a prediction reads, as one number: the pack dir's entries, the settings file and the launch flags.
-fn fingerprint(io: std.Io, path: []const u8, gguf: bool, settings_key: u64) ?u64 {
+/// What a prediction reads, as one number: the pack dir's entries, the settings, the launch flags and the Splash pick.
+fn fingerprint(io: std.Io, path: []const u8, gguf: bool, settings_key: u64, takes_splash: bool) ?u64 {
     var h = std.hash.Wyhash.init(@intFromBool(gguf));
     h.update(std.mem.asBytes(&settings_key));
+    // A draft in another model root can appear or disappear without touching the pack.
+    h.update(std.mem.asBytes(&takes_splash));
     if (stub_cache.stampOf(io, path)) |dir_stamp| h.update(std.mem.asBytes(&dir_stamp)) else {
         // A `.gguf` registered as a file.
         const st = std.Io.Dir.cwd().statFile(io, path, .{}) catch return null;
@@ -120,10 +121,10 @@ fn fingerprint(io: std.Io, path: []const u8, gguf: bool, settings_key: u64) ?u64
 /// Computes the prediction for `path` and keeps it, unless nothing it reads changed. Off the registry lock: it
 /// reads files and engine headers.
 /// `ov`: the model's settings entry, as the load will read it.
-pub fn refresh(io: std.Io, scratch: std.mem.Allocator, path: []const u8, gguf: bool, ov: *const model_settings.Override) void {
-    const fp = fingerprint(io, path, gguf, settingsKey(ov.*));
+pub fn refresh(io: std.Io, scratch: std.mem.Allocator, path: []const u8, gguf: bool, ov: *const model_settings.Override, takes_splash: bool) void {
+    const fp = fingerprint(io, path, gguf, settingsKey(ov.*), takes_splash);
     if (fp) |f| if (peek(io, path)) |kept| if (kept.fingerprint == f) return;
-    var row = predict(io, scratch, path, gguf, ov) orelse return;
+    var row = predict(io, scratch, path, gguf, ov, takes_splash) orelse return;
     row.fingerprint = fp orelse 0;
     shared.mutex.lockUncancelable(io);
     defer shared.mutex.unlock(io);
@@ -176,14 +177,14 @@ test "served stub: an unloaded pack shows its maximum, and one --ctx-size above 
     defer http.serverState().server_config.max_context_size = saved;
     http.serverState().server_config.max_context_size = 0;
     const none: model_settings.Override = .{};
-    const plain = predict(testing.io, testing.allocator, path, false, &none).?;
+    const plain = predict(testing.io, testing.allocator, path, false, &none, false).?;
     try testing.expectEqual(@as(?u32, 32768), plain.record.advertised());
     // One --ctx-size for every model: clamped here to this model's maximum, by name.
     http.serverState().server_config.max_context_size = 65_536;
-    const clamped = predict(testing.io, testing.allocator, path, false, &none).?;
+    const clamped = predict(testing.io, testing.allocator, path, false, &none, false).?;
     // A per-model ctx_size above it is refused before any load, by name.
     const too_big: model_settings.Override = .{ .ctx_size = 65_536 };
-    const refused = predict(testing.io, testing.allocator, path, false, &too_big).?;
+    const refused = predict(testing.io, testing.allocator, path, false, &too_big, false).?;
     try testing.expectEqual(owner.State.unservable, refused.record.state);
     try testing.expectEqual(@as(?u32, 32768), clamped.record.advertised());
     try testing.expectEqual(owner.Source.launch_flag_clamped, clamped.record.source);

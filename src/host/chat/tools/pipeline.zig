@@ -216,10 +216,7 @@ fn parseToolCallsForRequestOpts(
     const stripped = if (strip_muse_reasoning) try chat_mod.withoutMuseReasoning(allocator, text) else null;
     defer if (stripped) |t| allocator.free(t);
     const src = stripped orelse text;
-    var parsed_calls = if (strip_think)
-        try chat_mod.parseToolCalls(allocator, src)
-    else
-        try chat_mod.parseToolCallsFromContent(allocator, src);
+    var parsed_calls = try @import("parse.zig").parseToolCallsWithSchema(allocator, src, strip_think, if (http_server.g_tool_autocorrect) tools_json else null);
     // Heuristically-inferred raw-JSON calls must name a DECLARED tool — a
     // truncated data object ({"name": "George Washington", …}) is not a call.
     // Deliberately NOT gated on g_tool_autocorrect: this corrects our own
@@ -711,6 +708,51 @@ test "a call in a thought the template opened and the model never closed is not 
         try std.testing.expectEqual(@as(usize, 1), calls.len);
         try std.testing.expectEqualStrings("Bash", calls[0].name);
     }
+}
+
+test "Muse ATEM preserves JSON text for string fields before interpreting containers" {
+    const a = std.testing.allocator;
+    const tools =
+        \\[{"type":"function","function":{"name":"save","parameters":{"type":"object","properties":{
+        \\ "content":{"type":"string"},"list":{"type":["null","string"]},"nested":{"type":"object"},
+        \\ "items":{"type":"array"},"mixed":{"type":["string","object"]}}}}},
+        \\ {"name":"other","input_schema":{"properties":{"content":{"type":"array"},"list":{"type":"string"}}}}]
+    ;
+    const obj = "  {\n  \"name\": \"demo\", \"cost\": 0.30\n}\n";
+    const list = "[ \"A\",  \"B\" ]";
+    const text = "<atem:invoke name=\"save\">" ++
+        "<atem:parameter name=\"content\">" ++ obj ++ "</atem:parameter>" ++
+        "<atem:parameter name=\"list\">" ++ list ++ "</atem:parameter>" ++
+        "<atem:parameter name=\"nested\">" ++ obj ++ "</atem:parameter>" ++
+        "<atem:parameter name=\"items\">" ++ list ++ "</atem:parameter>" ++
+        "<atem:parameter name=\"mixed\">" ++ obj ++ "</atem:parameter></atem:invoke>" ++
+        "<atem:invoke name=\"other\"><atem:parameter name=\"content\">" ++ list ++ "</atem:parameter>" ++
+        "<atem:parameter name=\"list\">" ++ obj ++ "</atem:parameter></atem:invoke>";
+    for ([_]bool{ true, false }) |strip| {
+        const calls = (try parseToolCallsForRequestOpts(a, text, tools, true, strip, strip)).?;
+        defer @import("dsml.zig").freeParsedCalls(calls);
+        try std.testing.expectEqual(@as(usize, 2), calls.len);
+        const first = try std.json.parseFromSlice(std.json.Value, a, calls[0].arguments, .{});
+        defer first.deinit();
+        const args = first.value.object;
+        try std.testing.expect(args.get("content").? == .string and args.get("list").? == .string);
+        try std.testing.expectEqualStrings(obj, args.get("content").?.string);
+        try std.testing.expectEqualStrings(list, args.get("list").?.string);
+        try std.testing.expect(args.get("nested").? == .object and args.get("items").? == .array);
+        try std.testing.expect(args.get("mixed").? == .object);
+        const second = try std.json.parseFromSlice(std.json.Value, a, calls[1].arguments, .{});
+        defer second.deinit();
+        try std.testing.expect(second.value.object.get("content").? == .array);
+        try std.testing.expectEqualStrings(obj, second.value.object.get("list").?.string);
+    }
+    const old = http_server.g_tool_autocorrect;
+    defer http_server.g_tool_autocorrect = old;
+    http_server.g_tool_autocorrect = false;
+    const calls = (try parseToolCallsForRequest(a, text, tools, true)).?;
+    defer @import("dsml.zig").freeParsedCalls(calls);
+    const raw = try std.json.parseFromSlice(std.json.Value, a, calls[0].arguments, .{});
+    defer raw.deinit();
+    try std.testing.expect(raw.value.object.get("content").? == .object);
 }
 
 test "parseToolCallsForRequest: an ATEM block planned in Muse's to=self reasoning is not a call" {

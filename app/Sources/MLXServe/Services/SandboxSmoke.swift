@@ -9,13 +9,21 @@ import Foundation
 /// plain `swift build` binaries can't create VMs).
 ///
 /// Config via env (with dev defaults pointing at the sibling ../contain repo's
-/// artifacts, so the default run needs no network):
+/// artifacts. Set SANDBOX_SMOKE_NO_NETWORK=1 to keep both guests offline):
 ///   SANDBOX_SMOKE_KERNEL — arm64 kernel Image (virtiofs-capable)
 ///   SANDBOX_SMOKE_ROOTFS — unpacked OCI rootfs dir (must contain /bin/sh)
 ///   SANDBOX_SMOKE_SHARE  — optional host dir to share at /workspace
 ///   SANDBOX_SMOKE_REAL_PROVISION=1 — exercise the REAL path (kernel fetch +
 ///                          anonymous OCI pull) instead of the local artifacts
 enum SandboxSmoke {
+    static func routedGuest(_ env: [String: String]) -> (network: Bool, realProvision: Bool)? {
+        let network = env["SANDBOX_SMOKE_NO_NETWORK"] != "1"
+        let realProvision = env["SANDBOX_SMOKE_REAL_PROVISION"] == "1"
+            || env["CONTAIN_SMOKE_REAL_PROVISION"] == "1"
+        guard network || !realProvision else { return nil }
+        return (network, realProvision)
+    }
+
     static func run() -> Never {
         let env = ProcessInfo.processInfo.environment
         let repo = "/Users/david/projects/agents/contain"
@@ -28,6 +36,16 @@ enum SandboxSmoke {
         let ramGB = UInt64(env["SANDBOX_SMOKE_RAM_GB"].flatMap { UInt64($0) } ?? 1)
 
         func log(_ s: String) { FileHandle.standardError.write(Data((s + "\n").utf8)) }
+
+        guard let mode = routedGuest(env) else {
+            log("[smoke] offline mode requires local artifacts. Unset the real provisioning flag.")
+            exit(2)
+        }
+
+        guard !kernel.isEmpty, !rootfs.isEmpty else {
+            log("[smoke] kernel and rootfs paths cannot be empty")
+            exit(2)
+        }
 
         log("[smoke] kernel=\(kernel)")
         log("[smoke] rootfs=\(rootfs)")
@@ -121,16 +139,17 @@ enum SandboxSmoke {
                 // By default point the provisioner at the same local artifacts
                 // (fast, no pull). Set SANDBOX_SMOKE_REAL_PROVISION=1 to exercise
                 // the REAL path (kernel fetch + anonymous arm64 OCI pull).
-                let realProvision = env["SANDBOX_SMOKE_REAL_PROVISION"] == "1"
-                    || env["CONTAIN_SMOKE_REAL_PROVISION"] == "1"
-                if !realProvision {
-                    setenv("SANDBOX_KERNEL", kernel, 1)
-                    setenv("SANDBOX_ROOTFS", rootfs, 1)
+                if !mode.realProvision {
+                    guard setenv("SANDBOX_KERNEL", kernel, 1) == 0,
+                          setenv("SANDBOX_ROOTFS", rootfs, 1) == 0 else {
+                        log("[smoke] failed to select local guest artifacts")
+                        exit(2)
+                    }
                 } else {
                     log("[smoke] (real provisioning: fetch kernel + pull \(Self.guestArchNote))")
                 }
                 let image = env["SANDBOX_SMOKE_IMAGE"] ?? env["CONTAIN_SMOKE_IMAGE"] ?? ServerOptions.SandboxConfig.baseImage
-                AgentSandbox.shared.configure(enabled: true, baseImage: image)
+                AgentSandbox.shared.configure(enabled: true, baseImage: image, network: mode.network)
                 let handler = ShellHandler(timeoutSeconds: 40)
                 let routed = syncAwait {
                     (try? await handler.execute(
@@ -146,9 +165,35 @@ enum SandboxSmoke {
                 } else {
                     log("[smoke]   ✓ routed command clean (sentinel round-trips)")
                 }
+                let projects = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+                defer { try? FileManager.default.removeItem(at: projects) }
+                for name in ["first", "second"] {
+                    let folder = projects.appendingPathComponent(name)
+                    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                    try Data(name.utf8).write(to: folder.appendingPathComponent("MARKER"))
+                }
+                for name in ["first", "second", "first"] {
+                    let folder = projects.appendingPathComponent(name)
+                    let output = syncAwait {
+                        try? await handler.execute(parameters: ["command": "pwd; echo PROJECT_$(cat MARKER)"],
+                                                   workingDirectory: folder.path)
+                    }
+                    guard output?.contains("PROJECT_\(name)") == true else {
+                        throw AgentSandbox.SandboxError(message: "Wrong project for \(name): \(output ?? "no output")")
+                    }
+                }
+                let missing = projects.appendingPathComponent("missing").path
+                let rejected = syncAwait {
+                    do {
+                        _ = try await handler.execute(parameters: ["command": "pwd"], workingDirectory: missing)
+                        return false
+                    } catch { return error.localizedDescription.contains(missing) }
+                }
+                log("[smoke] project switch first → second → first passed, missing folder rejected=\(rejected)")
+                if !rejected { ok = false }
                 // Under real provisioning, verify the freshly-pulled image + config:
                 // image ENV reaches the guest, and the agent toolchain is present.
-                if realProvision {
+                if mode.realProvision {
                     func probe(_ label: String, _ cmd: String, _ needle: String) {
                         let out = syncAwait {
                             (try? await handler.execute(parameters: ["command": cmd], workingDirectory: share)) ?? "<threw>"
@@ -195,7 +240,7 @@ enum SandboxSmoke {
 
                 // Phase 4: networking + live port map (default-on; skip with
                 // SANDBOX_SMOKE_NO_NETWORK=1 for isolated-mode runs).
-                if env["SANDBOX_SMOKE_NO_NETWORK"] != "1" {
+                if mode.network {
                     log("[smoke] phase 4: guest networking + port map…")
                     // Outbound: kernel-DHCP'd eth0 + resolv.conf → HTTPS works.
                     let curl = syncAwait {
@@ -263,7 +308,7 @@ enum SandboxSmoke {
                 // real /usr/bin/ssh session end to end. SKIPs (does not fail)
                 // when the image predates dropbear, so pre-ssh caches still
                 // pass the rest of the smoke.
-                if env["SANDBOX_SMOKE_NO_NETWORK"] != "1" {
+                if mode.network {
                     log("[smoke] phase 5: ssh into the guest…")
                     let hasDropbear = syncAwait { await AgentSandbox.shared.guestHasDropbear() }
                     if !hasDropbear {

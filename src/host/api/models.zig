@@ -397,7 +397,7 @@ pub fn renderModelEntry(
         , .{
             model_id_json,
             nowSecs(io),
-            entry.bytes_resident,
+            entry.residentBytes(),
             bytes_on_disk_str,
             // Top-level twins of meta.context_length: openai-models-list
             // discovery clients (oh-my-pi, vLLM-shaped readers) look for
@@ -645,6 +645,7 @@ pub fn renderModelsBody(allocator: std.mem.Allocator, io: std.Io, lan_filtered: 
     var alias_buf: [std.fs.max_path_bytes]u8 = undefined;
     // Start the recheck here; the per-row alias/pin reads under the registry lock below ride the refreshed copy.
     try refreshStubs(allocator, io, registry);
+    registry.refreshSushiMemory();
     request_model.g_model_aliases.refreshNow(io);
     sampling.g_generation_settings.refreshNow(io);
     {
@@ -707,7 +708,7 @@ pub fn refreshStubs(allocator: std.mem.Allocator, io: std.Io, registry: *ModelRe
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const Pack = struct { id: []const u8, path: []const u8, gguf: bool, ready: bool, offer: ?served.DraftOffer = null };
+    const Pack = struct { id: []const u8, path: []const u8, gguf: bool, ready: bool, splash: served.SplashStatus = .{} };
     var packs = std.ArrayList(Pack).empty;
     {
         registry.mutex.lockUncancelable(io);
@@ -724,13 +725,16 @@ pub fn refreshStubs(allocator: std.mem.Allocator, io: std.Io, registry: *ModelRe
         _ = stubMeta(io, a, p.path);
         var ov = request_model.g_model_aliases.overrideFor(io, a, p.path);
         defer ov.deinit(a);
-        if (!p.gguf) p.offer = served.splashOffer(io, a, p.path, served.launchSplashAsk(p.path, &ov), served.splashCapacity(registry.max_resident_mem));
-        if (!p.ready) served_stub.refresh(io, a, p.path, p.gguf, &ov);
+        if (!p.gguf) p.splash = served.splashStatus(io, a, p.path, served.launchSplashAsk(p.path, &ov), served.splashCapacity(registry.max_resident_mem));
+        if (!p.ready) served_stub.refresh(io, a, p.path, p.gguf, &ov, p.splash.takes);
     }
     registry.mutex.lockUncancelable(io);
     defer registry.mutex.unlock(io);
     for (packs.items) |p| if (registry.entries.get(p.id)) |e| {
-        e.splash_offer = p.offer;
+        // Pinning uses its own settings. Re-probe the cached choices once when a draft changes the launch pick.
+        if (e.splash_takes != p.splash.takes) e.engines = null;
+        e.splash_takes = p.splash.takes;
+        e.splash_offer = p.splash.offer;
     };
 }
 
@@ -983,7 +987,7 @@ pub fn handleLoadModelStrict(allocator: std.mem.Allocator, stream: *Conn, reques
     };
     const model_id_json = try jsonEscape(allocator, if (lm.id.len > 0) lm.id else config.model_type);
     defer allocator.free(model_id_json);
-    const bytes_resident = lm.bytes_resident;
+    const bytes_resident = if (lm.engineKind() == .sushi) lm.engine.?.residentBytes() else lm.bytes_resident;
     const bytes_on_disk_str = if (lm.bytes_on_disk) |b|
         try std.fmt.allocPrint(allocator, "{d}", .{b})
     else
@@ -1989,12 +1993,74 @@ test "an unloaded Sushi pack offers tools without forced calls or structured out
     const path = buf[0..try tmp.dir.realPath(io, &buf)];
     const reg = try ModelRegistry.init(a, io, null, 1, 0, null);
     defer reg.deinit();
-    const stub = try reg.registerStubWithArch("m", path, 0, "a_new_type");
+    const stub = try reg.entryForDir("m", path, true);
+    try testing.expectEqualStrings("a_new_type", stub.arch_hint);
     try refreshStubs(a, io, reg);
     const json = try renderModelEntry(a, io, stub, null);
     defer a.free(json);
     try testing.expect(std.mem.indexOf(u8, json, "\"engine\":\"sushi\"") != null);
     try expectUnstructured(a, json);
+}
+
+test "unloaded Splash prediction follows an external draft appearing and disappearing" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "target");
+    try tmp.dir.writeFile(io, .{ .sub_path = "target/config.json", .data =
+        \\{"model_type":"qwen4_moe","text_config":{"model_type":"qwen4_moe_text","hidden_size":2048,"num_hidden_layers":40,"num_experts":256,"vocab_size":248320}}
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "target/chat_template.jinja", .data = "{{ messages }}" });
+    const draft = "incoai/Qwen4-35B-A3B-DFlash2";
+    try tmp.dir.createDirPath(io, draft);
+    try tmp.dir.writeFile(io, .{ .sub_path = draft ++ "/config.json", .data = "{}" });
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try a.dupeSentinel(u8, buf[0..try tmp.dir.realPath(io, &buf)], 0);
+    defer a.free(root);
+    const path = try std.fs.path.join(a, &.{ root, "target" });
+    defer a.free(path);
+    const env = @import("../../env.zig");
+    const home = env.override(.HOME, root.ptr);
+    defer home.restore();
+    const hub = env.override(.HF_HUB_CACHE, root.ptr);
+    defer hub.restore();
+    const device = &@import("../../engines/splash/families.zig").process.get().device;
+    const saved = device.load(.acquire);
+    defer device.store(saved, .release);
+    device.store(.served, .release);
+    const launch = http_server.launch();
+    const original = launch.*;
+    defer launch.* = original;
+    launch.* = .{ .model_roots_len = 1 };
+    launch.model_roots_buf[0] = root;
+
+    const reg = try ModelRegistry.init(a, io, null, 1, 0, null);
+    defer reg.deinit();
+    const stub = try reg.registerStubWithArch("q4", path, 0, "qwen4_moe");
+    for ([_]bool{ false, true, false }, 0..) |present, i| {
+        if (present) {
+            try tmp.dir.writeFile(io, .{ .sub_path = draft ++ "/model.safetensors", .data = "x" });
+        } else if (i != 0) {
+            try tmp.dir.deleteFile(io, draft ++ "/model.safetensors");
+        }
+        try refreshStubs(a, io, reg);
+        const json = try renderModelEntry(a, io, stub, null);
+        defer a.free(json);
+        try testing.expectEqual(!present, std.mem.indexOf(u8, json, "\"splash_draft\"") != null);
+        if (present) try expectUnstructured(a, json) else try testing.expect(std.mem.indexOf(u8, json, "\"json_schema\"") != null);
+        try testing.expectEqual(present, std.mem.indexOf(u8, json, "\"splash\"") != null);
+        // Simulate a load resolving its context and then being evicted. On the next pass the same
+        // path and settings will select a different runtime, so this context no longer applies.
+        try testing.expect(std.mem.indexOf(u8, json, "\"context_length\":12345") == null);
+        stub.served = served_stub.peek(io, path).?.record;
+        stub.served.state = .decided;
+        stub.served.tokens = 12345;
+        const computed = served_stub.computedCount(io);
+        try refreshStubs(a, io, reg);
+        try testing.expectEqual(computed, served_stub.computedCount(io));
+    }
 }
 
 test "an unloaded pack Splash would take advertises neither structured output nor a tool gate" {

@@ -29,6 +29,7 @@ const gguf_files = @import("../../sdk/quant/gguf/files.zig");
 const io_util = @import("../../sdk/util/io_util.zig");
 const load_progress = @import("load_progress.zig");
 const Served = @import("../engines/served.zig").Served;
+const EngineMemory = @import("../../abi/engine.zig").Memory;
 const gen_mod = @import("../media_jobs/gen.zig");
 const log = @import("../../sdk/util/log.zig");
 const handles = @import("../../abi/mlx_handles.zig");
@@ -269,8 +270,10 @@ pub const LoadedModel = struct {
     /// The served context (`served_context.zig`, its one writer): decided at load, kept across eviction so a reload
     /// under the same key serves the same number.
     served: @import("../../sdk/config/served_context.zig").ServedContext = .{},
-    /// The engines whose probe accepts this pack (`model_row_facts.Engines` bits); answered once, like the claim.
+    /// The engines whose probe accepts this pack (`model_row_facts.Engines` bits), cached until the Splash pick changes.
     engines: ?u8 = null,
+    /// Whether a load would take Splash at the last refresh, even if the draft lives outside this pack.
+    splash_takes: bool = false,
     /// The DFlash2 draft that would move this pack to Splash (`models.refreshStubs`).
     splash_offer: ?@import("../engines/served.zig").DraftOffer = null,
 
@@ -325,6 +328,8 @@ pub const LoadedModel = struct {
     /// at load (a plugin's streamed-expert cache), so eviction credits what unloading frees. A media model's are
     /// measured on CUDA only, and again after each job (`noteMediaBytes`).
     bytes_live: u64 = 0,
+    /// Sushi's allocator snapshot, protected by the registry mutex.
+    sushi_memory: EngineMemory = .{},
     /// Bytes of this model's old prompts that can leave for other work, as the inference thread last published them.
     cache_leaves: std.atomic.Value(u64) = .init(0),
     /// This load fits under the cap only once old prompts leave (`planEvictionsLocked`), which its own thread does.
@@ -406,6 +411,18 @@ pub const LoadedModel = struct {
     /// The engine beside MLX serving it; null on MLX.
     pub fn engineKind(self: *const LoadedModel) ?@import("../engines/served.zig").Kind {
         return if (self.engine) |e| e.kind else null;
+    }
+
+    pub fn residentBytes(self: *const LoadedModel) u64 {
+        return @max(self.bytes_resident, self.sushi_memory.active);
+    }
+
+    /// The Metal bill of an engine outside MLX's allocator. No engine callback under the registry lock.
+    fn otherMetalBytes(self: *const LoadedModel) u64 {
+        return switch (self.engineKind() orelse return 0) {
+            .llama, .splash, .sushi => self.residentBytes(),
+            .mlx, .ane, .plugin => 0,
+        };
     }
 
     /// Its engine renders its own chat prompt (`Caps.owns_template`): a continuation has nowhere to go.
@@ -550,6 +567,29 @@ pub const ModelStatus = struct {
             .ready => "ready",
             .error_state => "error",
             .evicting => "evicting",
+        };
+    }
+};
+
+/// A cold load must fit both limits. File-backed GGUF pages already count as
+/// reclaimable RAM, but unloading a GPU-backed GGUF still frees Metal space.
+pub const LoadRoom = struct {
+    ram: u64,
+    metal: u64 = std.math.maxInt(u64),
+
+    pub fn available(self: LoadRoom) u64 {
+        return @min(self.ram, self.metal);
+    }
+
+    pub fn afterPrompts(self: LoadRoom, bytes: u64) LoadRoom {
+        return .{ .ram = self.ram +| bytes, .metal = self.metal +| bytes };
+    }
+
+    pub fn afterUnload(self: LoadRoom, model: *const LoadedModel) LoadRoom {
+        const gpu = if ((model.engineKind() orelse .mlx) == .mlx) model.bytes_resident else model.otherMetalBytes();
+        return .{
+            .ram = if (model.servesGguf()) self.ram else self.ram +| model.residentBytes(),
+            .metal = self.metal +| gpu,
         };
     }
 };
@@ -761,6 +801,19 @@ pub const ModelRegistry = struct {
         try self.entries.putNoClobber(stub.id, stub);
         _ = self.generation.fetchAdd(1, .monotonic);
         return stub;
+    }
+
+    /// A direct --model launch should keep an existing discovery entry. When
+    /// only an external engine knows the pack, the legacy config used by the
+    /// host may say "unknown" even though discovery knows its architecture.
+    pub fn entryForDir(self: *ModelRegistry, id: []const u8, path: []const u8, external_engine: bool) !*LoadedModel {
+        if (self.peek(id)) |e| return e;
+        if (self.peekByPath(path)) |e| return e;
+        if (!external_engine) return self.registerStub(id, path, null);
+        const probe = model_discovery.probeModelDir(self.io, self.allocator, path) catch
+            return self.registerStub(id, path, null);
+        defer self.allocator.free(probe.model_type);
+        return self.registerStubWithArch(id, path, null, probe.model_type);
     }
 
     /// The entry a `--model` GGUF file boots as: the discovered entry that serves it (its folder, when the folder picks
@@ -1065,6 +1118,7 @@ pub const ModelRegistry = struct {
         entry.state = .unloaded;
         entry.bytes_resident = 0;
         entry.bytes_live = 0;
+        entry.sushi_memory = .{};
         if (entry.error_name) |old| self.allocator.free(old);
         entry.error_name = null;
         self.stateChanged();
@@ -1270,6 +1324,7 @@ pub const ModelRegistry = struct {
         _ = generations().load.fetchAdd(1, .monotonic);
         self.releaseReservationLocked(entry); // pending estimate → actual residency
         entry.cache_leaves.store(0, .monotonic);
+        entry.sushi_memory = .{};
         entry.bytes_resident = bytes_resident;
         generations().last_unload.consume(bytes_resident);
         entry.state = .ready;
@@ -1360,12 +1415,13 @@ pub const ModelRegistry = struct {
         var freed_slots: u32 = 0;
         const loading = self.entries.get(exclude_id);
         const loading_slot: u32 = if (loading) |e| @intFromBool(takesSlot(e)) else 1;
-        var prompts = self.cacheLeavesLocked();
+        const usage = self.residentUsageLocked();
+        var prompts = usage.cache_leaves;
         while (true) {
             // Resident-after-plan = current minus what these victims free, plus
             // every in-flight reservation (including this load's own estimate).
-            const kept_live = live_bytes -| freed_live;
-            const projected_mem = @max(self.current_resident_bytes -| freed, kept_live -| prompts) + self.reserved_bytes;
+            const kept_live = (live_bytes +| usage.sushi.active) -| freed_live;
+            const projected_mem = @max(usage.total() -| freed, kept_live -| prompts) + self.reserved_bytes;
             // Slots: .ready+.evicting now and every other load in flight, minus the
             // victims we'll drop, plus this load (currently `.loading`, becomes resident).
             const projected_count = self.countSlotsLocked(exclude_id) - freed_slots + loading_slot;
@@ -1391,7 +1447,7 @@ pub const ModelRegistry = struct {
                 return null;
             }
             self.markEvictingLocked(victim); // now `.evicting` → pickLru won't repick
-            freed += victim.bytes_resident;
+            freed += victim.residentBytes();
             freed_live += liveBytesFreed(victim);
             prompts -|= victim.cache_leaves.load(.monotonic);
             freed_slots += @intFromBool(takesSlot(victim));
@@ -1402,12 +1458,7 @@ pub const ModelRegistry = struct {
 
     /// Bytes old prompts of all ready models give back. Caller holds `mutex`.
     pub fn cacheLeavesLocked(self: *ModelRegistry) u64 {
-        var bytes: u64 = 0;
-        var it = self.entries.valueIterator();
-        while (it.next()) |e| if (e.*.state == .ready) {
-            bytes +|= e.*.cache_leaves.load(.monotonic);
-        };
-        return bytes;
+        return self.residentUsageLocked().cache_leaves;
     }
 
     /// `planEvictionsLocked`, but a plan that only fails for a model already on its way out waits for
@@ -1476,21 +1527,80 @@ pub const ModelRegistry = struct {
         return null;
     }
 
-    /// MLX bytes the ready models hold as loaded: each load's own measure (`bytes_live`), its bill where none was
-    /// taken. The bill alone would count a host-mapped table that is not MLX memory.
-    pub fn residentLiveBytes(self: *ModelRegistry, io: std.Io) u64 {
+    /// Sushi serves one model per process. Its SSD writer can release buffers after the last event,
+    /// so sample on reads with a status borrow. Engine callbacks must run outside the registry lock.
+    pub fn refreshSushiMemory(self: *ModelRegistry) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        var it = self.entries.valueIterator();
+        while (it.next()) |ep| {
+            const e = ep.*;
+            if (e.state != .ready or e.engineKind() != .sushi) continue;
+            _ = e.refcount.fetchAdd(1, .acq_rel);
+            self.mutex.unlock(self.io);
+            const memory = e.engine.?.memory();
+            self.mutex.lockUncancelable(self.io);
+            e.sushi_memory = memory;
+            self.releaseRefLocked(e);
+            return;
+        }
+    }
+
+    pub const ResidentUsage = struct {
+        weights: u64 = 0,
+        weights_live: u64 = 0,
+        sushi: EngineMemory = .{},
+        sushi_extra: u64 = 0,
+        cache_leaves: u64 = 0,
+
+        pub fn total(self: ResidentUsage) u64 {
+            return self.weights +| self.sushi_extra;
+        }
+    };
+
+    pub fn residentUsage(self: *ModelRegistry, io: std.Io) ResidentUsage {
+        self.refreshSushiMemory();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
+        return self.residentUsageLocked();
+    }
+
+    fn residentUsageLocked(self: *ModelRegistry) ResidentUsage {
+        var usage: ResidentUsage = .{ .weights = self.current_resident_bytes };
+        var it = self.entries.valueIterator();
+        while (it.next()) |ep| {
+            const e = ep.*;
+            if (e.state != .ready) continue;
+            usage.cache_leaves +|= e.cache_leaves.load(.monotonic);
+            if (e.engineKind() == .sushi) {
+                usage.sushi = e.sushi_memory;
+                usage.sushi.active = e.residentBytes();
+                usage.sushi_extra = usage.sushi.active -| e.bytes_resident;
+            } else {
+                usage.weights_live +|= if (e.bytes_live != 0) e.bytes_live else e.bytes_resident;
+            }
+        }
+        return usage;
+    }
+
+    /// Resident Metal engines outside MLX's allocator. Use their registered bills
+    /// so no engine callback runs under the lock. ANE and unknown plugins do
+    /// not establish a Metal allocation.
+    pub fn otherMetalBytes(self: *ModelRegistry) u64 {
+        self.refreshSushiMemory();
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
         var bytes: u64 = 0;
         var it = self.entries.valueIterator();
-        while (it.next()) |e| {
-            if (e.*.state == .ready) bytes += if (e.*.bytes_live != 0) e.*.bytes_live else e.*.bytes_resident;
+        while (it.next()) |entry| {
+            const model = entry.*;
+            if (model.state == .ready) bytes +|= model.otherMetalBytes();
         }
         return bytes;
     }
 
     fn liveBytesFreed(v: *const LoadedModel) u64 {
-        return @max(v.bytes_resident, v.bytes_live) +| mlx_engine.api().hot_cache_bytes(v);
+        return @max(v.residentBytes(), v.bytes_live) +| mlx_engine.api().hot_cache_bytes(v);
     }
 
     /// `lm`'s media job, or its load, moved MLX's active memory from `before` to `after`.
@@ -1527,6 +1637,7 @@ pub const ModelRegistry = struct {
 
     /// MLX bytes reserved for the loaded models beside `job`. A lazy load's own measure can miss most of its weights.
     pub fn bytesBeside(self: *ModelRegistry, io: std.Io, job: *const LoadedModel) u64 {
+        self.refreshSushiMemory();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         var bytes: u64 = 0;
@@ -1538,26 +1649,22 @@ pub const ModelRegistry = struct {
         return bytes;
     }
 
-    /// Idle models a load needing `need` bytes of RAM unloads with `room` free, oldest first: as few
-    /// as make it fit, none when it already fits or when even all of them cannot. Marks each
-    /// `.evicting` into `out`. Engines serving mmapped files (llama.cpp) are skipped: their
-    /// pages already count as free. Caller holds `mutex`.
-    pub fn planRamEvictionsLocked(self: *ModelRegistry, exclude_id: []const u8, out: []*LoadedModel, room: u64, need: u64) usize {
-        if (need <= room) return 0;
+    /// Pick idle models oldest first, skipping any that free no space where the load needs it.
+    /// Mark them only when the whole plan fits. Caller holds `mutex`.
+    pub fn planRamEvictionsLocked(self: *ModelRegistry, exclude_id: []const u8, out: []*LoadedModel, room: LoadRoom, need: u64) usize {
+        if (need <= room.available()) return 0;
         var idle: [16]*LoadedModel = undefined;
         var n_idle: usize = 0;
-        var reachable = room;
         var it = self.entries.valueIterator();
         while (it.next()) |entry_ptr| {
             const e = entry_ptr.*;
             if (e.state != .ready or e.refcount.load(.acquire) != 0 or e.keep_resident or std.mem.eql(u8, e.id, exclude_id)) continue;
-            if (e.servesGguf() or n_idle == idle.len) continue;
+            if (n_idle == idle.len) break;
+            if (e.servesGguf() and room.metal >= need) continue;
             if (mlx_engine.api().holds_pair(e.path)) continue;
             idle[n_idle] = e;
             n_idle += 1;
-            reachable +|= e.bytes_resident;
         }
-        if (reachable < need) return 0;
         std.sort.pdq(*LoadedModel, idle[0..n_idle], {}, struct {
             fn older(_: void, a: *LoadedModel, b: *LoadedModel) bool {
                 return a.last_used_ns < b.last_used_ns;
@@ -1565,12 +1672,19 @@ pub const ModelRegistry = struct {
         }.older);
         var free = room;
         var n: usize = 0;
-        while (free < need and n < out.len) : (n += 1) {
-            self.markEvictingLocked(idle[n]);
-            out[n] = idle[n];
-            free +|= idle[n].bytes_resident;
+        for (idle[0..n_idle]) |model| {
+            const next = free.afterUnload(model);
+            if ((free.ram >= need or next.ram == free.ram) and (free.metal >= need or next.metal == free.metal)) continue;
+            if (n == out.len) return 0;
+            out[n] = model;
+            n += 1;
+            free = next;
+            if (free.available() >= need) {
+                for (out[0..n]) |victim| self.markEvictingLocked(victim);
+                return n;
+            }
         }
-        return n;
+        return 0;
     }
 
     /// Registry resident-memory cap: the explicit value, else Metal's whole working-set limit
@@ -1779,6 +1893,23 @@ test "ModelRegistry: registerStubWithArch keeps the discovery arch hint" {
     // Plain registerStub keeps an empty hint (no arch known).
     const plain = try reg.registerStub("foo", "/path/to/foo", 1024);
     try testing.expectEqualStrings("", plain.arch_hint);
+}
+
+test "ModelRegistry: direct engine launch preserves raw params architecture and reuses discovery" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const reg = try ModelRegistry.init(testing.allocator, io, null, 3, 0, null);
+    defer reg.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "params.json", .data = @embedFile("../../fixtures/model-configs/nemochonk.json") });
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = buf[0..try tmp.dir.realPath(io, &buf)];
+    const direct = try reg.entryForDir("nemo", path, true);
+    try testing.expectEqualStrings("mistral_large5", direct.arch_hint);
+    try testing.expectEqual(direct, try reg.entryForDir("org/nemo", path, true));
+    try testing.expectEqual(direct, try reg.entryForDir("nemo", path, false));
+    const fallback = try reg.entryForDir("unknown", "/nonexistent/engine-model", true);
+    try testing.expectEqualStrings("", fallback.arch_hint);
 }
 
 test "ModelRegistry: registerByPath reuses an existing id without touching the filesystem" {
@@ -2475,6 +2606,42 @@ test "planEvictions: evicts one LRU victim to fit the memory budget" {
     try testing.expectEqual(LoadState.evicting, buf[0].state);
 }
 
+test "Sushi's retained state counts toward Metal and the resident cap, outside MLX" {
+    const reg = try ModelRegistry.init(testing.allocator, testing.io, null, 4, 100, null);
+    defer reg.deinit();
+    const sushi = try makeReadyStub(reg, "sushi", 40);
+    var active: u64 = 65;
+    var served: Served = undefined;
+    served.kind = .sushi;
+    served.table = &@import("../../testing/fake_engine.zig").memory_only;
+    served.handle = &active;
+    sushi.engine = &served;
+    defer sushi.engine = null;
+    _ = try makeReadyStub(reg, "mlx", 30);
+    const next = try beginLoad(reg, "next", 20);
+    const last_use = sushi.last_used_ns;
+    try testing.expectEqual(65, reg.otherMetalBytes());
+    const usage = reg.residentUsage(testing.io);
+    try testing.expectEqual(last_use, sushi.last_used_ns);
+    try testing.expectEqual(0, sushi.refcount.load(.acquire));
+    try testing.expectEqual(70, usage.weights);
+    try testing.expectEqual(30, usage.weights_live);
+    try testing.expectEqual(65, usage.sushi.active);
+    try testing.expectEqual(95, usage.total());
+    reg.mutex.lockUncancelable(testing.io);
+    var victims: [1]*LoadedModel = undefined;
+    try testing.expectEqual(@as(?usize, 1), reg.planEvictionsLocked(next.id, &victims, 30));
+    try testing.expectEqual(sushi, victims[0]);
+    reg.unmarkEvictingLocked(sushi);
+    reg.mutex.unlock(testing.io);
+    // The SSD writer can drop a snapshot after the request has finished.
+    active = 40;
+    try testing.expectEqual(40, reg.residentUsage(testing.io).sushi.active);
+    reg.mutex.lockUncancelable(testing.io);
+    defer reg.mutex.unlock(testing.io);
+    try testing.expectEqual(@as(?usize, 0), reg.planEvictionsLocked(next.id, &victims, 30));
+}
+
 test "planEvictions: live memory above the billed weights forces an eviction" {
     const io = std.Io.Threaded.global_single_threaded.io();
     var reg = try ModelRegistry.init(testing.allocator, io, null, 10, 100, null);
@@ -2593,11 +2760,44 @@ test "RAM: idle models unload oldest first, as few as fit the load" {
     reg.mutex.lockUncancelable(io);
     defer reg.mutex.unlock(io);
     var buf: [16]*LoadedModel = undefined;
-    try testing.expectEqual(@as(usize, 0), reg.planRamEvictionsLocked(c.id, &buf, 140, 140));
-    try testing.expectEqual(@as(usize, 1), reg.planRamEvictionsLocked(c.id, &buf, 80, 140));
+    try testing.expectEqual(@as(usize, 0), reg.planRamEvictionsLocked(c.id, &buf, .{ .ram = 140 }, 140));
+    try testing.expectEqual(@as(usize, 1), reg.planRamEvictionsLocked(c.id, &buf, .{ .ram = 80 }, 140));
     try testing.expectEqualStrings("a", buf[0].id);
     try testing.expectEqual(LoadState.evicting, buf[0].state);
     try testing.expectEqual(LoadState.ready, reg.entries.get("b").?.state);
+}
+
+test "RAM: evict only models that free the required resource and only with a complete plan" {
+    const reg = try ModelRegistry.init(testing.allocator, testing.io, null, 3, 0, null);
+    defer reg.deinit();
+    const ane = try makeReadyStub(reg, "ane", 4);
+    const gguf = try makeReadyStub(reg, "gguf", 8);
+    var cpu: Served = undefined;
+    cpu.kind = .ane;
+    var gpu: Served = undefined;
+    gpu.kind = .llama;
+    ane.engine = &cpu;
+    gguf.engine = &gpu;
+    defer ane.engine = null;
+    defer gguf.engine = null;
+    const room: LoadRoom = .{ .ram = 4, .metal = 3 };
+    try testing.expectEqual(@as(u64, 4), room.afterUnload(gguf).available());
+    try testing.expectEqual(@as(u64, 3), room.afterUnload(ane).available());
+    try testing.expectEqual(@as(u64, 7), room.afterUnload(gguf).afterPrompts(3).available());
+
+    var buf: [2]*LoadedModel = undefined;
+    reg.mutex.lockUncancelable(testing.io);
+    defer reg.mutex.unlock(testing.io);
+    try testing.expectEqual(@as(usize, 0), reg.planRamEvictionsLocked("new", buf[0..1], room, 7));
+    try testing.expectEqual(LoadState.ready, ane.state);
+    try testing.expectEqual(LoadState.ready, gguf.state);
+    try testing.expectEqual(@as(usize, 1), reg.planRamEvictionsLocked("new", &buf, .{ .ram = 8, .metal = 3 }, 7));
+    try testing.expect(buf[0] == gguf);
+    reg.unmarkEvictingLocked(gguf);
+    try testing.expectEqual(@as(usize, 1), reg.planRamEvictionsLocked("new", &buf, .{ .ram = 4 }, 7));
+    try testing.expect(buf[0] == ane);
+    reg.unmarkEvictingLocked(ane);
+    try testing.expectEqual(@as(usize, 2), reg.planRamEvictionsLocked("new", &buf, room, 7));
 }
 
 test "RAM: nothing unloads when even every idle model cannot fit the load, and busy ones never" {
@@ -2613,9 +2813,9 @@ test "RAM: nothing unloads when even every idle model cannot fit the load, and b
     reg.mutex.lockUncancelable(io);
     defer reg.mutex.unlock(io);
     var buf: [16]*LoadedModel = undefined;
-    try testing.expectEqual(@as(usize, 0), reg.planRamEvictionsLocked(c.id, &buf, 20, 100));
+    try testing.expectEqual(@as(usize, 0), reg.planRamEvictionsLocked(c.id, &buf, .{ .ram = 20 }, 100));
     try testing.expectEqual(LoadState.ready, b.state);
-    try testing.expectEqual(@as(usize, 1), reg.planRamEvictionsLocked(c.id, &buf, 20, 25));
+    try testing.expectEqual(@as(usize, 1), reg.planRamEvictionsLocked(c.id, &buf, .{ .ram = 20 }, 25));
     try testing.expectEqualStrings("b", buf[0].id);
     try testing.expectEqual(LoadState.ready, a.state);
 }
@@ -3027,7 +3227,7 @@ test "keep_resident: no resident cap, idle sweep or RAM preflight unloads a pinn
     try testing.expect(!ModelRegistry.idleEvictable(pinned, far, 900_000));
     var buf: [16]*LoadedModel = undefined;
     // RAM: only b's 40 bytes are reachable, so a load needing 80 unloads nothing.
-    try testing.expectEqual(@as(usize, 0), reg.planRamEvictionsLocked(c.id, &buf, 0, 80));
+    try testing.expectEqual(@as(usize, 0), reg.planRamEvictionsLocked(c.id, &buf, .{ .ram = 0 }, 80));
     // Cap 1: c fits only by unloading the pinned model too, so the plan refuses and rolls back.
     try testing.expectEqual(@as(?usize, null), reg.planEvictionsLocked(c.id, &buf, 0));
     try testing.expectEqual(LoadState.ready, pinned.state);
@@ -3065,7 +3265,7 @@ test "keep_resident: pinning and unpinning a resident model applies without a re
         try testing.expectEqual(b, reg.pickLruEvictable(c.id, false).?);
         try testing.expectEqual(b, reg.pickIdleEvictable(far, 900_000).?);
         try testing.expect(!ModelRegistry.idleEvictable(a, far, 900_000));
-        try testing.expectEqual(@as(usize, 0), reg.planRamEvictionsLocked(c.id, &buf, 0, 80));
+        try testing.expectEqual(@as(usize, 0), reg.planRamEvictionsLocked(c.id, &buf, .{ .ram = 0 }, 80));
     }
 
     // Unpinned the same way: it is the oldest idle model again.
@@ -3078,7 +3278,7 @@ test "keep_resident: pinning and unpinning a resident model applies without a re
         try testing.expectEqual(a, reg.pickLruEvictable(c.id, false).?);
         try testing.expectEqual(a, reg.pickIdleEvictable(far, 900_000).?);
         try testing.expect(ModelRegistry.idleEvictable(a, far, 900_000));
-        const n = reg.planRamEvictionsLocked(c.id, &buf, 0, 80);
+        const n = reg.planRamEvictionsLocked(c.id, &buf, .{ .ram = 0 }, 80);
         for (buf[0..n]) |v| reg.markUnloadedLocked(v);
         try testing.expectEqual(@as(usize, 2), n);
     }

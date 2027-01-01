@@ -142,13 +142,19 @@ enum ModelUseState: Equatable {
     case selected
 
     /// A running server's own row for `path` decides, whoever loaded the model; with no row the selection does.
-    static func resolve(path: String, selectedPath: String, serverStatus: ServerStatus, rows: [ModelInfo]) -> ModelUseState {
-        if serverStatus == .running, let served = servedRow(for: path, in: rows) {
+    static func resolve(path: String, selectedPath: String, serverStatus: ServerStatus, rows: [ModelInfo],
+                        local: [LocalModel] = []) -> ModelUseState {
+        let registry = serverStatus == .running ? rows.filter { $0.lanPeer == nil && $0.provider == nil } : []
+        let gguf = path.lowercased().hasSuffix(".gguf")
+        let name = gguf ? local.first(where: { $0.path == path })?.name : nil
+        if let served = localRow(for: path, name: name, in: registry) {
+            if gguf, path != selectedPath, served.loaded || served.state == "loading" {
+                let siblings = name.map { name in local.filter { $0.name == name } } ?? local
+                let owners = ggufPaths(local: siblings, selectedPath: selectedPath, in: registry)
+                if let owner = owners[served.name], owner != path { return .idle }
+            }
             if served.state == "loading" { return .loading }
-            guard served.loaded else { return .idle }
-            // One row covers every quant in a GGUF folder: the app's own pick among them is the one loaded.
-            let sibling = selectedPath != path && servedRow(for: selectedPath, in: [served]) != nil
-            return sibling ? .idle : .inUse
+            return served.loaded ? .inUse : .idle
         }
         guard path == selectedPath else { return .idle }
         switch serverStatus {
@@ -160,9 +166,33 @@ enum ModelUseState: Equatable {
 
     /// The local server's row for `path`. A GGUF quant's path is its FILE, in the repo folder the server names
     /// or one sub-folder below it, so its parent then grandparent folder is asked, nearest first.
-    static func servedRow(for path: String, in rows: [ModelInfo]) -> ModelInfo? {
-        let local = rows.filter { $0.lanPeer == nil && $0.provider == nil }
-        if let row = ModelSettingsApply.row(for: path, in: local) { return row }
+    static func servedRow(for path: String, name: String? = nil, in rows: [ModelInfo]) -> ModelInfo? {
+        localRow(for: path, name: name, in: rows.filter { $0.lanPeer == nil && $0.provider == nil })
+    }
+
+    /// One registry entry can serve only one quant. Prefer the app's pick, then use the server's
+    /// bytewise filename order (including shard subfolders). Explicit file IDs own separate entries.
+    static func ggufPaths(local: [LocalModel], selectedPath: String, in registry: [ModelInfo]) -> [String: String] {
+        guard !registry.isEmpty else { return [:] }
+        var paths: [String: String] = [:]
+        for model in local where model.isUsable && model.path.lowercased().hasSuffix(".gguf") {
+            guard let row = localRow(for: model.path, name: model.name, in: registry) else { continue }
+            if let current = paths[row.name], current.utf8.lexicographicallyPrecedes(model.path.utf8) { continue }
+            paths[row.name] = model.path
+        }
+        if selectedPath.lowercased().hasSuffix(".gguf") {
+            let name = local.first(where: { $0.path == selectedPath })?.name
+            if let row = localRow(for: selectedPath, name: name, in: registry) { paths[row.name] = selectedPath }
+        }
+        return paths
+    }
+
+    static func localRow(for path: String, name: String? = nil, in local: [ModelInfo]) -> ModelInfo? {
+        if path.lowercased().hasSuffix(".gguf") {
+            let stem = ((path as NSString).lastPathComponent as NSString).deletingPathExtension
+            if let exact = local.first(where: { $0.name == stem || $0.name == path }) { return exact }
+        }
+        if let row = ModelSettingsApply.row(for: path, name: name, in: local) { return row }
         guard path.lowercased().hasSuffix(".gguf") else { return nil }
         let parent = (path as NSString).deletingLastPathComponent
         return ModelSettingsApply.row(for: parent, in: local)

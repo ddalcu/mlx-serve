@@ -11,7 +11,7 @@
 set -euo pipefail
 
 # Files no job reads.
-IGNORED_RE='^(docs|website|demo|Formula|Casks)/|^[^/]+\.md$|^firebase\.json$|(^|/)(AGENTS|CLAUDE)\.md$'
+IGNORED_RE='^(docs|demo|Formula|Casks)/|^[^/]+\.md$|^firebase\.json$|(^|/)(AGENTS|CLAUDE)\.md$'
 # What the Swift tests read outside app/ (guard: tests/test_ci_changes.sh).
 SWIFT_RE='^(app|skills|containers|scripts|\.github)/|^build\.zig(\.zon)?$|^src/plugins/[^/]+/(config|plugin)\.zig$|^src/plugins/(ltx|acestep)/|^src/host/media_jobs/|^src/assets/|^(LICENSE|LICENSE-APACHE-2\.0|NOTICE|database\.rules\.json|\.gitattributes)$'
 SLOW_RE='^src/host/chat/|^src/fixtures/tool_traffic\.jsonl$'

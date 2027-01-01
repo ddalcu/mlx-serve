@@ -973,6 +973,7 @@ fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8) !*LoadedModel {
     const gate_model_bytes: ?u64 = if (ane_bytes) |b| @max(b, resident_model_bytes orelse 0) else resident_model_bytes;
     // The caps' plan below picks victims by the resident models' current pins.
     self.registry.refreshKeepResident();
+    self.registry.refreshSushiMemory();
 
     // ── Stage 1 (registry mutex): claim .loading, plan eviction.
     {

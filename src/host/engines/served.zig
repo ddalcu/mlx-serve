@@ -135,13 +135,25 @@ pub fn splashCapacity(resident_cap: u64) u64 {
 
 /// The draft `/v1/models` offers for the pack at `dir`: Splash would take it with that draft on disk.
 pub fn splashOffer(io: std.Io, gpa: std.mem.Allocator, dir: []const u8, ask: SplashAsk, capacity: u64) ?DraftOffer {
-    if (!ask.available(io, gpa)) return null; // spares a Mac without Splash the config read
+    return splashStatus(io, gpa, dir, ask, capacity).offer;
+}
+
+pub const SplashStatus = struct {
+    takes: bool = false,
+    offer: ?DraftOffer = null,
+};
+
+/// One draft search answers both the load prediction and the download offer. A pack can have neither.
+pub fn splashStatus(io: std.Io, gpa: std.mem.Allocator, dir: []const u8, ask: SplashAsk, capacity: u64) SplashStatus {
+    if (!ask.available(io, gpa)) return .{}; // spares a Mac without Splash the config read
     switch (splashPick(io, gpa, dir, "", ask)) {
-        .needs_draft => |family| return fittingOffer(io, family, dir, capacity),
-        .takes => |t| gpa.free(t.draft),
-        .declines => {},
+        .needs_draft => |family| return .{ .offer = fittingOffer(io, family, dir, capacity) },
+        .takes => |t| {
+            gpa.free(t.draft);
+            return .{ .takes = true };
+        },
+        .declines => return .{},
     }
-    return null;
 }
 
 /// The one line a load logs when only the missing draft keeps the pack on MLX.
@@ -165,9 +177,8 @@ pub fn splashBudget(avail: u64, cap: u64, resident: u64) u64 {
     return if (avail == 0) room else @min(avail, room);
 }
 
-/// How many requests Splash runs at once, the others waiting inside it: `--max-concurrent` as given (null = not),
-/// else all the host may hand over.
-pub fn splashRequests(asked: ?u32, queue_cap: u32) u32 {
+/// Sushi and Splash accept the host's full queue unless the user set an explicit concurrency limit.
+pub fn engineRequests(asked: ?u32, queue_cap: u32) u32 {
     return @max(asked orelse queue_cap, 1);
 }
 
@@ -299,10 +310,14 @@ pub const Served = struct {
     }
 
     /// What the engine holds now (its weights, KV and caches; outside MLX's counters).
-    pub fn residentBytes(s: *const Served) u64 {
+    pub fn memory(s: *const Served) abi.Memory {
         var m: abi.Memory = .{};
         s.table.memory(s.handle, &m);
-        return m.active;
+        return m;
+    }
+
+    pub fn residentBytes(s: *const Served) u64 {
+        return s.memory().active;
     }
 
     /// `text` through the engine's own vocabulary; `specials` adds the model's BOS where the engine has one.
@@ -549,10 +564,10 @@ test "splashBudget: what the OS grants, within what --max-resident-mem leaves" {
     try testing.expectEqual(@as(u64, 1), splashBudget(100, 30, 50));
 }
 
-test "splashRequests: --max-concurrent as given, else everything the host may hand over" {
-    try testing.expectEqual(@as(u32, 4), splashRequests(4, 4 + 32));
-    try testing.expectEqual(@as(u32, 1), splashRequests(1, 1 + 32));
-    try testing.expectEqual(@as(u32, 33), splashRequests(null, 33));
+test "engineRequests: --max-concurrent as given, else everything the host may hand over" {
+    try testing.expectEqual(@as(u32, 4), engineRequests(4, 4 + 32));
+    try testing.expectEqual(@as(u32, 1), engineRequests(1, 1 + 32));
+    try testing.expectEqual(@as(u32, 33), engineRequests(null, 33));
 }
 
 test "a model's own kv_quant and int8_prefill pick Splash's KV and activations; unset leaves Splash's defaults" {

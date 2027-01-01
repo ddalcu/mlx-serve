@@ -528,3 +528,43 @@ test "qwen3_5 MTP head: forwardLanes with dynamic NTK matches N solo steps at di
     try expectCloseArrays(row0, solo0.hidden_next, tol);
     try expectCloseArrays(row1, solo1.hidden_next, tol);
 }
+
+test "qwen3_5 MTP admission: only the selected sidecar outside the shard bill needs more room" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const preflight = @import("../../engines/mlx/runtime/preflight.zig");
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const a = testing.allocator;
+    var pk = fixture.Pack.init(0x47a1);
+    defer pk.deinit();
+    try pack.writePack(&pk, false, true, 8);
+    var p: served_test.Pair = undefined;
+    try p.open(&qwen3_5.table, &pk, pack.config(false, true, 8), .{});
+    defer p.close();
+    const model = preflight.modelDiskBytes(io, p.dir);
+    const loaded: *qwen3_5.Loaded = @ptrCast(@alignCast(p.xfm.plugin.?.model));
+    try testing.expect(plugin_head.loadWithRoom(io, a, &p.xfm, p.dir, .{ .weights = model, .available = preflight.loadRequirementBytes(model) }) == null);
+    try writeHead(p.dir, .{});
+    const file = "model-mtp.safetensors";
+    const bytes = (try p.tmp.dir.statFile(io, file, .{})).size;
+    const need = preflight.loadRequirementBytes(model + bytes);
+    try p.tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data = "{\"weight_map\":{\"w\":\"model.safetensors\"}}" });
+    try testing.expectEqual(model, preflight.modelDiskBytes(io, p.dir));
+    const short = plugin_head.loadWithRoom(io, a, &p.xfm, p.dir, .{ .weights = model, .available = need - 1 });
+    defer if (short) |h| plugin_head.destroy(h, a);
+    try testing.expect(short == null and loaded.head == null);
+    try p.tmp.dir.rename("model.safetensors.index.json", p.tmp.dir, "inactive", io);
+    try p.tmp.dir.createDirPath(io, "mtp");
+    try p.tmp.dir.rename(file, p.tmp.dir, "mtp/weights.safetensors", io);
+    try testing.expectEqual(model, preflight.modelDiskBytes(io, p.dir));
+    try testing.expect(plugin_head.loadWithRoom(io, a, &p.xfm, p.dir, .{ .weights = model, .available = need - 1 }) == null);
+    // The head fits exactly. Drafts can still use the trunk readout without a low-bit copy.
+    const h = plugin_head.loadWithRoom(io, a, &p.xfm, p.dir, .{ .weights = model, .available = need }) orelse return error.HeadNotLoaded;
+    defer plugin_head.destroy(h, a);
+    try testing.expect(h.draft_head == null and h.rerank_coarse == null);
+    var g = ops.Graph.init(a, p.xfm.s);
+    defer g.deinit();
+    const x = try hiddenRows(&g, 1, H, p.cfg.actDtype(), 42);
+    const token = try g.adopt(try h.draftSelect(&p.xfm, x, null));
+    try mlx.check(mlx.mlx_array_eval(token));
+    try testing.expectEqual(@as(usize, 1), mlx.mlx_array_size(token));
+}

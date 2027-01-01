@@ -196,6 +196,7 @@ pub const Metrics = struct {
     // signature; without these two the gap has no name on any surface.
     mlx_active_bytes: Gauge,
     mlx_cache_bytes: Gauge,
+    sushi_active_bytes: Gauge,
     // ANE prefill offload (`--ane-prefill`, A8): what the Neural Engine is
     // holding right now — int8 weight-copy bytes and covered layer count
     // (mlp + gdn) summed across resident engines. Zero whenever the offload
@@ -269,6 +270,7 @@ pub const Metrics = struct {
             .requests_prefilling = Gauge.init(),
             .mlx_active_bytes = Gauge.init(),
             .mlx_cache_bytes = Gauge.init(),
+            .sushi_active_bytes = Gauge.init(),
             .ane_int8_bytes = Gauge.init(),
             .ane_layers = Gauge.init(),
             .ngram_warm_bytes = Gauge.init(),
@@ -500,6 +502,7 @@ pub fn renderPrometheus(m: *const Metrics, w: *std.Io.Writer) !void {
     try writeGauge(w, "mlx_serve:prefill_tokens_expected", "Total tokens the in-flight prefill will forward, post-cache tail on the same scale as prefill_tokens_live (0 when idle; the bar's real target)", m.prefill_tokens_expected.load());
     try writeGauge(w, "mlx_serve:requests_prefilling", "Requests currently in the prefill phase", m.requests_prefilling.load());
     try writeGauge(w, "mlx_serve:mlx_active_bytes", "Bytes MLX's allocator currently has in use", m.mlx_active_bytes.load());
+    try writeGauge(w, "mlx_serve:sushi_active_bytes", "Bytes Sushi's allocator currently has in use", m.sushi_active_bytes.load());
     try writeGauge(w, "mlx_serve:mlx_cache_bytes", "Bytes parked in MLX's reclaimable buffer pool (held by the process, not in use)", m.mlx_cache_bytes.load());
     try writeGauge(w, "mlx_serve:ane_int8_bytes", "Bytes of int8 weight copies held by the ANE prefill offload (0 when off)", m.ane_int8_bytes.load());
     try writeGauge(w, "mlx_serve:ane_layers", "Layers covered by compiled ANE prefill programs, mlp + gdn (0 when off)", m.ane_layers.load());
@@ -692,6 +695,7 @@ pub fn renderJson(m: *const Metrics, sessions: []const Session, w: *std.Io.Write
         },
     );
     try w.print(
+        "\"sushi_active_bytes\":{d}," ++
             "\"weights_live_bytes\":{d}," ++
             "\"hot_cache_bytes\":{d}," ++
             "\"live_kv_bytes\":{d}," ++
@@ -704,6 +708,7 @@ pub fn renderJson(m: *const Metrics, sessions: []const Session, w: *std.Io.Write
             "\"batched_group_size\":{d}" ++
             "}},\"decode_serial\":{{",
         .{
+            m.sushi_active_bytes.load(),
             m.weights_live_bytes.load(),
             m.hot_cache_bytes.load(),
             m.live_kv_bytes.load(),

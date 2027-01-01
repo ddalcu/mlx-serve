@@ -817,8 +817,8 @@ half the room beside the weights`.
 ### An agent started from a piped script got `/dev/tty`
 Defect: from the console's `curl … | sh` launch, Bun agents died on `EINVAL … kqueue`, Grok exited and omp's terminal
 queries landed in the shell. Cause: macOS kqueue refuses `/dev/tty`. Fix: the agent's stdin is a dup of whichever of
-stderr/stdout is a terminal, riding the agent's `exec`; `website/agent.sh` writes the script to a file and execs it.
-Guard: `tests/test_launch_script.sh` [6], `tests/test_website_agent_install.sh` [3].
+stderr/stdout is a terminal, riding the agent's `exec`; the installer at `mlxserve.com/agent.sh` writes the script to a file and execs it.
+Guard: `tests/test_launch_script.sh` [6].
 
 ### A faulted CUDA context took the server down through an empty array
 Defect: after `illegal memory access` on an RTX 5060 Ti, Kokoro indexed an empty array and SIGSEGV'd. Cause: CUDA

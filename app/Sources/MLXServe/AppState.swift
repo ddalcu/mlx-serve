@@ -148,8 +148,7 @@ class AppState: ObservableObject {
                                               options: { [unowned self] in self.serverOptions },
                                               store: sidebarStore)
 
-    /// The sidebar's user-made groups (Move to Group). Each row names its own
-    /// group; a change that moves rows goes through the doors below.
+    /// Projects use the sidebar's existing group IDs and row placements.
     @Published var sidebarGroups = SidebarGroups() {
         didSet { sidebarStore?.saveGroups(sidebarGroups) }
     }
@@ -169,16 +168,45 @@ class AppState: ObservableObject {
         setSidebarPlacements(SidebarChatRows.dropped(id, onto: target, in: visible.compactMap { rows[$0] }))
     }
 
-    /// Move to Group, a drop on a group's heading, nil = out of every group.
+    /// Move to Project, a drop on a project's heading, nil = out of every project.
     /// The rows land among the group's undragged ones, by date.
     func moveToSidebarGroup(_ ids: some Sequence<UUID>, group: UUID?) {
         let moving = Set(ids).filter { sidebarGroup(of: $0) != group }
         setSidebarPlacements(Dictionary(uniqueKeysWithValues: moving.map { ($0, .init(group: group, position: nil)) }))
     }
 
-    func createSidebarGroup(named name: String, with ids: some Sequence<UUID>) {
-        guard let group = sidebarGroups.create(name) else { return }
-        moveToSidebarGroup(ids, group: group)
+    func createProject(at folder: URL, moving ids: Set<UUID> = []) {
+        guard let id = sidebarGroups.createProject(at: folder) else { return }
+        SecurityScopedBookmark.store(folder, name: SecurityScopedBookmark.projectFolderName(id))
+        if !ids.isEmpty { moveToSidebarGroup(ids, group: id) }
+        showConversation()
+        newChatSession(group: id)
+    }
+
+    func setProjectFolder(_ folder: URL, for id: UUID) {
+        let slot = SecurityScopedBookmark.projectFolderName(id)
+        if !SecurityScopedBookmark.store(folder, name: slot) { SecurityScopedBookmark.clear(name: slot) }
+        sidebarGroups.setRoot(id, to: folder.path)
+        syncProjectChats(in: id)
+    }
+
+    @discardableResult
+    private func syncProjectChat(_ chat: inout ChatSession) -> Bool {
+        guard let id = chat.groupId, sidebarGroups.root(of: id) != nil else { return false }
+        SecurityScopedBookmark.inheritProjectFolder(id, for: chat.id)
+        return sidebarGroups.syncWorkspace(of: &chat)
+    }
+
+    private func syncProjectChats(in project: UUID? = nil) {
+        var chats = chatSessions
+        var changed = false
+        for i in chats.indices where project == nil || chats[i].groupId == project {
+            if syncProjectChat(&chats[i]) { changed = true }
+        }
+        if changed {
+            chatSessions = chats
+            saveChatHistory()
+        }
     }
 
     /// Its rows and subgroups move up to its parent; nothing in it is deleted.
@@ -186,6 +214,7 @@ class AppState: ObservableObject {
         let parent = sidebarGroups.parent(of: id)
         setSidebarPlacements(SidebarChatRows.dissolving(id, into: parent, rows: sidebarRows))
         sidebarGroups.delete(id)
+        SecurityScopedBookmark.clear(name: SecurityScopedBookmark.projectFolderName(id))
     }
 
     private func setSidebarPlacements(_ placements: [UUID: SidebarChatRows.Placement]) {
@@ -193,7 +222,10 @@ class AppState: ObservableObject {
         var changed = false
         for i in chatSessions.indices {
             guard let p = placements[chatSessions[i].id] else { continue }
-            chatSessions[i].groupId = p.group
+            if chatSessions[i].groupId != p.group {
+                chatSessions[i].groupId = p.group
+                syncProjectChat(&chatSessions[i])
+            }
             chatSessions[i].sidebarPosition = p.position
             changed = true
         }
@@ -449,20 +481,24 @@ class AppState: ObservableObject {
         }
     }
 
-    /// Show the model browser — the ONE way in.
-    /// The fix a voice setup notice offers: the microphone's privacy pane, or Qwen3-ASR's download.
+    /// Open microphone privacy settings, offer another transcription model, or start the requested Qwen download.
     func fixVoiceSetup(_ issue: VoicePreflight.Issue) {
         if let s = VoicePreflight.settingsURLString(for: issue), let url = URL(string: s) {
             NSWorkspace.shared.open(url)
             return
         }
-        downloads.start(repoId: VoiceASR.repo) { [weak self] in
+        guard let repo = VoiceASR.downloadRepo(for: issue, engine: serverOptions.transcribeEngine, models: localModels) else {
+            showSettings()
+            return
+        }
+        downloads.start(repoId: repo) { [weak self] in
             self?.refreshModels()
             self?.server.rescanModels()
         }
         showModels(.downloads)
     }
 
+    /// Show the model browser — the ONE way in.
     func showModels(_ section: ModelBrowserSection? = nil) {
         chatWorkspace = .modelBrowserEntry(section: section, localModels: localModels)
         pendingChatOpenTick += 1
@@ -484,8 +520,8 @@ class AppState: ObservableObject {
     }
 
     /// Start a sandbox terminal (pi / hermes, or a plain shell for nil),
-    /// hot-mounted into the guest. A coding agent asks which folder it works
-    /// in; a plain shell opens on click in the Settings folder.
+    /// hot-mounted into the guest. Outside a project, agents ask for a folder
+    /// and a plain shell opens in the Settings folder.
     /// The ONE door for every "… in Sandbox" entry (tray, chip, sidebar).
     func startTerminal(agentId: String?, group: UUID? = nil) {
         let agent = SandboxAgentRegistry.all.first { $0.id == agentId }
@@ -493,7 +529,8 @@ class AppState: ObservableObject {
         // click handler races the menu's dismissal and sometimes never shows,
         // so the picker opens one run-loop turn later, once the menu is gone.
         DispatchQueue.main.async { [self] in
-            guard let workspace = terminalWorkspace(askingFor: agent?.displayName) else { return }
+            guard let workspace = sidebarGroups.terminalWorkspace(in: group, askingFor: agent?.displayName,
+                                                                 pick: pickTerminalFolder) else { return }
             let id = terminals.start(agent: agent, workspace: workspace)
             moveToSidebarGroup([id], group: group)
             showTerminal(id)
@@ -505,27 +542,18 @@ class AppState: ObservableObject {
     /// Terminal.app is no longer involved.
     func startTerminal(hostCLI cli: LauncherCLI, group: UUID? = nil) {
         DispatchQueue.main.async { [self] in
-            guard let workspace = terminalWorkspace(askingFor: cli == .shell ? nil : cli.displayName) else { return }
+            let name = cli == .shell ? nil : cli.displayName
+            guard let workspace = sidebarGroups.terminalWorkspace(in: group, askingFor: name,
+                                                                 pick: pickTerminalFolder) else { return }
             let id = terminals.startHost(cli: cli, workspace: workspace)
             moveToSidebarGroup([id], group: group)
             showTerminal(id)
         }
     }
 
-    /// The folder a new terminal opens in: the Settings default for a plain
-    /// shell (nil name), a picker for a coding agent. nil = the user cancelled.
-    private func terminalWorkspace(askingFor name: String?) -> String? {
-        guard let name else { return ChatSession.defaultWorkingDirectory }
-        let panel = OpenPanel.make()
-        panel.canChooseDirectories = true
-        panel.canChooseFiles = false
-        panel.allowsMultipleSelection = false
-        panel.canCreateDirectories = true
-        panel.directoryURL = URL(fileURLWithPath: ChatSession.defaultWorkingDirectory)
-        panel.message = "Choose the folder \(name) works in"
-        panel.prompt = "Open Terminal"
-        guard AppActivation.runModal(panel) == .OK, let url = panel.url else { return nil }
-        return url.path
+    private func pickTerminalFolder(_ name: String) -> String? {
+        WorkspacePicker.pickFolder(prompt: "Open Terminal", message: "Choose the folder \(name) works in",
+                                   directory: ChatSession.defaultWorkingDirectory)?.path
     }
 
     /// Close a terminal row (terminating a live session) and leave its pane.
@@ -1174,7 +1202,10 @@ class AppState: ObservableObject {
         session.agentId = agentId
         NewChatToggles.seed(&session, last: NewChatToggles.last(), globalMCP: mcpMode,
                             toolsOnlyWhenAsked: serverOptions.toolsOnlyWhenAsked)
-        session.groupId = group
+        if let group {
+            sidebarGroups.configureNewChat(&session, in: group)
+            SecurityScopedBookmark.inheritProjectFolder(group, for: session.id)
+        }
         chatSessions.insert(session, at: 0)
         activeChatId = session.id
         saveChatHistory()
@@ -1317,7 +1348,7 @@ class AppState: ObservableObject {
                                      name: SecurityScopedBookmark.defaultWorkspaceName)
         SecurityScopedBookmark.startAccessOnce(name: SecurityScopedBookmark.defaultWorkspaceName)
         agentMemory.recordDirectory(path)
-        chatSessions = ChatSession.retargeted(chatSessions, from: old, to: path)
+        chatSessions = ChatSession.retargeted(chatSessions, from: old, to: path, projects: sidebarGroups)
         saveChatHistory()
         AgentSandbox.shared.noteWorkspaceChanged(path, restartPinnedSessions: true)
     }
@@ -1347,7 +1378,8 @@ class AppState: ObservableObject {
         guard let source = chatSessions.first(where: { $0.id == sessionId }) else { return nil }
         let messages = ChatFork.prefix(source.messages, through: messageId)
         guard !messages.isEmpty else { return nil }
-        let fork = ChatFork.session(from: source, messages: messages)
+        var fork = ChatFork.session(from: source, messages: messages)
+        syncProjectChat(&fork)
         chatSessions.insert(fork, at: 0)
         activeChatId = fork.id
         sidebarSelection = [fork.id]
@@ -1647,6 +1679,7 @@ class AppState: ObservableObject {
         }
         chatSessions = chatStore?.load() ?? []
         sidebarGroups = sidebarStore?.loadGroups() ?? SidebarGroups()
+        syncProjectChats()
         activeChatId = chatSessions.first?.id
     }
 

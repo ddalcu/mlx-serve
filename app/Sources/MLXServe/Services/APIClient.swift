@@ -232,7 +232,8 @@ class APIClient {
         // Pre-Phase-G servers omit `state`/`loaded`/`bytes_resident` at the
         // top level. Default to `loaded=true` so existing single-model
         // behavior continues unchanged when a new app talks to an old server.
-        let topLoaded = first["loaded"] as? Bool ?? true
+        // A peer can advertise a model without reporting residency.
+        let topLoaded = first["loaded"] as? Bool ?? (first["lan_peer"] == nil)
         let topState = first["state"] as? String
         let topBytesResident = first["bytes_resident"] as? UInt64 ?? 0
         let topBytesOnDisk: UInt64? = {
