@@ -109,6 +109,14 @@ What a plugin's `AGENTS.md` leaves out: checkpoint layout, preprocessing contrac
 
 ### MiniMax-H3 (`minimax_h3`)
 
+For recorded dialogue on standard FL2VA, send `first_frame_image`, optional `last_frame_image` and `driving_audio` (base64 WAV) to `POST /v1/video/generations`. Use one local window, `turbo: false` and a pack with the audio VAE. The recording stays fixed during generation. Omit `init_video` and LoRAs.
+
+Set `num_frames` for the recording at 24 fps. The model rounds up to 5, 22, 39, … frames. Duration must fall between the requested and rounded lengths, with 25 ms tolerance. A 5 s recording with `num_frames: 120` returns 124 frames and 165,333 stereo samples per channel. For an exact 5 s export, keep 120 frames and 160,000 samples per channel from `audio_data` (base64 interleaved PCM16LE at 32 kHz).
+
+Use mono or stereo PCM16, PCM24 or float32 WAV at 8–384 kHz. The limit is 32 MiB after base64 encoding and 15 s after rounding the video length. Mono is duplicated, other rates are linearly resampled and the tail is trimmed or padded with silence.
+
+Two optional booleans let recorded FL2VA requests compare conditioning methods. Both default to false. `driving_audio_sinc` applies a band-limited filter to the encoder input while keeping the returned PCM identical. `driving_mlx_noise` samples the keyframe posterior from seed 42 and follows MLX Python's draw order for conditioning and video. Use a fixed request seed and `fast: false`, changing one field at a time. The fixture command in `tests/dump_minimax_h3_staged_noise.py` compares packed anchors, noise and the first update using fixed moments and model velocity.
+
 - Position coordinates are normalized by area on each axis, so the aspect ratio moves every one: raw indices give the wrong framing. RoPE covers 96 of the 128 head dims.
 - Video and audio have their own sigma shifts (12 and 3). The audio velocity is scaled by the ratio of the two clocks so both integrate on the video schedule; with Turbo it steps by the exact audio difference (`audioStepFactor`).
 - The visual VAE is a transformer whose positions normalize over the extent it is given, so a tile is not a slice of an untiled pass. Its 5-token chunks with 2 of overlap are trained in.

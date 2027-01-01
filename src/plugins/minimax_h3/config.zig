@@ -300,11 +300,20 @@ pub fn billedEncodeLift(video_vae: u64, held: u64, m: *const abi.Machine) u64 {
     return encodeLift(std.math.maxInt(u64), m.ram_total, room, video_vae + held);
 }
 
-/// A request with `init_video` reserves its encode stage too: the video VAE (its file bills the f32 encoder, which
-/// is smaller), one pass, the clip and the billed lift. Any other request reserves the load's peak (0 here); the step
-/// refuses a request that does not fit against live memory, by name (`plan`).
+/// Stereo f32 encoder, six full-rate 64-channel buffers plus the upload and PCM copies.
+pub fn drivingBytes(frames: u32) u64 {
+    return (128 << 20) + @as(u64, h3.temporalShape(frames).audio_t) * 800 * 2 * 64 * 4 * 6;
+}
+
 pub fn billRequest(dir: *const abi.PackDir, m: *const abi.Machine, body: abi.Str) callconv(.c) u64 {
-    const c = initCanvas(body.slice()) orelse return 0;
+    const c = encodeCanvas(body.slice()) orelse return 0;
+    if (c.driving) {
+        var cfg: [1 << 20]u8 = undefined;
+        var why: abi.Verdict = undefined;
+        const json = dir.readFile("config.json", &cfg, &why) orelse return 0;
+        if (!declaresTask(std.heap.page_allocator, json, "fl2va")) return 0;
+        return billLoad(dir, m) +| drivingBytes(c.frames) +| c.prompt_bytes * ROW_BYTES;
+    }
     const held = encodeHeldBytes(c.width, c.height, h3.temporalShape(c.frames).frame_count);
     const vae = dir.fileBytes("video_vae.safetensors");
     return @max(billLoad(dir, m), vae + held + billedEncodeLift(vae, held, m));
@@ -382,34 +391,61 @@ pub fn plan(in: PlanIn) Plan {
     };
 }
 
-const InitCanvas = struct { width: u32 = h3.DEFAULT_CANVAS.w, height: u32 = h3.DEFAULT_CANVAS.h, frames: u32 = h3.DEFAULT_FRAMES };
+// Consume every fragment of an escaped key even when it is too long to be a known field.
+// For a prompt only the decoded UTF-8 length matters, as a conservative token bound.
+fn stringBytes(sc: *std.json.Scanner, buf: []u8) ?usize {
+    var n: usize = 0;
+    while (true) {
+        const token = sc.next() catch return null;
+        const part: []const u8 = switch (token) {
+            .string, .partial_string => |s| s,
+            .partial_string_escaped_1 => &token.partial_string_escaped_1,
+            .partial_string_escaped_2 => &token.partial_string_escaped_2,
+            .partial_string_escaped_3 => &token.partial_string_escaped_3,
+            .partial_string_escaped_4 => &token.partial_string_escaped_4,
+            else => return null,
+        };
+        if (n + part.len <= buf.len) @memcpy(buf[n..][0..part.len], part);
+        n += part.len;
+        if (token == .string) return n;
+    }
+}
 
-/// The canvas of a body that carries `init_video`, read without copying its frames; null without one.
-fn initCanvas(body: []const u8) ?InitCanvas {
+fn promptBytes(sc: *std.json.Scanner) ?u64 {
+    return stringBytes(sc, &.{}) orelse return null;
+}
+
+const EncodeCanvas = struct { prompt_bytes: u64 = 0, driving: bool = false, width: u32 = h3.DEFAULT_CANVAS.w, height: u32 = h3.DEFAULT_CANVAS.h, frames: u32 = h3.DEFAULT_FRAMES };
+
+/// Read the requested encode geometry without copying uploaded media.
+fn encodeCanvas(body: []const u8) ?EncodeCanvas {
     var stack: [256]u8 = undefined;
     var fba = std.heap.FixedBufferAllocator.init(&stack);
     var sc = std.json.Scanner.initCompleteInput(fba.allocator(), body);
     if ((sc.next() catch return null) != .object_begin) return null;
-    var c: InitCanvas = .{};
+    var c: EncodeCanvas = .{};
     var has_init = false;
-    while (true) {
-        const key = switch (sc.next() catch return null) {
-            .string => |k| k,
-            else => break,
-        };
+    var key_buf: [16]u8 = undefined;
+    while ((sc.peekNextTokenType() catch return null) != .object_end) {
+        const len = stringBytes(&sc, &key_buf) orelse return null;
+        const key = if (len <= key_buf.len) key_buf[0..len] else "";
         const field: ?*u32 = if (std.mem.eql(u8, key, "width")) &c.width else if (std.mem.eql(u8, key, "height")) &c.height else if (std.mem.eql(u8, key, "num_frames")) &c.frames else null;
         if (field) |f| {
-            switch (sc.next() catch return null) {
-                .number => |n| f.* = std.fmt.parseInt(u32, n, 10) catch f.*,
-                .array_begin, .object_begin => return null,
-                else => {},
-            }
+            if ((sc.peekNextTokenType() catch return null) == .number) {
+                const token = sc.next() catch return null;
+                if (token == .number) f.* = std.fmt.parseInt(u32, token.number, 10) catch f.*;
+            } else sc.skipValue() catch return null;
+            continue;
+        }
+        if (std.mem.eql(u8, key, "driving_audio")) c.driving = (sc.peekNextTokenType() catch return null) != .null;
+        if (std.mem.eql(u8, key, "prompt") and (sc.peekNextTokenType() catch return null) == .string) {
+            c.prompt_bytes = promptBytes(&sc) orelse return null;
             continue;
         }
         if (std.mem.eql(u8, key, "init_video")) has_init = (sc.peekNextTokenType() catch return null) != .null;
         sc.skipValue() catch return null;
     }
-    return if (has_init) c else null;
+    return if (has_init or c.driving) c else null;
 }
 
 test "h3 staged-residency peak bills the BIGGEST stage, never a sum of disjoint ones" {
@@ -792,4 +828,31 @@ test "h3 plan: stock 768x448 REF2VA image+video request bills user refs on singl
     const chained_rows = worstChainRows(768, 448, 124, 0, false, 2, true, &refs, true);
     try std.testing.expectEqual(single_rows + 2426, chained_rows);
     try std.testing.expectEqual(single_held, requestEncodeHeld(768, 448, 124, false, 2, true, &refs));
+}
+
+test "minimax_h3 driving_audio: admission prices the stereo encoder only on FL2VA" {
+    const mem: @import("../../sdk/testing/fixture.zig").MemDir = .{ .files = &.{.{ .name = "config.json", .bytes = "{\"tasks\":[\"fl2va\"]}" }} };
+    const d = mem.packDir();
+    const small = billRequest(&d, &.{}, .of("{\"driving_audio\":\"AAAA\",\"num_frames\":56}"));
+    try std.testing.expectEqual(small + 3 * ROW_BYTES, billRequest(&d, &.{}, .of("{\"driving_audio\":\"AAAA\",\"prompt\":\"a\\nb\",\"num_frames\":56}")));
+    const large = billRequest(&d, &.{}, .of("{\"num_frames\":124,\"driving_audio\":\"AAAA\"}"));
+    try std.testing.expect(small >= 2 * 74400 * 64 * 4 and large > small);
+    const avatar: @import("../../sdk/testing/fixture.zig").MemDir = .{ .files = &.{.{ .name = "config.json", .bytes = "{\"tasks\":[\"refa2v\"]}" }} };
+    const realita = avatar.packDir();
+    try std.testing.expectEqual(0, billRequest(&realita, &.{}, .of("{\"driving_audio\":\"AAAA\"}")));
+    try std.testing.expectEqual(0, billRequest(&d, &.{}, .of("{\"driving_audio\":null}")));
+}
+
+test "minimax_h3 driving_audio: escaped field names cannot bypass admission" {
+    const mem: @import("../../sdk/testing/fixture.zig").MemDir = .{ .files = &.{.{ .name = "config.json", .bytes = "{\"tasks\":[\"fl2va\"]}" }} };
+    const d = mem.packDir();
+    const normal =
+        \\{"driving_audio":"AAAA","num_frames":56,"prompt":"aа😀"}
+    ;
+    const escaped = "{\"" ++ @as([1800]u8, @bitCast(@as([300][6]u8, @splat("\\u0061".*)))) ++ "\":0," ++
+        \\"driving_\u0061udio":"AAAA","num_fr\u0061mes":56,"\u0070rompt":"a\u0430\ud83d\ude00"}
+    ;
+    const expected = billRequest(&d, &.{}, .of(normal));
+    try std.testing.expect(expected > 7 * ROW_BYTES);
+    try std.testing.expectEqual(expected, billRequest(&d, &.{}, .of(escaped)));
 }
