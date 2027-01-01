@@ -4,6 +4,7 @@ const std = @import("std");
 const http_server = @import("server.zig");
 const log = @import("../../sdk/util/log.zig");
 const ablation = @import("../api/ablation.zig");
+const nowSecs = @import("../../sdk/util/io_util.zig").nowSecs;
 const keyfile = @import("../keyfile.zig");
 
 const Conn = @import("conn.zig").Conn;
@@ -334,7 +335,7 @@ pub fn apiKeyAuthorized(raw_headers: []const u8, raw_path: []const u8) bool {
         if (constTimeEql(xk, key)) return true;
     }
     if (findHeaderValueCI(raw_headers, "cookie")) |c| {
-        if (pairValue(c, ';', KEY_COOKIE)) |v| if (encodedKeyMatches(v, key)) return true;
+        if (pairValue(c, ';', LOGIN_COOKIE)) |v| if (loginPassValid(v, key, wallSecs())) return true;
     }
     var qbuf: [512]u8 = undefined;
     inline for (.{ "api_key", "key" }) |name| {
@@ -343,9 +344,38 @@ pub fn apiKeyAuthorized(raw_headers: []const u8, raw_path: []const u8) bool {
     return false;
 }
 
-/// The console's login cookie: the key as the form percent-encoded it. HttpOnly, so page
-/// scripts never read it; the browser sends it on the page load and on the console's own calls.
-const KEY_COOKIE = "mlx_serve_key";
+/// The console's login cookie: a pass signed with the key, so the browser never stores the key, a
+/// restart keeps the login and changing the key ends it. HttpOnly, so page scripts never read it.
+/// SameSite=Lax: under Strict a browser withholds it when a link on another site opens the page.
+const LOGIN_COOKIE = "mlx_serve_login";
+const LOGIN_SECS = 30 * 24 * 60 * 60;
+const Hmac = std.crypto.auth.hmac.sha2.HmacSha256;
+
+fn wallSecs() i64 {
+    return nowSecs(std.Io.Threaded.global_single_threaded.io());
+}
+
+fn loginPassTag(expires: []const u8, key: []const u8) [2 * Hmac.mac_length]u8 {
+    var mac: [Hmac.mac_length]u8 = undefined;
+    var h = Hmac.init(key);
+    h.update("mlx-serve console login\n");
+    h.update(expires);
+    h.final(&mac);
+    return std.fmt.bytesToHex(mac, .lower);
+}
+
+/// `<expiry, Unix seconds>.<HMAC-SHA256 of it under the key, hex>`.
+fn loginPass(buf: []u8, key: []const u8, expires: i64) ![]const u8 {
+    var num: [20]u8 = undefined;
+    const e = try std.fmt.bufPrint(&num, "{d}", .{expires});
+    return std.fmt.bufPrint(buf, "{s}.{s}", .{ e, &loginPassTag(e, key) });
+}
+
+fn loginPassValid(pass: []const u8, key: []const u8, now: i64) bool {
+    const dot = std.mem.indexOfScalar(u8, pass, '.') orelse return false;
+    if (!constTimeEql(pass[dot + 1 ..], &loginPassTag(pass[0..dot], key))) return false;
+    return (std.fmt.parseInt(i64, pass[0..dot], 10) catch return false) > now;
+}
 
 pub fn encodedKeyMatches(encoded: []const u8, key: []const u8) bool {
     var buf: [512]u8 = undefined;
@@ -359,20 +389,41 @@ pub fn cookieSafe(v: []const u8) bool {
     return true;
 }
 
+/// Drops the form-encoded blanks a pasted key brings along at either end; one of only blanks stays, a wrong key.
+fn trimEncodedBlanks(v: []const u8) []const u8 {
+    const blanks = [_][]const u8{ "+", "%20", "%09", "%0D", "%0A", "%0d", "%0a" };
+    var s = v;
+    trim: while (true) {
+        for (blanks) |b| {
+            if (std.mem.startsWith(u8, s, b)) {
+                s = s[b.len..];
+                continue :trim;
+            }
+            if (std.mem.endsWith(u8, s, b)) {
+                s = s[0 .. s.len - b.len];
+                continue :trim;
+            }
+        }
+        return if (s.len == 0) v else s;
+    }
+}
+
 /// The still-encoded `api_key` of the login form's POST, or null when this is not that POST.
 pub fn loginFormKey(method: []const u8, path: []const u8, content_type: []const u8, body: []const u8) ?[]const u8 {
     if (!std.mem.eql(u8, method, "POST") or !isRoute(path, "/")) return null;
     if (!std.mem.startsWith(u8, content_type, "application/x-www-form-urlencoded")) return null;
-    const v = pairValue(body, '&', "api_key") orelse return null;
+    const v = trimEncodedBlanks(pairValue(body, '&', "api_key") orelse return null);
     return if (cookieSafe(v)) v else null;
 }
 
 /// Trade an accepted key for the cookie and send the browser to the bare page, so the key
-/// never sits in the URL (`./` keeps a reverse proxy's path prefix).
-pub fn sendKeyCookie(stream: *Conn, encoded: []const u8) !void {
+/// never sits in the URL (`./` keeps a reverse proxy's path prefix). Drops the old cookie that held the key.
+pub fn sendLoginCookie(stream: *Conn, key: []const u8) !void {
     logHttpResponse("303 See Other", "", "");
-    var hdr_buf: [1024]u8 = undefined;
-    const hdr = std.fmt.bufPrint(&hdr_buf, "HTTP/1.1 303 See Other\r\nLocation: ./\r\nSet-Cookie: " ++ KEY_COOKIE ++ "={s}; Path=/; HttpOnly; SameSite=Strict\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", .{encoded}) catch return error.Overflow;
+    var pass_buf: [128]u8 = undefined;
+    const pass = try loginPass(&pass_buf, key, wallSecs() + LOGIN_SECS);
+    var hdr_buf: [512]u8 = undefined;
+    const hdr = std.fmt.bufPrint(&hdr_buf, "HTTP/1.1 303 See Other\r\nLocation: ./\r\nSet-Cookie: " ++ LOGIN_COOKIE ++ "={s}; Path=/; Max-Age={d}; HttpOnly; SameSite=Lax\r\nSet-Cookie: mlx_serve_key=; Path=/; Max-Age=0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", .{ pass, LOGIN_SECS }) catch return error.Overflow;
     try stream.writeAll(hdr);
     stream.length_framed = true;
 }
@@ -385,13 +436,11 @@ pub fn wantsLoginPage(method: []const u8, path: []const u8, raw_headers: []const
     return std.mem.indexOf(u8, accept, "text/html") != null;
 }
 
-/// The login form, saying so when a key was offered and refused. Script-free:
+/// The login form, saying so when a key was offered and refused (a login that ended is not one). Script-free:
 /// it POSTs the key back to `/` (`loginFormKey`), which answers with the cookie.
 pub fn loginPage(raw_headers: []const u8, raw_path: []const u8) []const u8 {
-    const cookie_key = if (findHeaderValueCI(raw_headers, "cookie")) |c| pairValue(c, ';', KEY_COOKIE) else null;
     const tried = findHeaderValueCI(raw_headers, "authorization") != null or
         findHeaderValueCI(raw_headers, "x-api-key") != null or
-        cookie_key != null or
         queryParamValue(raw_path, "api_key") != null or
         queryParamValue(raw_path, "key") != null;
     return if (tried) loginPageHtml("<p class=err>That key was not accepted. Try again.</p>") else loginPageHtml("");
@@ -505,18 +554,67 @@ test "a browser opening the page without the key gets a login form; API clients 
     try std.testing.expect(std.mem.indexOf(u8, loginPage("Authorization: Basic dTpi\r\n", "/"), "not accepted") != null);
 }
 
-test "the login form's key comes back as a cookie that authorizes the page and its API calls (#887)" {
-    const prev = http_server.g_api_key;
-    defer http_server.g_api_key = prev;
-    http_server.g_api_key = "a+b/c=";
-    // The form body is percent-encoded; its value is what the cookie stores.
+test "the login form's key is read from its own POST only (#887)" {
+    // The form body is percent-encoded.
     try std.testing.expectEqualStrings("a%2Bb%2Fc%3D", loginFormKey("POST", "/", "application/x-www-form-urlencoded", "api_key=a%2Bb%2Fc%3D").?);
     try std.testing.expect(loginFormKey("GET", "/", "application/x-www-form-urlencoded", "api_key=x") == null);
     try std.testing.expect(loginFormKey("POST", "/v1/models", "application/x-www-form-urlencoded", "api_key=x") == null);
     try std.testing.expect(loginFormKey("POST", "/", "application/json", "{}") == null);
-    try std.testing.expect(apiKeyAuthorized("Cookie: theme=dark; " ++ KEY_COOKIE ++ "=a%2Bb%2Fc%3D\r\n", "/v1/models"));
-    try std.testing.expect(!apiKeyAuthorized("Cookie: " ++ KEY_COOKIE ++ "=a%2Bb\r\n", "/v1/models"));
-    try std.testing.expect(!apiKeyAuthorized("Cookie: x" ++ KEY_COOKIE ++ "=a%2Bb%2Fc%3D\r\n", "/"));
+    // Blanks around a pasted key go; the key's own encoded `+` stays.
+    try std.testing.expectEqualStrings("%2Bb%2B", loginFormKey("POST", "/", "application/x-www-form-urlencoded", "api_key=+%20%09%2Bb%2B%0D%0A+").?);
+    try std.testing.expectEqualStrings("++", loginFormKey("POST", "/", "application/x-www-form-urlencoded", "api_key=++").?);
+    // What the router compares it with.
+    try std.testing.expect(encodedKeyMatches("a%2Bb%2Fc%3D", "a+b/c="));
+    try std.testing.expect(!encodedKeyMatches("a%2Bb", "a+b/c="));
+}
+
+test "a console login lasts 30 days, never holds the key, and ends with its date or its key" {
+    const prev = http_server.g_api_key;
+    defer http_server.g_api_key = prev;
+    http_server.g_api_key = "a+b/c=";
+
+    // What the browser is handed.
+    var sv: [2]std.posix.fd_t = undefined;
+    try std.testing.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
+    defer _ = std.c.close(sv[1]);
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var conn: Conn = undefined;
+    Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 0 } } } }, io);
+    try sendLoginCookie(&conn, "a+b/c=");
+    _ = std.c.close(sv[0]);
+    var buf: [1024]u8 = undefined;
+    const n = std.c.read(sv[1], &buf, buf.len);
+    try std.testing.expect(n > 0);
+    const head = buf[0..@intCast(n)];
+    const set = findHeaderValueCI(head, "set-cookie").?;
+    try std.testing.expect(std.mem.indexOf(u8, set, "; Path=/; Max-Age=2592000; HttpOnly; SameSite=Lax") != null);
+    try std.testing.expect(std.mem.indexOf(u8, head, "a+b/c=") == null and std.mem.indexOf(u8, head, "a%2Bb%2Fc%3D") == null);
+
+    try std.testing.expect(std.mem.indexOf(u8, head, "\r\nSet-Cookie: mlx_serve_key=; Path=/; Max-Age=0\r\n") != null);
+
+    // Sent back beside another cookie it authorizes; under another name, or as the key itself, it does not.
+    const pass = pairValue(set, ';', LOGIN_COOKIE).?;
+    var line: [256]u8 = undefined;
+    try std.testing.expect(apiKeyAuthorized(try std.fmt.bufPrint(&line, "Cookie: theme=dark; " ++ LOGIN_COOKIE ++ "={s}\r\n", .{pass}), "/v1/models"));
+    try std.testing.expect(!apiKeyAuthorized(try std.fmt.bufPrint(&line, "Cookie: x" ++ LOGIN_COOKIE ++ "={s}\r\n", .{pass}), "/"));
+    try std.testing.expect(!apiKeyAuthorized("Cookie: " ++ LOGIN_COOKIE ++ "=a%2Bb%2Fc%3D\r\n", "/"));
+    try std.testing.expect(!apiKeyAuthorized("Cookie: mlx_serve_key=a%2Bb%2Fc%3D\r\n", "/"));
+    // The signed date is the 30 days the browser was told, and the gate holds the cookie to it.
+    try std.testing.expect(loginPassValid(pass, "a+b/c=", wallSecs() + LOGIN_SECS - 60));
+    try std.testing.expect(!loginPassValid(pass, "a+b/c=", wallSecs() + LOGIN_SECS));
+    var pbuf: [128]u8 = undefined;
+    const ended = try loginPass(&pbuf, "a+b/c=", wallSecs());
+    try std.testing.expect(!apiKeyAuthorized(try std.fmt.bufPrint(&line, "Cookie: " ++ LOGIN_COOKIE ++ "={s}\r\n", .{ended}), "/"));
+    // A login that ended is asked for again, not called a wrong key.
+    try std.testing.expect(std.mem.indexOf(u8, loginPage("Cookie: " ++ LOGIN_COOKIE ++ "=1.00\r\n", "/"), "not accepted") == null);
+
+    const p = try loginPass(&pbuf, "k", 1000);
+    try std.testing.expect(loginPassValid(p, "k", 999));
+    try std.testing.expect(!loginPassValid(p, "k", 1000)); // its date has come
+    try std.testing.expect(!loginPassValid(p, "other", 999)); // the key was changed
+    var forged: [128]u8 = undefined;
+    try std.testing.expect(!loginPassValid(try std.fmt.bufPrint(&forged, "9{s}", .{p}), "k", 999)); // a later date
+    for ([_][]const u8{ "", ".", "1000", "1000.", p[0 .. p.len - 1] }) |bad| try std.testing.expect(!loginPassValid(bad, "k", 999));
 }
 
 test "sessionTagAllowed: loopback cache transfer does not extend to a client behind a same-host proxy" {
