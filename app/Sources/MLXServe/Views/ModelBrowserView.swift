@@ -1499,7 +1499,7 @@ private struct ModelBrowserRow: View {
                         .font(.app(.caption))
                         .foregroundStyle(.tertiary)
                         .lineLimit(1)
-                    if model.speechPackHint == nil, let reason = model.incompatibleReason {
+                    if let reason = model.rowNotes.reason {
                         Text(L10n.text(reason))
                             .font(.app(.caption2))
                             .foregroundStyle(.red.opacity(0.8))
@@ -1584,17 +1584,20 @@ private struct ModelBrowserRow: View {
 
     @ViewBuilder
     private var speechPackLine: some View {
-        switch model.speechPackHint {
+        switch model.rowNotes.speechPack {
         case .inMedia(let name):
             Button { appState.showModels(.media) } label: {
-                Text(L10n.format("Get %@ in Models > Media", name)).font(.app(.caption2))
+                Text(L10n.format("The %@ this app runs is in Models > Media", name))
+                    .font(.app(.caption2))
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             .buttonStyle(.link)
         case .noInAppDownload:
-            Text(L10n.text("No in-app download. Supertonic is converted on your Mac."))
+            Text(L10n.text("No in-app download. The app runs Supertonic 3, converted on your Mac."))
                 .font(.app(.caption2))
                 .foregroundStyle(.secondary)
-                .lineLimit(1)
+                .fixedSize(horizontal: false, vertical: true)
         case nil:
             EmptyView()
         }

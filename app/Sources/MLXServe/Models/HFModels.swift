@@ -404,13 +404,18 @@ struct HFModel: Identifiable, Codable {
     var speechPackHint: SpeechPackHint? {
         guard !isCompatible else { return nil }
         let kinds = [config?.modelType].compactMap { $0 } + (tags ?? [])
-        // Many Kokoro uploads carry no config and no "kokoro" tag, only the name.
-        let namedKokoro = pipelineTag == "text-to-speech"
-            && (id.split(separator: "/").last?.lowercased().hasPrefix("kokoro-") ?? false)
-        if kinds.contains("kokoro") || namedKokoro { return .inMedia("Kokoro") }
+        // Many uploads carry no config and no family tag, only the name.
+        let spokenName = pipelineTag == "text-to-speech"
+            ? id.split(separator: "/").last?.lowercased() ?? "" : ""
+        if kinds.contains("kokoro") || spokenName.hasPrefix("kokoro-") { return .inMedia("Kokoro") }
         if kinds.contains("gradium_phonon_tts") { return .inMedia("Phonon") }
-        if kinds.contains("supertonic") { return .noInAppDownload }
+        if kinds.contains("supertonic") || spokenName.hasPrefix("supertonic-3") { return .noInAppDownload }
         return nil
+    }
+
+    /// The lines under a Discover row's name.
+    var rowNotes: (reason: String?, speechPack: SpeechPackHint?) {
+        (incompatibleReason, speechPackHint)
     }
 
     /// Human-readable reason why this model isn't compatible. The row renders

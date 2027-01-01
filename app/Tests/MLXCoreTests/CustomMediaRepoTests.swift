@@ -50,6 +50,19 @@ final class CustomMediaRepoTests: XCTestCase {
         XCTAssertNil(repo("x/whisper", tags: [], pipeline: "text-to-speech").speechPackHint)
     }
 
+    func testASpeechPackHintKeepsTheReasonTheRowHasNoDownload() {
+        let hebrew = repo("x/Kokoro-82M-Hebrew", tags: ["kokoro"], pipeline: "text-to-speech")
+        XCTAssertEqual(hebrew.rowNotes.speechPack, .inMedia("Kokoro"))
+        XCTAssertNotNil(hebrew.rowNotes.reason)
+        XCTAssertEqual(hebrew.rowNotes.reason, hebrew.incompatibleReason)
+    }
+
+    func testASupertonic3UploadWithNoTagOrModelTypeIsKnownByName() {
+        let mlx = repo("mlx-community/supertonic-3", tags: ["mlx", "text-to-speech"], pipeline: "text-to-speech")
+        XCTAssertEqual(mlx.speechPackHint, .noInAppDownload)
+        XCTAssertNil(repo("x/supertonic-3-notes", tags: [], pipeline: "text-generation").speechPackHint)
+    }
+
     func testMediaRepoDetectedFromConfigModelTypeAndJudgedByStructure() {
         var m = repo("antocorr/MiniMax-H3-FL2VA-MLX-Serve-2bit-text-encoder",
                      tags: ["mlx", "mlx-serve"], pipeline: "text-to-video",
