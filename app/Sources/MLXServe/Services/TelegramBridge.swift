@@ -57,6 +57,9 @@ final class TelegramBridge: ObservableObject {
     /// engine (see the type doc).
     private lazy var engine = ChatTurnEngine(appState: appState)
 
+    /// The chat was deleted while this reply was being written: nothing goes to the phone.
+    private var replyDeleted = false
+
     private var pollTask: Task<Void, Never>?
     /// Debounces `reconcile()`: every Settings keystroke mutates `serverOptions`
     /// (→ didSet → reconcile), so applying immediately would tear down + restart
@@ -134,6 +137,14 @@ final class TelegramBridge: ObservableObject {
         pollTask?.cancel()
         pollTask = nil
         status = .off
+    }
+
+    /// These chats are being deleted: end their turns before their messages are set aside.
+    func stopTurns(for ids: Set<UUID>) {
+        for id in ids where engine.activeTurnSessionIds.contains(id) {
+            replyDeleted = true
+            engine.stop(sessionId: id)
+        }
     }
 
     // MARK: - Poll loop
@@ -352,7 +363,8 @@ final class TelegramBridge: ObservableObject {
         }
     }
 
-    private func sendReply(token: String, chatId: Int64, reply: String) async {
+    private func sendReply(token: String, chatId: Int64, reply: String?) async {
+        guard let reply else { return }
         for chunk in TelegramAPI.splitForTelegram(reply) {
             await send(token: token, chatId: chatId, text: chunk)
         }
@@ -361,8 +373,9 @@ final class TelegramBridge: ObservableObject {
     /// Run one turn through the canonical engine against the chat's hidden
     /// session and return the final assistant text. `images`/`audio` are the
     /// decoded attachments (when the loaded model can consume them).
+    /// nil when the chat was deleted meanwhile.
     private func generateReply(chatId: Int64, senderName: String, text: String,
-                               images: [ChatImage]? = nil, audio: [ChatAudio]? = nil) async -> String {
+                               images: [ChatImage]? = nil, audio: [ChatAudio]? = nil) async -> String? {
         let cfg = appState.serverOptions.telegram
         let sessionId = sessionId(for: chatId, senderName: senderName, agentMode: cfg.agentMode)
         let workspace = Self.agentWorkspace
@@ -380,6 +393,7 @@ final class TelegramBridge: ObservableObject {
             telegramChatId: chatId)   // so the agent's createTask reports back here
         turnConfig.confinedToWorkspace = !resolved.autoApprove
 
+        replyDeleted = false
         engine.runTurn(
             sessionId: sessionId,
             userText: text,
@@ -403,6 +417,8 @@ final class TelegramBridge: ObservableObject {
         isProcessing = true
         defer { isProcessing = false }
         await awaitEngineIdle()
+        guard !replyDeleted,
+              appState.chatSessions.contains(where: { $0.id == sessionId }) else { return nil }
         return lastAssistantText(sessionId: sessionId)
     }
 

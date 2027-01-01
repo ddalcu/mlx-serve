@@ -396,9 +396,9 @@ final class AttachmentStoreTests: XCTestCase {
         let src = try source("Sources/MLXServe/AppState.swift")
         let callers = src.components(separatedBy: "AttachmentStore.remove(")
         XCTAssertEqual(callers.count - 1, 3,
-                       "expected exactly three removal sites: deleteSessions, deleteMessage and deleteTurn")
+                       "expected exactly three removal sites: commitChatDeletion, deleteMessage and deleteTurn")
         XCTAssertTrue(src.contains("removablePaths(orphanedBy:"))
-        XCTAssertTrue(src.contains("removablePaths(deleting:"))
+        XCTAssertTrue(src.contains("removableAttachments(surviving:"))
     }
 
     func testADeleteNeverReachesOutsideTheRoot() throws {

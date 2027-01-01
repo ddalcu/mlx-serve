@@ -131,6 +131,11 @@ class AppState: ObservableObject {
     /// Sidebar selection (multi-select). Bind the sidebar List to this set so
     /// macOS-style multi-selection (Cmd/Shift click, drag) works naturally.
     @Published var sidebarSelection: Set<UUID> = []
+    /// The chats deleted since the Undo bar came up, while they can still be undone.
+    @Published private(set) var deletedChats: DeletedChats?
+    private var deletionTimer: Task<Void, Never>?
+    var undoWindow: Duration = .seconds(8)
+    var attachmentRoot = AttachmentStore.root
     /// Chats waiting on the delete confirmation. It lives out here rather than
     /// in the sidebar because the File menu's ⌘⌫ has to reach it too, and two
     /// confirmations for one decision is how they start disagreeing; the
@@ -769,6 +774,7 @@ class AppState: ObservableObject {
                                                object: nil, queue: nil) { [weak self] _ in
             MainActor.assumeIsolated {
                 self?.chatEngine.stop()
+                self?.commitChatDeletion()
                 self?.saveChatHistory()
             }
         }
@@ -1294,33 +1300,25 @@ class AppState: ObservableObject {
     }
 
     /// Delete a set of sessions — the ONE deletion path, whether the sidebar's
-    /// multi-select asked or a single row did. Kill any background processes
-    /// those sessions started (otherwise they survive untracked for the rest of
-    /// the app's life), drop attached indexes and the security-scoped bookmarks
-    /// (a deleted chat must not keep durable access to folders it was granted),
-    /// then drop the session objects. If the active chat was among them, adopt
-    /// the first VISIBLE session — a hidden one is a transcript the sidebar
-    /// cannot point at.
+    /// multi-select asked or a single row did. The sessions leave at once and can
+    /// be brought back for a few seconds (`commitChatDeletion` does the rest);
+    /// a delete in that time joins the offer and restarts it.
+    /// If the active chat was among them, adopt the first VISIBLE session — a
+    /// hidden one is a transcript the sidebar cannot point at.
     func deleteSessions(_ ids: Set<UUID>) {
         guard !ids.isEmpty else { return }
-        // Attachments the deleted chats own. Computed BEFORE the sessions go,
-        // and spared when a surviving chat still names the same file: a fork
-        // COPIES its messages, so two conversations can point at one picture.
-        for path in AttachmentStore.removablePaths(deleting: ids, in: chatSessions) {
-            AttachmentStore.remove(path)
+        // Stopped first, so what is held for Undo is what Stop leaves.
+        for id in ids where chatEngine.activeTurnSessionIds.contains(id) {
+            chatEngine.stop(sessionId: id)
+            chatEngine.markActivitySeen(id)
         }
-        for id in ids {
-            processRegistry.killSession(id)
-            documentIndexes[id]?.cancel()
-            documentIndexes.removeValue(forKey: id)
-            SecurityScopedBookmark.clear(name: SecurityScopedBookmark.workingFolderName(id))
-            SecurityScopedBookmark.clear(name: SecurityScopedBookmark.attachedFolderName(id))
-        }
+        telegramBridge.stopTurns(for: ids)
+        let deleted = DeletedChats(ids, from: chatSessions, activeId: activeChatId)
         chatSessions.removeAll { ids.contains($0.id) }
-        // Stop the in-flight turns that belonged to these sessions — otherwise
-        // they ghost-run invisibly with no Stop control anywhere, and no server
-        // restart can clear them. The sweep is per turn: only the deleted
-        // chats' turns stop. See ChatTurnEngine.stopIfOrphaned / TurnLedger.orphaned.
+        if !deleted.sessions.isEmpty {
+            if deletedChats == nil { deletedChats = deleted } else { deletedChats?.add(deleted) }
+        }
+        // No turn may outlive its session. See ChatTurnEngine.stopIfOrphaned.
         chatEngine.stopIfOrphaned()
         if let active = activeChatId, ids.contains(active) {
             activeChatId = visibleChatSessions.first?.id
@@ -1331,6 +1329,41 @@ class AppState: ObservableObject {
         // about nothing (or, worse, re-present after the deletion it asked for).
         pendingChatDeletion = nil
         saveChatHistory()
+        guard !deleted.sessions.isEmpty else { return }
+        deletionTimer?.cancel()
+        deletionTimer = Task { [weak self, undoWindow] in
+            try? await Task.sleep(for: undoWindow)
+            guard !Task.isCancelled else { return }
+            self?.commitChatDeletion()
+        }
+    }
+
+    func undoDeleteChats() {
+        guard let deleted = deletedChats else { return }
+        deletionTimer?.cancel()
+        deletedChats = nil
+        chatSessions = deleted.restored(into: chatSessions, groups: sidebarGroups)
+        if let active = deleted.activeId { activeChatId = active }
+        saveChatHistory()
+    }
+
+    /// Ends the offer: kill what those chats started, drop their indexes and folder
+    /// grants (a deleted chat must not keep durable access), remove their files.
+    func commitChatDeletion() {
+        guard let deleted = deletedChats else { return }
+        deletionTimer?.cancel()
+        deletedChats = nil
+        chatEngine.stopIfOrphaned()   // drops their steering notes
+        for path in deleted.removableAttachments(surviving: chatSessions, root: attachmentRoot) {
+            AttachmentStore.remove(path)
+        }
+        for id in deleted.ids {
+            processRegistry.killSession(id)
+            documentIndexes[id]?.cancel()
+            documentIndexes.removeValue(forKey: id)
+            SecurityScopedBookmark.clear(name: SecurityScopedBookmark.workingFolderName(id))
+            SecurityScopedBookmark.clear(name: SecurityScopedBookmark.attachedFolderName(id))
+        }
     }
 
     /// Apply a new DEFAULT agent workspace picked in Settings: persist the
@@ -1567,7 +1600,7 @@ class AppState: ObservableObject {
         // `truncateMessages` deliberately does not do this - regenerate and
         // edit-and-resend truncate and then rebuild the turn from the very same
         // `ChatImage` values, paths included.
-        for path in AttachmentStore.removablePaths(orphanedBy: dropped, in: chatSessions) {
+        for path in AttachmentStore.removablePaths(orphanedBy: dropped, in: chatSessions + (deletedChats?.sessions ?? [])) {
             AttachmentStore.remove(path)
         }
         chatSessions[sIdx].updatedAt = Date()
@@ -1583,7 +1616,7 @@ class AppState: ObservableObject {
         else { return }
         let dropped = Array(chatSessions[sIdx].messages[range])
         chatSessions[sIdx].messages.removeSubrange(range)
-        for path in AttachmentStore.removablePaths(orphanedBy: dropped, in: chatSessions) {
+        for path in AttachmentStore.removablePaths(orphanedBy: dropped, in: chatSessions + (deletedChats?.sessions ?? [])) {
             AttachmentStore.remove(path)
         }
         chatSessions[sIdx].updatedAt = Date()
@@ -1668,7 +1701,7 @@ class AppState: ObservableObject {
         chatStore?.save(chatSessions)
     }
 
-    private func loadChatHistory() {
+    func loadChatHistory() {
         do {
             let store = try ChatStore(legacySidebar: LegacySidebar(defaults: .standard))
             chatStore = store

@@ -304,7 +304,8 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
     /// defense in depth for any future removal path.
     func stopIfOrphaned() {
         let existing = Set(appState.chatSessions.map(\.id))
-        steering.retain(only: existing)
+        // A deleted chat keeps its note while Undo can still bring it back.
+        steering.retain(only: existing.union(appState.deletedChats?.ids ?? []))
         for sid in ledger.orphaned(existingSessions: existing) {
             stop(sessionId: sid)
             activity.markSeen(sid)
@@ -566,7 +567,7 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
 
     /// Stop one session's in-flight turn; other sessions keep streaming.
     func stop(sessionId: UUID) {
-        guard ledger.activeSessionIds.contains(sessionId) else { return }
+        guard let turn = ledger.turns[sessionId]?.token else { return }
         tasks[sessionId]?.cancel()
         tasks[sessionId] = nil
         approvals.withdraw(sessionId)
@@ -582,6 +583,8 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
         }
         appState.updateLastMessage(in: sessionId, streaming: false)
         appState.finishRevisions(in: sessionId)
+        // The cancelled task drops it too, but only after a delete has read the chat.
+        dropPendingReply(turn: turn)
         appState.saveChatHistory()
         publishTurnState()
     }
