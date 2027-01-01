@@ -15,6 +15,7 @@ const http_server = @import("../http/server.zig");
 const LoadedModel = @import("../registry/registry.zig").LoadedModel;
 const request_model = @import("request_model.zig");
 const AblationSetting = @import("../registry/model_settings.zig").AblationSetting;
+const ModelConfig = @import("../../sdk/config/model.zig").ModelConfig;
 
 const manifest_format = "mlx-serve-ablation";
 const max_manifest_version = 2;
@@ -284,8 +285,8 @@ fn readRows(a: std.mem.Allocator, bytes: []const u8, name: []const u8, rows: u32
 /// The model a request runs on, as far as a profile cares.
 pub const Served = struct {
     hidden: u32,
-    /// The served plugin declares `Caps.ablation`.
-    serves: bool,
+    /// Why it runs no ablation (`declined`); null where every rank of it does.
+    declined: ?[]const u8,
     /// It declares `Caps.ablation_layers`.
     layers: bool = false,
     /// Lowercase hex sha256 of the pack's `config.json`; null when it could not be read.
@@ -356,7 +357,7 @@ fn select(s: *const Set, f: field_mod.Field, served: Served, msg_buf: []u8) Outc
     const name = f.profile;
     const p = s.find(name) orelse return bad(std.fmt.bufPrint(msg_buf, "unknown ablation profile '{s}'", .{clip(name)}) catch "unknown ablation profile");
     if (p.refused) |why| return bad(std.fmt.bufPrint(msg_buf, "ablation profile '{s}' was refused at load: {s}", .{ p.name, why }) catch "ablation profile was refused at load");
-    if (!served.serves) return bad("this model does not serve ablation");
+    if (served.declined) |why| return bad(why);
     if (!served.layers and (p.rows > 0 or p.sites != 0)) return bad("this model's plugin does not serve an ablation profile with layers or sites");
     const p_hidden = p.direction.len / @max(p.rows, 1);
     if (p_hidden != served.hidden) return bad(std.fmt.bufPrint(msg_buf, "ablation profile '{s}' is for another model (hidden size {d}, the model's is {d})", .{ p.name, p_hidden, served.hidden }) catch "ablation profile is for another model");
@@ -403,15 +404,15 @@ pub fn headerLine(buf: []u8, sel: Selected) []const u8 {
 pub fn forRequest(conn: *Conn, root: std.json.ObjectMap, lm: *LoadedModel) ?Refusal {
     const field = root.get("ablation") orelse return forModelSetting(conn, lm);
     const set = if (http_server.g_ablation) |*s| s else null;
-    const config = lm.config orelse return bad("this model does not serve ablation").refused;
-    const serves = if (config.plugin) |pb| pb.parsed.caps.ablation else false;
+    const config = lm.config orelse return bad(not_served).refused;
+    const why = declined(config);
     // The pack's config is read only for a request that holds the key (`resolve` checks it first).
     const authorized = if (set) |s| if (conn.ablation_key) |k| s.keyMatches(k) else false else false;
     const served: Served = .{
         .hidden = config.hidden_size,
-        .serves = serves,
-        .layers = serves and config.plugin.?.parsed.caps.ablation_layers,
-        .config_sha256 = if (authorized and serves) modelDigest(conn.io, lm) else null,
+        .declined = why,
+        .layers = why == null and config.plugin.?.parsed.caps.ablation_layers,
+        .config_sha256 = if (authorized and why == null) modelDigest(conn.io, lm) else null,
     };
     const sel = switch (resolve(set, field, conn.ablation_key, served, &conn.ablation_header)) {
         .refused => |r| {
@@ -443,10 +444,21 @@ pub fn resolveSetting(io: std.Io, lm: *LoadedModel, msg_buf: []u8) SettingOutcom
     return settingFor(&entry, if (http_server.g_ablation) |*g| g else null, servedFor(io, lm), msg_buf);
 }
 
+const not_served = "this model does not serve ablation";
+const not_split = "this model serves ablation, but not split over Macs this way (--dist)";
+
+/// Why `config` runs no ablation, or null. The workers of a layer split are sent none, and a tensor plugin's workers
+/// without slots keep nothing per request.
+fn declined(config: *const ModelConfig) ?[]const u8 {
+    const pb = config.plugin orelse return not_served;
+    if (!pb.parsed.caps.ablation) return not_served;
+    return if (config.dist_span != null or config.dist_dsv41 != null or config.dist_tensor_slots == 0) not_split else null;
+}
+
 fn servedFor(io: std.Io, lm: *LoadedModel) Served {
-    const config = lm.config orelse return .{ .hidden = 0, .serves = false, .config_sha256 = null };
-    const serves = if (config.plugin) |pb| pb.parsed.caps.ablation else false;
-    return .{ .hidden = config.hidden_size, .serves = serves, .layers = serves and config.plugin.?.parsed.caps.ablation_layers, .config_sha256 = if (serves) modelDigest(io, lm) else null };
+    const config = lm.config orelse return .{ .hidden = 0, .declined = not_served, .config_sha256 = null };
+    const why = declined(config);
+    return .{ .hidden = config.hidden_size, .declined = why, .layers = why == null and config.plugin.?.parsed.caps.ablation_layers, .config_sha256 = if (why == null) modelDigest(io, lm) else null };
 }
 
 fn settingFor(entry: *const AblationSetting, set: ?*const Set, served: Served, msg_buf: []u8) SettingOutcome {
@@ -636,11 +648,11 @@ test "ablation request: every refusal row of the failure matrix, and the key nev
     defer set.deinit();
     var sha: [64]u8 = undefined;
     @memcpy(&sha, sha_a);
-    const served: Served = .{ .hidden = 4, .serves = true, .config_sha256 = sha };
+    const served: Served = .{ .hidden = 4, .declined = null, .config_sha256 = sha };
     var buf: [256]u8 = undefined;
     const field = try json(a, "{\"profile\":\"good\",\"strength\":0.5}");
     const Case = struct { set: ?*const Set, field: []const u8, key: ?[]const u8, served: Served, code: u16, says: []const u8 };
-    const other: Served = .{ .hidden = 4, .serves = true, .config_sha256 = @splat('c') };
+    const other: Served = .{ .hidden = 4, .declined = null, .config_sha256 = @splat('c') };
     const cases = [_]Case{
         .{ .set = null, .field = "{\"profile\":\"good\"}", .key = test_key, .served = served, .code = 400, .says = "not enabled" },
         .{ .set = &set, .field = "{\"profile\":\"good\"}", .key = null, .served = served, .code = 401, .says = "missing" },
@@ -654,8 +666,8 @@ test "ablation request: every refusal row of the failure matrix, and the key nev
         .{ .set = &set, .field = "{\"profile\":\"good\",\"strength\":\"1\"}", .key = test_key, .served = served, .code = 400, .says = "[0, 30]" },
         .{ .set = &set, .field = "{\"profile\":\"nope\"}", .key = test_key, .served = served, .code = 400, .says = "unknown ablation profile 'nope'" },
         .{ .set = &set, .field = "{\"profile\":\"broken\"}", .key = test_key, .served = served, .code = 400, .says = "refused at load" },
-        .{ .set = &set, .field = "{\"profile\":\"good\"}", .key = test_key, .served = .{ .hidden = 4, .serves = false, .config_sha256 = sha }, .code = 400, .says = "does not serve" },
-        .{ .set = &set, .field = "{\"profile\":\"good\"}", .key = test_key, .served = .{ .hidden = 8, .serves = true, .config_sha256 = sha }, .code = 400, .says = "hidden size" },
+        .{ .set = &set, .field = "{\"profile\":\"good\"}", .key = test_key, .served = .{ .hidden = 4, .declined = not_served, .config_sha256 = sha }, .code = 400, .says = "does not serve" },
+        .{ .set = &set, .field = "{\"profile\":\"good\"}", .key = test_key, .served = .{ .hidden = 8, .declined = null, .config_sha256 = sha }, .code = 400, .says = "hidden size" },
         .{ .set = &set, .field = "{\"profile\":\"layered\"}", .key = test_key, .served = served, .code = 400, .says = "layers or sites" },
         .{ .set = &set, .field = "{\"profile\":\"good\"}", .key = test_key, .served = other, .code = 400, .says = "digest differs" },
         // `prefix_cache` is a model setting's field; a request body that names it is an unknown field.
@@ -672,7 +684,7 @@ test "ablation request: every refusal row of the failure matrix, and the key nev
         try testing.expect(std.mem.indexOf(u8, r.msg, test_key) == null);
         if (c.key) |k| try testing.expect(std.mem.indexOf(u8, r.msg, k) == null);
     }
-    const layers: Served = .{ .hidden = 4, .serves = true, .layers = true, .config_sha256 = sha };
+    const layers: Served = .{ .hidden = 4, .declined = null, .layers = true, .config_sha256 = sha };
     try testing.expect(resolve(&set, try json(a, "{\"profile\":\"layered\"}"), test_key, layers, &buf) == .selected);
     const run = resolve(&set, field, test_key ++ "\n", served, &buf);
     try testing.expect(run == .selected and run.selected.strength == 0.5);
@@ -696,7 +708,7 @@ test "ablation model setting: it runs without a key and may share the cache; one
     defer set.deinit();
     var sha: [64]u8 = undefined;
     @memcpy(&sha, sha_a);
-    const served: Served = .{ .hidden = 4, .serves = true, .config_sha256 = sha };
+    const served: Served = .{ .hidden = 4, .declined = null, .config_sha256 = sha };
     var buf: [256]u8 = undefined;
     const none: AblationSetting = .none;
     try testing.expect(settingFor(&none, &set, served, &buf) == .none);
@@ -708,7 +720,7 @@ test "ablation model setting: it runs without a key and may share the cache; one
         .{ .entry = "{\"strength\":1}", .set = &set, .served = served, .says = "malformed: ablation.profile is required" },
         .{ .entry = "{\"profile\":\"good\"}", .set = null, .served = served, .says = "--ablation-profiles" },
         .{ .entry = "{\"profile\":\"nope\"}", .set = &set, .served = served, .says = "cannot run: unknown ablation profile 'nope'" },
-        .{ .entry = "{\"profile\":\"good\"}", .set = &set, .served = .{ .hidden = 4, .serves = false, .config_sha256 = sha }, .says = "cannot run: this model does not serve ablation" },
+        .{ .entry = "{\"profile\":\"good\"}", .set = &set, .served = .{ .hidden = 4, .declined = not_served, .config_sha256 = sha }, .says = "cannot run: this model does not serve ablation" },
     };
     for (cases) |c| {
         const got = settingFor(&try settingOf(a, c.entry), c.set, c.served, &buf);
@@ -766,6 +778,23 @@ test "ablation key file: mode, length and trim rules" {
     try testing.expect(std.c.symlink(path_z, link_z) == 0);
     try testing.expectError(error.NotRegular, readKey(a, link));
     try testing.expectError(error.Unreadable, readKey(a, "/nonexistent/key"));
+}
+
+test "ablation declined: a group whose workers would run a request plain, by another name than a model without ablation" {
+    var binding: @import("../../engines/mlx/plugin/config.zig").Binding = .{ .table = undefined };
+    var config: ModelConfig = .{ .plugin = &binding };
+    try testing.expectEqualDeep(@as(?[]const u8, not_served), declined(&config));
+    binding.parsed.caps.ablation = true;
+    for ([_]?u32{ null, 1, 0 }, [_]?[]const u8{ null, null, not_split }) |slots, want| {
+        config.dist_tensor_slots = slots;
+        try testing.expectEqualDeep(want, declined(&config));
+    }
+    // Split by layers, as a `ModelTable.dist` plugin and as DeepSeek-V4.1.
+    config = .{ .plugin = &binding, .dist_span = .{ .start = 0, .end = 1, .total = 2 } };
+    try testing.expectEqualDeep(@as(?[]const u8, not_split), declined(&config));
+    config = .{ .plugin = &binding };
+    config.pairDsv41(.{ .lo = 1, .hi = 2, .worker = false });
+    try testing.expectEqualDeep(@as(?[]const u8, not_split), declined(&config));
 }
 
 test "ablation model digest: hashed once per load, the cached value served after" {

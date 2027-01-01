@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Ablation works on outside plugins under `--dist tensor`**, profiles with a row per layer included: every Mac runs the request's ablation, and a split that cannot is refused by name.
+
 ## v27.1.1 — Bigger models. Faster answers.
 
 ![MLX-Serve v27.1.1 — Panda holding sushi and a wave. Qwen4 35B on a 24 GB Mac, HY4.1 Flash on a 96 GB Mac. Sushi is back. Meet Splash.](https://raw.githubusercontent.com/ddalcu/mlx-serve/main/media/v27.1.1/banner.png)

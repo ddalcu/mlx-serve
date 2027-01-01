@@ -38,10 +38,18 @@ pub fn cacheVariant(of: anytype) u64 {
 }
 
 /// The bytes a slot under `ablation` holds beyond its prompt's bill, on each rank: its write and read tables (f32), once
-/// where the model keeps the slot's ablation and once in each forward's table (`abi.Ablation`). Admission adds them.
-pub fn billBytes(ablation: ?Request) u64 {
+/// where the model keeps the slot's ablation, once in each forward's table (`abi.Ablation`) and, in a tensor plugin's
+/// group (`tensor_slots`), once where a worker keeps the request's. Admission adds them.
+pub fn billBytes(ablation: ?Request, tensor_slots: ?u32) u64 {
     const a = ablation orelse return 0;
-    return 2 * (@as(u64, a.direction.len) + a.read.len) * @sizeOf(f32);
+    const copies: u64 = if (tensor_slots == null) 2 else 3;
+    return copies * (@as(u64, a.direction.len) + a.read.len) * @sizeOf(f32);
+}
+
+test "ablation bill: a tensor plugin's group holds the tables once more" {
+    const a: Request = .{ .direction = &.{ 1, 0, 0, 1 }, .read = &.{ 1, 0, 0, 1 }, .rows = 2, .strength = 1, .key = 9 };
+    for ([_]?u32{ null, 4 }, [_]u64{ 64, 96 }) |slots, want| try std.testing.expectEqual(want, billBytes(a, slots));
+    try std.testing.expectEqual(@as(u64, 0), billBytes(null, 4));
 }
 
 test "ablation cache variant: an isolated ablation's key or the adapter's id, salted by +glp and the cache group" {

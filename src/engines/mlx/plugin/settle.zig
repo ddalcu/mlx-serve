@@ -9,6 +9,7 @@ const ple = @import("../../../plugins/qwen4_exp/ple.zig");
 const ForwardCtx = @import("../forward_ctx.zig").ForwardCtx;
 const Transformer = @import("../transformer.zig").Transformer;
 const Bound = @import("driver.zig").Bound;
+const distributed = @import("../cluster/distributed.zig");
 
 const MAX_GROUP = 64;
 
@@ -22,6 +23,11 @@ pub fn slotId(b: *Bound, ctx: *ForwardCtx) u32 {
             // Warmup's shell never passes through request teardown.
             if (p.selected == ForwardCtx.shell_slot) releaseId(b, p.selected);
             b.tensor_live += 1;
+            // Without its ablation on every rank the generation must not step: the group ends.
+            if (ctx.ablation) |*a| distributed.broadcastPluginTpArm(p, ctx.plugin_slot, a) catch |err| {
+                p.breakTensorLink();
+                log.err("[dist] tensor slot ablation failed: {s}\n", .{@errorName(err)});
+            };
         };
     }
     return ctx.plugin_slot;
@@ -97,7 +103,7 @@ pub fn release(xfm: *Transformer, ctx: *ForwardCtx) void {
 
 fn releaseId(b: *Bound, id: u32) void {
     if (b.dist_peer) |p| {
-        if (p.namesSlots()) @import("../cluster/distributed.zig").broadcastPluginTpFree(p, id);
+        if (p.namesSlots()) distributed.broadcastPluginTpFree(p, id);
         if (p.tensor_slots != 0 and id != ForwardCtx.shell_slot) b.tensor_live -= 1;
     }
     if (b.host_prefix) |h| h.release(id);

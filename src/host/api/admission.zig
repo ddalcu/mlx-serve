@@ -48,7 +48,7 @@ pub fn checkAttentionMemory(allocator: std.mem.Allocator, stream: *Conn, prompt_
     const kv_bits: u8 = if (kv_override) |kv| (if (kv.isSym8()) @as(u8, 9) else if (kv.isQuant()) kv.bits else 0) else abi.kv_configured;
     var bill: abi.Bill = .{};
     // The request's ablation tables are memory beside the prompt, as its media rows are.
-    const extra = media_bytes +| ablation_req.billBytes(stream.ablation);
+    const extra = media_bytes +| ablation_req.billBytes(stream.ablation, config.dist_tensor_slots);
     if (table().admit(config, .of(lm.id), .of(prompt_ids), max_tokens, kv_bits, enable_mtp, extra, &bill)) return true;
     // A refusal quotes the numbers it compared, hot cache included; everything the cache holds
     // is evictable here by construction (the withheld case took the deferral arm).
