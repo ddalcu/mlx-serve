@@ -78,7 +78,8 @@ final class TelegramPairingTests: XCTestCase {
         looped.truncationNotice = .init(cause: .repetitionLoop, maxTokens: 16)
         var card = ChatMessage(role: .assistant, content: "")
         card.errorNotice = ChatErrorNotice(kind: .generic, message: "HTTP 500: boom")
-        let gaveUp = ChatMessage(role: .assistant, content: ChatTurnEngine.roundLimitText)
+        var gaveUp = ChatMessage(role: .assistant, content: ChatTurnEngine.roundLimitText)
+        gaveUp.agentGiveUp = .roundLimit
         var errored = ChatMessage(role: .assistant, content: "half an answer\n\n[Server Error: GPU gave up]")
         errored.serverError = "GPU gave up"
         var errorOnly = ChatMessage(role: .assistant, content: "\n\n[Server Error: GPU gave up]")
@@ -93,8 +94,10 @@ final class TelegramPairingTests: XCTestCase {
                                     ([goal, partial, gaveUp], ""),
                                     ([goal, partial, toolResult], "")] {
             let task = ScheduledTask(title: "Digest", goal: "go", trigger: .dailyAt(hour: 9, minute: 0))
-            var run = TaskRun(taskId: task.id, status: .failed)
-            run.summary = TaskScheduler.outcome(of: transcript).summary
+            let outcome = TaskScheduler.outcome(of: transcript)
+            XCTAssertEqual(outcome.status, .failed)
+            var run = TaskRun(taskId: task.id, status: outcome.status)
+            run.summary = outcome.summary
             let file = TaskPaths.transcriptFile(task.id, run.id)
             try FileManager.default.createDirectory(atPath: TaskPaths.runDir(task.id, run.id),
                                                     withIntermediateDirectories: true)

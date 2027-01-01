@@ -167,6 +167,12 @@ final class TaskSchedulerHelpersTests: XCTestCase {
         XCTAssertEqual(empty.summary, "Run produced no output.")
     }
 
+    func testRunWithOnlyTheUserGoalFails() {
+        let outcome = TaskScheduler.outcome(of: [goal])
+        XCTAssertEqual(outcome.status, .failed)
+        XCTAssertEqual(outcome.summary, "Run ended before the model answered.")
+    }
+
     // MARK: - Stale-run reconciliation (startup heal)
 
     func testReconcileStaleRunsFailsOrphanedRunningRuns() {

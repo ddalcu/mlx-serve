@@ -485,7 +485,8 @@ final class TaskScheduler: ObservableObject {
         if last.agentGiveUp != nil {
             return (.failed, String(last.content.prefix(280)))
         }
-        if last.role == .assistant, last.media?.isEmpty != false,
+        if last.role != .assistant { return (.failed, L10n.text("Run ended before the model answered.")) }
+        if last.media?.isEmpty != false,
            last.content.replacingOccurrences(of: "<pad>", with: "")
                .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return (.failed, L10n.text("Run ended before the model answered."))
