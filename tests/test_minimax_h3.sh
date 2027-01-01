@@ -235,6 +235,137 @@ png += chunk(b"IEND", b"")
 open(sys.argv[1], "wb").write(png)
 PY
 B64=$(base64 < "$IMG" | tr -d '\n')
+# FL2VA driving audio survives a disconnect and retry, including the tail past the last full VAE hop.
+python3 - "$PORT" "$B64" "$LOG" <<'PY'
+import base64, http.client, io, json, pathlib, socket, struct, sys, time, wave
+port, image, path = sys.argv[1:]
+log = pathlib.Path(path)
+pcm = b"".join(struct.pack("<hh", i - 3333, 9000 - i) for i in range(6667))
+
+def recording(samples, channels=2, rate=32000):
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wav:
+        wav.setparams((channels, 2, rate, 0, "NONE", ""))
+        wav.writeframes(samples)
+    return base64.b64encode(buf.getvalue()).decode()
+
+body = dict(prompt="Two color fields", width=256, height=256, num_frames=5, steps=2, seed=3,
+            first_frame_image=image, last_frame_image=image, fast=False, turbo=False,
+            driving_audio=recording(pcm))
+
+def post(**extra):
+    c = http.client.HTTPConnection("127.0.0.1", int(port), timeout=900)
+    c.request("POST", "/v1/video/generations", json.dumps({**body, **extra}),
+              {"Content-Type": "application/json", "Connection": "close"})
+    if extra.get("stream"):
+        c.sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+    return c.getresponse()
+
+for key in ["driving_audio_sinc", "driving_mlx_noise"]:
+    with post(**{key: "true"}) as r:
+        assert r.status == 400 and key.encode() in r.read(512)
+
+for extra in [dict(driving_audio="QUJD"), dict(num_frames=22), dict(chain_windows=2),
+              dict(init_video={"frames": [image] * 5}, init_step=1), dict(turbo=True, steps=4)]:
+    with post(**extra) as r:
+        msg = r.read(512)
+        assert r.status == 400 and b"driving_audio" in msg, (extra.keys(), r.status, msg)
+
+def events(r):
+    assert r.status == 200 and r.getheader("Content-Type", "").startswith("text/event-stream")
+    for line in r:
+        if line.startswith(b"data: "):
+            yield json.loads(line[6:])
+
+def disconnect(stage, step, **extra):
+    before = log.stat().st_size
+    with post(stream=True, **extra) as r:
+        assert any(e.get("stage") == stage and e["step"] == step for e in events(r))
+    for _ in range(120):
+        if b"job cancelled: the client left" in log.read_bytes()[before:]:
+            return
+        time.sleep(1)
+    raise AssertionError("H3 ignored the disconnect")
+
+disconnect("Generating", 1)
+with post(stream=True) as r:
+    d = next(e for e in events(r) if e["type"] == "complete")
+assert (d["format"], d["frames"], d["width"], d["height"], d["fps"]) == ("rgb8", 5, 256, 256, 24)
+assert len(base64.b64decode(d["data"])) == 5 * 256 * 256 * 3
+assert (d["audio_format"], d["audio_channels"], d["audio_sample_rate"]) == ("pcm_s16le", 2, 32000)
+assert base64.b64decode(d["audio_data"]) == pcm
+print("PASS: FL2VA driving_audio refusals, cancellation and byte-exact stereo retry")
+
+# Hold the seed and both pictures fixed. A mux-only implementation would return identical video.
+mono = recording(struct.pack("<h", 8192) * 4800, 1, 24000)
+with post(driving_audio=mono) as r:
+    assert r.status == 200, (r.status, r.read(512))
+    other = json.load(r)
+assert base64.b64decode(other["audio_data"]) == struct.pack("<hh", 8192, 8192) * 6400 + bytes(267 * 4)
+pixels = base64.b64decode(other["data"])
+assert len(pixels) == 5 * 256 * 256 * 3 and pixels != base64.b64decode(d["data"])
+print("PASS: changing only the recording changes RGB and returns padded 24 kHz mono as 32 kHz stereo")
+
+with post(driving_audio=mono, driving_mlx_noise=True, driving_audio_sinc=True) as r:
+    assert r.status == 200, (r.status, r.read(512))
+    staged = json.load(r)
+assert staged["audio_data"] == other["audio_data"]
+assert base64.b64decode(staged["data"]) != pixels
+print("PASS: staged MLX conditioning changes RGB while preserving the recording")
+
+# Only the last window hears the changed samples. Neither join may move or crossfade the master.
+chain = dict(chain_windows=3, chain_total_frames=12, last_frame_image=None,
+             chain_prompts=["two fields", "they move", "they stop"])
+for change in [dict(chain_total_frames=9), dict(chain_total_frames=14), dict(chain_prompts=["one"]),
+               dict(chain_prompts=["one", " ", "three"]), dict(last_frame_image=image)]:
+    with post(**{**chain, **change}) as r:
+        assert r.status == 400 and b"chain_" in r.read(512)
+disconnect("Window 2/3: Generating", 3, **chain, driving_audio=recording(bytes(16000 * 4)))
+
+def take(tail, last_prompt="they stop"):
+    track = bytes(12000 * 4) + struct.pack("<hh", tail, -tail) * 4000
+    prompts = chain["chain_prompts"][:-1] + [last_prompt]
+    with post(**{**chain, "chain_prompts": prompts}, driving_audio=recording(track), stream=True) as r:
+        seen = set()
+        for event in events(r):
+            if event["type"] == "complete":
+                assert seen == {1, 2, 3} and event["frames"] == 12
+                assert base64.b64decode(event["audio_data"]) == track
+                rgb = base64.b64decode(event["data"])
+                assert len(rgb) == 12 * 256 * 256 * 3
+                return rgb
+            if event.get("stage", "").endswith(": Generating"):
+                seen.add(int(event["stage"].split()[1].split("/")[0]))
+    raise AssertionError("chain had no completion")
+quiet, loud = take(0), take(16000)
+join = 9 * 256 * 256 * 3
+assert quiet[:join] == loud[:join] and quiet[join:] != loud[join:]
+changed = take(0, "the entire scene fills with bright red spinning circles")
+assert quiet[:join] == changed[:join] and quiet[join:] != changed[join:]
+print("PASS: driven three-window trim, exact PCM and isolated last-window audio and prompt changes")
+
+# Exercise the full 17-frame conditioning path on a small canvas.
+track = struct.pack("<hh", 111, -333) * 56000
+disconnect("Window 2/2: Encoding history", 0, num_frames=22, chain_windows=2,
+           chain_total_frames=42, last_frame_image=None, driving_audio=recording(track))
+before = log.stat().st_size
+with post(num_frames=22, chain_windows=2, chain_total_frames=42, last_frame_image=None,
+          driving_audio=recording(track)) as r:
+    assert r.status == 200, (r.status, r.read(512))
+    continued = json.load(r)
+assert continued["frames"] == 42 and base64.b64decode(continued["audio_data"]) == track
+assert b"chain history: 17 frames, 30 stereo hops" in log.read_bytes()[before:]
+print("PASS: recorded handoff carries video and audio history")
+
+with post(num_frames=22, chain_windows=2, chain_total_frames=42, last_frame_image=None,
+          driving_audio=recording(track), driving_mlx_noise=True) as r:
+    assert r.status == 200, (r.status, r.read(512))
+    trial = json.load(r)
+assert trial["frames"] == 42 and base64.b64decode(trial["audio_data"]) == track
+assert trial["data"] != continued["data"]
+print("PASS: staged posterior and noise preserve the master through a recorded join")
+PY
+[ $? -eq 0 ] || rc=1
 python3 -c "import json,sys;json.dump({'prompt':'a static abstract scene of two solid color fields','num_frames':5,'width':256,'height':256,'steps':12,'seed':3,'fast':False,'first_frame_image':sys.argv[1]}, open('/tmp/test_h3_fl2va_req.json','w'))" "$B64"
 FL=/tmp/test_h3_fl2va.json
 code=$(curl -s --max-time 900 -X POST "http://127.0.0.1:$PORT/v1/video/generations" -H 'Content-Type: application/json' \

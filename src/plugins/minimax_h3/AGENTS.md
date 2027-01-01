@@ -24,6 +24,17 @@ a student runs exactly its own), `seed`, `turbo` (needs `turbo_lora.safetensors`
 `chain_windows` 1-6 (FL2VA keyframes or REF2VA/FastH3-Omni tail continuation; `num_frames` per window), `first_frame_image` / `last_frame_image`, `ref_images` /
 `ref_videos` (`{frames, audio}`) / `ref_audios` + `ref_image_size` (REF2VA only; chained windows reserve 1 `ref_videos` / combined ref slot), `lora_paths`/`lora_scales`.
 A two-time pack samples only its trained step counts (`two_time.sigma_grids`), default `default_steps`; no `turbo`.
+`driving_audio` on standard FL2VA requires `first_frame_image` and the audio VAE. Optional last frame and `fast` work.
+Use local windows without Turbo, LoRAs or `init_video`. Send a mono/stereo PCM16, PCM24 or float32 WAV
+(8–384 kHz, up to 32 MiB base64). The delivered clip must fit 15 seconds. Match the requested through snapped
+duration at 24 fps, with 25 ms tolerance. The response carries the recording as stereo PCM16 at 32 kHz,
+linearly resampled and trimmed or zero-padded at the end to round(frames × 32000 / 24) samples per channel.
+Only the VAE input fits whole 800-sample hops. The sampler holds the target audio rows at clean time throughout.
+`driving_audio_sinc` filters only VAE input. `driving_mlx_noise` samples anchor posteriors in NTHWC order and draws video noise in NCTHW before packing. Both are opt-in booleans specific to standard recorded FL2VA.
+With driven `chain_windows` 2 or 3, set `chain_total_frames` to the recording length. Each window snaps to at most
+124 frames. Optional `chain_prompts` replaces the prompt per window. The shared frame belongs to both encodes.
+Slice the master by absolute frame position. Never crossfade it. Refuse a last keyframe if the tail is trimmed.
+Recorded chains carry a complete 17-frame clip before the shared still when available. Keep all five video latents and include the still in the 30-hop audio history. Colour-match only the delivered RGB.
 `init_video` (`{frames, audio}`, frames exactly `width`x`height` and the snapped count) + `init_step` k in [1, steps-1]:
 the target starts at `(1-σ_k)·x0 + σ_k·noise` (audio at its own clock's σ) and steps k..steps-1 run; PDD and chains refuse.
 No `audio` = a silent clip (a zero soundtrack noised like a real one); to keep the original sound, send it, and a

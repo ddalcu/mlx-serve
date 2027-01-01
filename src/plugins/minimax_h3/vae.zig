@@ -36,6 +36,7 @@ const MfLinear = @import("../mage_flow/mage_flow.zig").MfLinear;
 const geometry = @import("geometry.zig");
 pub const DecCfg = geometry.DecCfg;
 const preview = @import("../../sdk/media/preview.zig");
+const Progress = @import("../../sdk/media/progress.zig").Progress;
 
 const Weights = model_mod.Weights;
 const S = mlx.mlx_stream;
@@ -55,7 +56,7 @@ pub const TILE_SIZE: u32 = geometry.VAE_TILE;
 /// (-clip_length) % ratio_t = 3 — frames shaved off the front of each decode.
 pub const FRAME_PRE_PADDING: u32 = (VAE_RATIO_T - (CLIP_LENGTH % VAE_RATIO_T)) % VAE_RATIO_T;
 /// ceil(clip_length / ratio_t) = 5 latent tokens per chunk.
-pub const TOKENS_CHUNK_SIZE: u32 = (CLIP_LENGTH + VAE_RATIO_T - 1) / VAE_RATIO_T;
+pub const TOKENS_CHUNK_SIZE: u32 = geometry.HISTORY_T;
 /// (-token_drop) % tokens_chunk_size = 2.
 pub const TOKEN_OVERLAP: u32 = (TOKENS_CHUNK_SIZE - (TOKEN_DROP % TOKENS_CHUNK_SIZE)) % TOKENS_CHUNK_SIZE;
 /// max(overlap * ratio_t - pre_padding, 0) = 5 cross-faded frames.
@@ -366,6 +367,17 @@ const DecBlockW = struct {
 /// `mean + exp(0.5 * clamp(logvar, -30, 20)) * eps` over [1, 48, ...] moments, rounded through f16 like the
 /// release: f32 [1, 24, ...], owned by `g`.
 pub fn samplePosterior(g: *ops.Graph, moments: mlx.mlx_array, seed: u64) !mlx.mlx_array {
+    return posterior(g, moments, seed, null, 0);
+}
+
+const PosteriorLayout = enum { anchor, history };
+
+/// Staged keyframes draw in NTHWC order. The history encoder has already converted its moments to NCTHW.
+pub fn stagedPosterior(g: *ops.Graph, moments: mlx.mlx_array, layout: PosteriorLayout, index: usize) !mlx.mlx_array {
+    return posterior(g, moments, 42, layout, index);
+}
+
+fn posterior(g: *ops.Graph, moments: mlx.mlx_array, seed: u64, layout: ?PosteriorLayout, index: usize) !mlx.mlx_array {
     var sg = g.scope();
     defer sg.deinit();
     const half = @divExact(ops.shape(moments)[1], 2);
@@ -373,7 +385,16 @@ pub fn samplePosterior(g: *ops.Graph, moments: mlx.mlx_array, seed: u64) !mlx.ml
     const logvar = try sg.sliceAxis(moments, 1, half, 2 * half);
     const lv = try sg.call(mlx.mlx_clip, .{ logvar, try sg.scalar(-30, .float32), try sg.scalar(20, .float32) });
     const sd = try sg.exp(try sg.mul(lv, try sg.scalar(0.5, .float32)));
-    const eps = try sg.adopt(try h3.randomNormal(ops.shape(mean), seed, mlx.mlx_dtype.float32, sg.s));
+    const dims = ops.shape(mean);
+    const rng = @import("staged_noise.zig");
+    const eps = if (layout) |order| switch (order) {
+        .anchor => blk: {
+            const shape = [_]c_int{ dims[0], dims[2], dims[3], dims[4], dims[1] };
+            const noise = try sg.adopt(try rng.normal(&shape, seed, index, sg.s));
+            break :blk try sg.transpose(noise, &.{ 0, 4, 1, 2, 3 });
+        },
+        .history => try sg.adopt(try rng.normal(dims, seed, index, sg.s)),
+    } else try sg.adopt(try h3.randomNormal(dims, seed, mlx.mlx_dtype.float32, sg.s));
     const z = try sg.add(mean, try sg.mul(sd, eps));
     return g.keep(try sg.astype(try sg.astype(z, .float16), .float32));
 }
@@ -1891,7 +1912,7 @@ pub const Encoder = struct {
         defer _ = mlx.mlx_array_free(nthwc);
 
         const moments = if (pt == 1)
-            try self.adaptiveEncode(nthwc, ph, pw, alloc, s)
+            try self.adaptiveEncode(nthwc, ph, pw, alloc, s, null)
         else
             try self.encodeTemporal(nthwc, pt, ph, pw, alloc, s);
         defer _ = mlx.mlx_array_free(moments);
@@ -1900,6 +1921,33 @@ pub const Encoder = struct {
         const mean24 = try sliceAxis(moments, 1, 0, 24, s);
         defer _ = mlx.mlx_array_free(mean24);
         return self.normalize(mean24, s);
+    }
+
+    /// A complete history clip keeps all five latents. Only padded target windows drop the tail.
+    pub fn encodeHistory(self: *const Encoder, pixels: mlx.mlx_array, pool_lift: u64, alloc: std.mem.Allocator, s: S, progress: ?Progress, staged: bool) !mlx.mlx_array {
+        const lift = pool.Cap.raise(pool_lift);
+        defer lift.restore();
+        var g = ops.Graph.init(alloc, s);
+        defer g.deinit();
+        const shape = mlx.getShape(pixels);
+        if (shape[2] != CLIP_LENGTH) return error.RefLatentDepthMismatch;
+        const x = try g.adopt(try encoderInput(pixels, s));
+        const moments = try g.adopt(if (fitsSingleTile(@intCast(shape[3])) and fitsSingleTile(@intCast(shape[4])))
+            try self.encodeMoments(x, s)
+        else
+            try self.encodeTiled(x, alloc, s, progress));
+        if (mlx.getShape(moments)[2] != TOKENS_CHUNK_SIZE) return error.RefLatentDepthMismatch;
+        const latents = if (staged) try stagedPosterior(&g, moments, .history, 0) else try samplePosterior(&g, moments, 42);
+        return self.normalize(latents, s);
+    }
+
+    pub fn encodeStagedAnchor(self: *const Encoder, pixels: mlx.mlx_array, index: usize, pool_lift: u64, alloc: std.mem.Allocator, s: S, progress: ?Progress) !mlx.mlx_array {
+        const lift = pool.Cap.raise(pool_lift);
+        defer lift.restore();
+        var g = ops.Graph.init(alloc, s);
+        defer g.deinit();
+        const moments = try g.adopt(try self.imageMomentsProgress(pixels, alloc, s, progress));
+        return self.normalize(try stagedPosterior(&g, moments, .anchor, index), s);
     }
 
     /// Realita fixes the posterior draw independently of the diffusion seed.
@@ -1915,11 +1963,15 @@ pub const Encoder = struct {
     /// One image's posterior moments (`pixels` [1,3,1,H,W] in [-1, 1]) -> [1, 48, 1, H/16, W/16] f32: mean, then
     /// log-variance, un-normalized — for a caller that samples the posterior instead of taking its mean.
     pub fn imageMoments(self: *const Encoder, pixels: mlx.mlx_array, alloc: std.mem.Allocator, s: S) !mlx.mlx_array {
+        return self.imageMomentsProgress(pixels, alloc, s, null);
+    }
+
+    fn imageMomentsProgress(self: *const Encoder, pixels: mlx.mlx_array, alloc: std.mem.Allocator, s: S, progress: ?Progress) !mlx.mlx_array {
         const pshp = mlx.getShape(pixels);
         if (pshp[2] != 1) return error.NotAnImage;
         const nthwc = try encoderInput(pixels, s);
         defer _ = mlx.mlx_array_free(nthwc);
-        return self.adaptiveEncode(nthwc, @intCast(pshp[3]), @intCast(pshp[4]), alloc, s);
+        return self.adaptiveEncode(nthwc, @intCast(pshp[3]), @intCast(pshp[4]), alloc, s, progress);
     }
 
     /// `(z - latents_mean) / latents_std` per channel, [1, 24, T, H, W].
@@ -1960,9 +2012,12 @@ pub const Encoder = struct {
     }
 
     /// Single pass or spatially tiled, per the reference's `_adaptive_encode`.
-    fn adaptiveEncode(self: *const Encoder, x: mlx.mlx_array, ph: u32, pw: u32, alloc: std.mem.Allocator, s: S) !mlx.mlx_array {
-        if (fitsSingleTile(ph) and fitsSingleTile(pw)) return self.encodeMoments(x, s);
-        return self.encodeTiled(x, alloc, s);
+    fn adaptiveEncode(self: *const Encoder, x: mlx.mlx_array, ph: u32, pw: u32, alloc: std.mem.Allocator, s: S, progress: ?Progress) !mlx.mlx_array {
+        if (!fitsSingleTile(ph) or !fitsSingleTile(pw)) return self.encodeTiled(x, alloc, s, progress);
+        const moments = try self.encodeMoments(x, s);
+        errdefer _ = mlx.mlx_array_free(moments);
+        if (progress) |p| if (p.boundary()) return error.Cancelled;
+        return moments;
     }
 
     /// The reference's `encode_temporal`. The 17-frame clip is what the VAE was
@@ -1999,7 +2054,7 @@ pub const Encoder = struct {
             const lo: c_int = @intCast(i * CLIP_LENGTH);
             const clip = try sliceAxis(padded, 1, lo, lo + @as(c_int, @intCast(CLIP_LENGTH)), s);
             defer _ = mlx.mlx_array_free(clip);
-            outs[i] = try self.adaptiveEncode(clip, ph, pw, alloc, s);
+            outs[i] = try self.adaptiveEncode(clip, ph, pw, alloc, s, null);
             built += 1;
         }
         const cat = if (chunks == 1) try contig(outs[0], s) else try concat(outs, 2, s);
@@ -2012,7 +2067,7 @@ pub const Encoder = struct {
 
     /// Reference `tiled_encode`: encode raw pixel tiles, blend each against its
     /// RAW up/left neighbour at LATENT granularity, trim, assemble.
-    fn encodeTiled(self: *const Encoder, nhwc: mlx.mlx_array, alloc: std.mem.Allocator, s: S) !mlx.mlx_array {
+    fn encodeTiled(self: *const Encoder, nhwc: mlx.mlx_array, alloc: std.mem.Allocator, s: S, progress: ?Progress) !mlx.mlx_array {
         const shp = mlx.getShape(nhwc);
         const ph: u32 = @intCast(shp[2]);
         const pw: u32 = @intCast(shp[3]);
@@ -2038,6 +2093,7 @@ pub const Encoder = struct {
                 defer _ = mlx.mlx_array_free(tile);
                 raw[i * nx + j] = try self.encodeMoments(tile, s);
                 built += 1;
+                if (progress) |p| if (p.boundary()) return error.Cancelled;
             }
         }
 
