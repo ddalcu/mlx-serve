@@ -1831,8 +1831,10 @@ struct VideoGenView: View {
                                     roots: [String] = ModelRoots.readRoots()) -> AudioModelPreset? {
         speechPreset(models: models) { preset in
             // CustomVoice and VoiceDesign packs need a voice this page does not ask for.
+            if let dir = preset.bundle.readyModelDir(roots: roots) {
+                return preset.backend != .qwen3 || VoicePack.read(inDir: dir)?.canClone != false
+            }
             if preset.backend == .qwen3, VoicePack.read(preset.repo, roots: roots)?.canClone == false { return false }
-            if preset.bundle.components.allSatisfy({ DownloadManager.componentReady($0, roots: roots) }) { return true }
             // The server lists an unfinished pack too, so it only speaks for a folder we cannot see.
             return ServerManager.resolveModelDir(repo: preset.repo, roots: roots) == nil
                 && ServerManager.hasLocalModel(preset.id, in: models)
@@ -1961,7 +1963,7 @@ struct VideoGenView: View {
         .task(id: speechPreset?.repo) {
             phononGroups = []
             guard let preset = speechPreset, preset.backend == .phonon,
-                  let path = ServerManager.resolveModelDir(repo: preset.repo) else { return }
+                  let path = preset.modelDir(roots: ModelRoots.readRoots()) else { return }
             phononGroups = (try? await PhononVoiceCatalog.groups(in: URL(fileURLWithPath: path))) ?? []
         }
     }

@@ -43,7 +43,7 @@ final class AudioGenService: ObservableObject {
             phase = .failed("Text is empty.")
             return
         }
-        let modelDir = request.lanModelId == nil ? ServerManager.resolveModelDir(repo: request.model.repo) : nil
+        let modelDir = Self.modelDir(for: request)
         guard request.lanModelId != nil || modelDir != nil || server.hasLocalModel(request.model.repo) else {
             phase = .failed("Model \(request.model.repo) is not downloaded. Download it first.")
             return
@@ -80,7 +80,7 @@ final class AudioGenService: ObservableObject {
                     try Task.checkCancellation()
                 }
                 let (port, modelId, unloadId) = try await server.prepareGenModel(
-                    lanModelId: request.lanModelId, repo: request.model.repo)
+                    lanModelId: request.lanModelId, repo: request.model.repo, modelDir: modelDir)
                 loadedId = unloadId
                 if Task.isCancelled { await releaseIfNeeded(); phase = .idle; return }
                 // SSE: audio length is model-determined, so `progress` events carry
@@ -144,7 +144,8 @@ final class AudioGenService: ObservableObject {
         guard !request.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw MediaGenError.emptyInput("Text")
         }
-        guard request.lanModelId != nil || ServerManager.resolveModelDir(repo: request.model.repo) != nil || server.hasLocalModel(request.model.repo) else {
+        let modelDir = Self.modelDir(for: request)
+        guard request.lanModelId != nil || modelDir != nil || server.hasLocalModel(request.model.repo) else {
             throw MediaGenError.notDownloaded(request.model.name)
         }
 
@@ -158,7 +159,7 @@ final class AudioGenService: ObservableObject {
         report(0, 0, "Loading model")
 
         let (port, modelId, unloadId) = try await server.prepareGenModel(
-            lanModelId: request.lanModelId, repo: request.model.repo)
+            lanModelId: request.lanModelId, repo: request.model.repo, modelDir: modelDir)
         func releaseIfNeeded() async {
             if !keep, let id = unloadId { try? await server.unloadModel(id: id) }
         }
@@ -208,6 +209,12 @@ final class AudioGenService: ObservableObject {
     func cancel() {
         task?.cancel()
         task = nil
+    }
+
+    /// The folder this request uses for the voice check and the load request.
+    nonisolated static func modelDir(for request: AudioGenRequest,
+                                     roots: [String] = ModelRoots.readRoots()) -> String? {
+        request.lanModelId == nil ? request.model.modelDir(roots: roots) : nil
     }
 
     // MARK: - Private
