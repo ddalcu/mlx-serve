@@ -11,6 +11,7 @@ const io_util = @import("../../sdk/util/io_util.zig");
 const log = @import("../../sdk/util/log.zig");
 const glp = @import("../../sdk/weights/glp.zig");
 const lora = @import("../../sdk/weights/lora.zig");
+const KVQuantConfig = @import("../../sdk/blocks/attention/kv_quant.zig").KVQuantConfig;
 const splash_families = @import("../../engines/splash/families.zig");
 const splash_engine = @import("../../engines/splash/engine.zig");
 const preflight = @import("../../engines/mlx/runtime/preflight.zig");
@@ -134,13 +135,25 @@ pub fn splashCapacity(resident_cap: u64) u64 {
 
 /// The draft `/v1/models` offers for the pack at `dir`: Splash would take it with that draft on disk.
 pub fn splashOffer(io: std.Io, gpa: std.mem.Allocator, dir: []const u8, ask: SplashAsk, capacity: u64) ?DraftOffer {
-    if (!ask.available(io, gpa)) return null; // spares a Mac without Splash the config read
+    return splashStatus(io, gpa, dir, ask, capacity).offer;
+}
+
+pub const SplashStatus = struct {
+    takes: bool = false,
+    offer: ?DraftOffer = null,
+};
+
+/// One draft search answers both the load prediction and the download offer. A pack can have neither.
+pub fn splashStatus(io: std.Io, gpa: std.mem.Allocator, dir: []const u8, ask: SplashAsk, capacity: u64) SplashStatus {
+    if (!ask.available(io, gpa)) return .{}; // spares a Mac without Splash the config read
     switch (splashPick(io, gpa, dir, "", ask)) {
-        .needs_draft => |family| return fittingOffer(io, family, dir, capacity),
-        .takes => |t| gpa.free(t.draft),
-        .declines => {},
+        .needs_draft => |family| return .{ .offer = fittingOffer(io, family, dir, capacity) },
+        .takes => |t| {
+            gpa.free(t.draft);
+            return .{ .takes = true };
+        },
+        .declines => return .{},
     }
-    return null;
 }
 
 /// The one line a load logs when only the missing draft keeps the pack on MLX.
@@ -162,6 +175,35 @@ pub fn splashBudget(avail: u64, cap: u64, resident: u64) u64 {
     if (cap == 0) return avail;
     const room = @max(cap -| resident, 1);
     return if (avail == 0) room else @min(avail, room);
+}
+
+/// Sushi and Splash accept the host's full queue unless the user set an explicit concurrency limit.
+pub fn engineRequests(asked: ?u32, queue_cap: u32) u32 {
+    return @max(asked orelse queue_cap, 1);
+}
+
+/// Splash's `--kv-format` for a model's own `kv_quant`: "" (Splash's default, INT8) when it sets none, null when
+/// `family` has no KV that narrow.
+pub fn splashKvFormat(family: splash_families.Family, setting: ?KVQuantConfig) ?[]const u8 {
+    const kv = setting orelse return "";
+    if (!kv.isQuant()) return "bf16";
+    if (kv.bits == 8) return "int8";
+    return switch (family) {
+        .qwen4_35b => "nvfp4",
+        .muse_glimmer_30b => "q4_gs32_zpf16",
+        else => null,
+    };
+}
+
+/// Splash's `--activations` for a model's own `int8_prefill`: "" (the family's default) when it sets none.
+pub fn splashActivations(setting: ?bool) []const u8 {
+    return if (setting) |int8| (if (int8) "auto" else "bf16") else "";
+}
+
+/// `meta.kv_quant` of a model on Splash, which holds INT8 KV however an 8-bit setting spells it.
+pub fn splashKvName(setting: ?KVQuantConfig) []const u8 {
+    const kv = setting orelse return "8";
+    return if (kv.bits == 8) "8" else kv.wireName();
 }
 
 /// What the host's metrics sum across the engines beside MLX: requests not yet prefilled, their prompt tokens
@@ -268,10 +310,14 @@ pub const Served = struct {
     }
 
     /// What the engine holds now (its weights, KV and caches; outside MLX's counters).
-    pub fn residentBytes(s: *const Served) u64 {
+    pub fn memory(s: *const Served) abi.Memory {
         var m: abi.Memory = .{};
         s.table.memory(s.handle, &m);
-        return m.active;
+        return m;
+    }
+
+    pub fn residentBytes(s: *const Served) u64 {
+        return s.memory().active;
     }
 
     /// `text` through the engine's own vocabulary; `specials` adds the model's BOS where the engine has one.
@@ -516,6 +562,32 @@ test "splashBudget: what the OS grants, within what --max-resident-mem leaves" {
     try testing.expectEqual(@as(u64, 60), splashBudget(0, 90, 30));
     // Nothing left still bounds it: 0 would mean unbounded.
     try testing.expectEqual(@as(u64, 1), splashBudget(100, 30, 50));
+}
+
+test "engineRequests: --max-concurrent as given, else everything the host may hand over" {
+    try testing.expectEqual(@as(u32, 4), engineRequests(4, 4 + 32));
+    try testing.expectEqual(@as(u32, 1), engineRequests(1, 1 + 32));
+    try testing.expectEqual(@as(u32, 33), engineRequests(null, 33));
+}
+
+test "a model's own kv_quant and int8_prefill pick Splash's KV and activations; unset leaves Splash's defaults" {
+    const off = KVQuantConfig.dense;
+    try testing.expectEqualStrings("", splashKvFormat(.qwen4_35b, null).?);
+    for ([_]KVQuantConfig{ .affine(8), .symI8() }) |kv| {
+        try testing.expectEqualStrings("int8", splashKvFormat(.qwen38_27b, kv).?);
+        try testing.expectEqualStrings("8", splashKvName(kv));
+    }
+    // Every family holds BF16; 4-bit is one family's layout or refused.
+    for (std.enums.values(splash_families.Family)) |f| try testing.expectEqualStrings("bf16", splashKvFormat(f, off).?);
+    try testing.expectEqualStrings("nvfp4", splashKvFormat(.qwen4_35b, .affine(4)).?);
+    try testing.expectEqualStrings("q4_gs32_zpf16", splashKvFormat(.muse_glimmer_30b, .affine(4)).?);
+    try testing.expectEqual(@as(?[]const u8, null), splashKvFormat(.qwen38_27b, .affine(4)));
+    try testing.expectEqualStrings("8", splashKvName(null));
+    try testing.expectEqualStrings("off", splashKvName(off));
+    try testing.expectEqualStrings("4", splashKvName(.affine(4)));
+    try testing.expectEqualStrings("", splashActivations(null));
+    try testing.expectEqualStrings("bf16", splashActivations(false));
+    try testing.expectEqualStrings("auto", splashActivations(true));
 }
 
 test "openTable: the memory budget reaches the engine" {

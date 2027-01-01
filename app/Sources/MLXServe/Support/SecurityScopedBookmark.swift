@@ -42,6 +42,10 @@ enum SecurityScopedBookmark {
     static func resolve(name: String,
                         defaults: UserDefaults = .standard) -> (url: URL, started: Bool)? {
         guard let data = defaults.data(forKey: defaultsKey(name)) else { return nil }
+        return resolve(data, name: name, defaults: defaults)
+    }
+
+    private static func resolve(_ data: Data, name: String, defaults: UserDefaults) -> (url: URL, started: Bool)? {
         var stale = false
         guard let url = try? URL(resolvingBookmarkData: data,
                                  options: .withSecurityScope,
@@ -76,6 +80,15 @@ enum SecurityScopedBookmark {
         "workingFolder.\(sessionId.uuidString)"
     }
 
+    static func projectFolderName(_ id: UUID) -> String { "projectFolder.\(id.uuidString)" }
+
+    /// Keep a copy so leaving or deleting a project preserves access.
+    static func inheritProjectFolder(_ project: UUID, for chat: UUID, defaults: UserDefaults = .standard) {
+        let data = defaults.data(forKey: defaultsKey(projectFolderName(project)))
+        let key = defaultsKey(workingFolderName(chat))
+        if defaults.data(forKey: key) != data { defaults.set(data, forKey: key) }
+    }
+
     /// The user-configured DEFAULT agent workspace (Settings → Agent Sandbox).
     /// Sessions inheriting the default have no per-session slot — this global
     /// one keeps a custom default reachable after relaunch under the App
@@ -96,31 +109,32 @@ enum SecurityScopedBookmark {
 
     // MARK: - Launch-lifetime access
 
-    /// Live grants started this launch, keyed by bookmark name.
+    /// A chat can change folders while an earlier turn still needs the old grant.
     private static let startedLock = NSLock()
-    private static var started: [String: URL] = [:]
+    private static var started: [Data: URL] = [:]
 
     /// Resolve the bookmark and START its security scope, holding it for the
     /// rest of the launch. For paths used across a whole agent turn (shell/file
     /// tools run for minutes), a per-call `withResolved` balance would drop
-    /// access mid-use. Idempotent per name, so repeated turns can't leak one
+    /// access mid-use. Idempotent per bookmark, so repeated turns can't leak one
     /// kernel scope each — the grant count is bounded by the number of distinct
     /// bookmarks touched this launch.
     @discardableResult
     static func startAccessOnce(name: String, defaults: UserDefaults = .standard) -> URL? {
+        guard let data = defaults.data(forKey: defaultsKey(name)) else { return nil }
         startedLock.lock()
-        if let url = started[name] { startedLock.unlock(); return url }
+        if let url = started[data] { startedLock.unlock(); return url }
         startedLock.unlock()
 
-        guard let (url, startedScope) = resolve(name: name, defaults: defaults) else { return nil }
+        guard let (url, startedScope) = resolve(data, name: name, defaults: defaults) else { return nil }
         startedLock.lock()
-        if let existing = started[name] {
+        if let existing = started[data] {
             // Raced with another caller: keep the first grant, balance ours.
             startedLock.unlock()
             if startedScope { url.stopAccessingSecurityScopedResource() }
             return existing
         }
-        started[name] = url
+        started[data] = url
         startedLock.unlock()
         return url
     }

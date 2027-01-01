@@ -719,7 +719,7 @@ final class LocalizationTests: XCTestCase {
     func testVoiceAndChatProducerValuesResolveInTheCatalog() throws {
         let keys = Set(try catalog().map(\.key))
 
-        for issue: VoicePreflight.Issue in [.microphoneDenied, .asrMissing] {
+        for issue: VoicePreflight.Issue in [.microphoneDenied, .asrMissing, .nemotronMissing] {
             assertResolves(VoicePreflight.shortMessage(for: issue), "voice short message", keys: keys)
             assertResolves(VoicePreflight.detail(for: issue), "voice detail", keys: keys)
             assertResolves(VoicePreflight.actionLabel(for: issue), "voice action", keys: keys)

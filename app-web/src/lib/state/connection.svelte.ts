@@ -1,5 +1,5 @@
 import { record, type ClientOptions } from "../core/client";
-import type { Model } from "../core/models";
+import { parseModels, type Model } from "../core/models";
 import { ServerStore, type Server, type StorageAdapter } from "../core/servers";
 import { t } from "../i18n/i18n";
 
@@ -13,7 +13,7 @@ export const defaultModel = (models: Model[]) => models.find((m) => m.loaded) ??
 export const loadNotice = (model: Model | undefined, server: string) =>
   model && !model.loaded ? t("This loads %@ on %@ first.", [model.id, server]) : "";
 
-/** Selected-server state. Only reads health/catalogue; never manages host models. */
+/** Selected-server state. Only an explicit refresh asks the host to rescan its model folders. */
 export class Connection {
   readonly store: ServerStore;
   models = $state<Model[]>([]);
@@ -116,18 +116,24 @@ export class Connection {
     this.serverVersion = typeof v === "string" ? v.slice(0, 100) : "";
   }
 
-  async refresh() {
+  async refresh(rescan = false) {
     this.pending?.abort();
     const controller = new AbortController();
     this.pending = controller;
     const id = this.activeId;
     this.status = "checking";
     this.checks[id] = { status: "checking", failure: "" };
-    const options = { ...this.#options, signal: controller.signal, timeoutMs: 5000 };
-    const [health, models] = await Promise.allSettled([this.store.health(id, options), this.store.models(id, options)]);
+    const client = this.client(id);
+    const options = { signal: controller.signal, timeoutMs: 15000 };
+    // Older servers and read-only peers can list models without supporting rescan.
+    if (rescan) await client.json("/v1/models/rescan", options, {}).catch(() => {});
+    if (controller.signal.aborted) return;
+    const [health, models] = await Promise.allSettled([client.json("/health", { ...options, timeoutMs: 5000 }), client.json("/v1/models", options)]);
     if (this.pending !== controller || controller.signal.aborted) return;
     this.pending = undefined;
-    this.models = models.status === "fulfilled" ? models.value : [];
+    // A missed poll must not unmount the active editor. A denied or empty list still clears it.
+    if (models.status === "fulfilled") this.models = parseModels(models.value);
+    else if (models.reason.status < 500) this.models = [];
     if (!this.models.some((m) => m.id === this.selectedModel))
       this.selectedModel = defaultModel(this.models.filter((m) => m.capabilities.includes("chat") || !m.capabilities.length))?.id ?? "";
     const reason = health.status === "rejected" ? health.reason : models.status === "rejected" ? models.reason : undefined;

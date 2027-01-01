@@ -9,7 +9,7 @@ const Host = @import("../../abi/host.zig").Host;
 const mlx = @import("../../mlx/ffi.zig");
 const log = @import("../util/log.zig");
 const routed_mod = @import("../weights/routed.zig");
-const json_text = @import("../util/json_text.zig");
+const OutsideBlocks = @import("block.zig").OutsideBlocks;
 const pack_dir = @import("../util/pack_dir.zig");
 const host_process = @import("../host_process.zig");
 
@@ -71,11 +71,8 @@ fn claimed(a: std.mem.Allocator, config_json: []const u8, host: ?*const Host) !?
     if (!reaches(host)) return null;
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
-    const aa = arena.allocator();
-    const root = json_text.parseValue(aa, config_json) catch return null;
-    if (root != .object) return null;
-    for ([_][]const u8{ "quantization_config", "quantization" }) |key| {
-        const block = try std.json.Stringify.valueAlloc(a, root.object.get(key) orelse continue, .{});
+    var blocks = OutsideBlocks.init(arena.allocator(), config_json) orelse return null;
+    while (try blocks.next(a)) |block| {
         if (claimantVia(host, block, config_json)) |t| return .{ .t = t, .block = block };
         a.free(block);
     }

@@ -2,8 +2,8 @@ import Foundation
 
 /// The slice of MCP behavior the agent executor needs, so `AgentEngine` can run
 /// MCP tools through the *same* repetition guard as built-in tools without
-/// depending on the concrete `MCPManager`. Production passes the real manager;
-/// tests pass a fake. `MCPManager` already provides both methods.
+/// depending on the concrete `MCPManager`. Production binds the manager to the turn’s
+/// starting folder. Tests pass a fake.
 @MainActor
 protocol MCPToolRouting {
     func owns(toolName: String) -> Bool

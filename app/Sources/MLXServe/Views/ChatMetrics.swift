@@ -138,6 +138,13 @@ enum ChatMetrics {
     /// Row edge → label. The icon of a destination and the title of a chat both
     /// start here, which is what makes the column read as one list.
     static let sidebarRowInset: CGFloat = 8
+    static let projectIconWidth: CGFloat = 16
+    static let projectIconSpacing: CGFloat = 5
+
+    /// Child icons line up with the project name. The selection still fills the row.
+    static func sidebarLabelInset(in project: UUID?) -> CGFloat {
+        sidebarRowInset + (project == nil ? 0 : projectIconWidth + projectIconSpacing)
+    }
 
     // The Think / Agent / MCP capsules that used to live in the window toolbar
     // had their own `togglePill*` geometry here. They are icon-only composer

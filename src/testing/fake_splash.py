@@ -10,6 +10,7 @@ import sys
 import time
 
 READY, START, TOKENS, DONE, STATUS, WARMING = 0x0100, 0x0101, 0x0102, 0x0104, 0x0107, 0x010A
+PROMPT_PROGRESS = 0x0108
 REQUEST, CANCEL, STATUS_REQUEST, STOP = 0x0001, 0x0002, 0x0004, 0x0006
 STOPPED, LENGTH, CANCELLED = 0, 1, 2
 # Splash's own name for its memory report.
@@ -73,7 +74,9 @@ def main():
                 sys.stdout.buffer.write(b"NOPE" + bytes(12))
                 sys.stdout.buffer.flush()
                 hang()
-            send(START, struct.pack("<QIIIBBBI", request, 0, 0, 0, 0, 0, 0, 0))
+            send(START, struct.pack("<QIIIBBBI", request, 0, config.get("matched", 0), config.get("prefix", 0), 0, 0, 0, 0))
+            if config.get("progress"):
+                send(PROMPT_PROGRESS, struct.pack("<QIQ", request, config.get("processed", 0), config.get("elapsed", 0)))
             if mode == "hold":
                 live[request] = True
                 continue

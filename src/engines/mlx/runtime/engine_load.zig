@@ -81,9 +81,13 @@ pub fn loadOutside(sch: *Scheduler, params: anytype, name: []const u8, kind: Kin
         return error.EngineProbeRefused;
     }
     const host = served_mod.loadHost(sch);
-    const o: abi.Open = .{ .model_dir = .of(params.model_dir), .model_type = .of(params.config.model_type), .config_json = .of(cfg), .context = 0, .max_concurrent = sch.queue_cap, .memory_budget = 0, .settings_json = .{}, .options_json = .{}, .host = &host };
+    const concurrent = if (kind == .sushi)
+        served_mod.engineRequests(@import("../../../host/http/server.zig").launch().max_concurrent, sch.queue_cap)
+    else
+        sch.queue_cap;
+    const o: abi.Open = .{ .model_dir = .of(params.model_dir), .model_type = .of(params.config.model_type), .config_json = .of(cfg), .context = 0, .max_concurrent = concurrent, .memory_budget = 0, .settings_json = .{}, .options_json = .{}, .host = &host };
     try admitBill(sch, params, name, params.model_dir, t, &o, null);
-    const spec: Served.Spec = .{ .model_dir = params.model_dir, .model_type = params.config.model_type, .max_concurrent = sch.queue_cap, .config_json = cfg };
+    const spec: Served.Spec = .{ .model_dir = params.model_dir, .model_type = params.config.model_type, .max_concurrent = concurrent, .config_json = cfg };
     var at = spec;
     // The engine's own window is its to say: no model maximum of ours to check it against.
     at.context = openContext(kind, try decideEngineContext(params, t, spec, 0, .outside), params.entry.served.source);
@@ -240,7 +244,8 @@ pub fn splashOpen(sch: *Scheduler, params: anytype) !bool {
     };
     defer gpa.free(cfg);
 
-    const roots = @import("../../../host/http/server.zig").launch().modelRoots();
+    const launch = @import("../../../host/http/server.zig").launch();
+    const roots = launch.modelRoots();
     const pick = served_mod.splashPick(sch.io, gpa, params.model_dir, cfg, .{
         .setting = params.config.splash_override,
         .launch_on = params.splash,
@@ -312,9 +317,12 @@ pub fn splashOpen(sch: *Scheduler, params: anytype) !bool {
         14 << 30
     else
         0;
+    const kv_format = served_mod.splashKvFormat(fam, params.config.kv_quant_override);
     const settings = try std.json.Stringify.valueAlloc(gpa, splash_engine.Settings{
         .drafter = draft_path,
         .search_roots = roots,
+        .kv_format = kv_format orelse "",
+        .activations = served_mod.splashActivations(params.config.int8_prefill_override),
         .ple_memory_bytes = ple_mem,
         .load_vision = params.load_vision,
     }, .{});
@@ -323,10 +331,10 @@ pub fn splashOpen(sch: *Scheduler, params: anytype) !bool {
     const spec: Served.Spec = .{
         .model_dir = params.model_dir,
         .model_type = params.config.model_type,
-        .max_concurrent = @max(sch.queue_cap, 4),
+        .max_concurrent = served_mod.engineRequests(launch.max_concurrent, sch.queue_cap),
         .settings_json = settings,
         .config_json = cfg,
-        .memory_budget = served_mod.splashBudget(if (skip_preflight) 0 else avail, sch.registry.max_resident_mem, sch.registry.current_resident_bytes),
+        .memory_budget = served_mod.splashBudget(if (skip_preflight) 0 else avail, sch.registry.max_resident_mem, sch.registry.residentUsage(sch.io).total()),
     };
     // What the MLX path gets back when this one gives the pack up.
     const served_prior = params.entry.served;
@@ -340,6 +348,11 @@ pub fn splashOpen(sch: *Scheduler, params: anytype) !bool {
     };
     errdefer s.close();
     const owned_draft = try gpa.dupe(u8, draft_path);
+    // A failed automatic open leaves the original KV choice to MLX.
+    if (kv_format == null) {
+        log.warn("[splash] {s}: {s} has no 4-bit KV on Splash; keeping INT8\n", .{ params.model_dir, fam.name() });
+        params.config.kv_quant_override = null;
+    }
     install(sch, params, s, owned_draft);
     return true;
 }
@@ -412,9 +425,51 @@ fn install(sch: *Scheduler, params: anytype, s: *Served, drafter_path: []const u
     if (params.tokenize_cache_entries > 0) {
         entry.tokenize_cache = tokenize_cache_mod.TokenizeCache.init(sch.allocator, params.tokenize_cache_entries);
     }
+    const resident = s.residentBytes();
     sch.registry.mutex.lockUncancelable(sch.io);
-    sch.registry.markReadyLocked(entry, s.residentBytes());
+    sch.registry.markReadyLocked(entry, resident);
     sch.registry.mutex.unlock(sch.io);
+}
+
+test "a Splash context refusal leaves the model's 4-bit KV choice to MLX" {
+    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    const testing = std.testing;
+    const io = testing.io;
+    const families = @import("../../splash/families.zig");
+    const device = &families.process.get().device;
+    const saved = device.load(.acquire);
+    defer device.store(saved, .release);
+    device.store(.served, .release);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data =
+        \\{"model_type":"qwen3_5","hidden_size":5120,"num_hidden_layers":64,"vocab_size":248320}
+    });
+    try tmp.dir.createDirPath(io, "drafter");
+    try tmp.dir.writeFile(io, .{ .sub_path = "drafter/config.json", .data = "{}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "drafter/model.safetensors", .data = "x" });
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = buf[0..try tmp.dir.realPath(io, &buf)];
+    const reg = try @import("../../../host/registry/registry.zig").ModelRegistry.init(testing.allocator, io, null, 1, 0, null);
+    defer reg.deinit();
+    var sch = @import("../commit.zig").cacheScheduler(testing.allocator);
+    sch.registry = reg;
+    sch.queue_cap = 33;
+    // Refuse before the engine starts, even on a Mac with the real binary installed.
+    const kv = @import("../../../sdk/blocks/attention/kv_quant.zig").KVQuantConfig.affine(4);
+    var config: ModelConfig = .{ .model_type = "qwen3_5", .kv_quant_override = kv, .ctx_override = families.Family.qwen38_27b.maxContext() + 1 };
+    const params: scheduler_mod.LoadParams = .{
+        .registry = reg,
+        .entry = try reg.registerStub("cold", path, 0),
+        .model_dir = path,
+        .config = &config,
+        .tok = undefined,
+        .chat_config = undefined,
+    };
+    try testing.expect(!try splashOpen(&sch, params));
+    try testing.expectEqual(kv, config.kv_quant_override orelse return error.MissingKvOverride);
+    config.splash_override = true;
+    try testing.expectError(error.ContextUnservable, splashOpen(&sch, params));
 }
 
 test "a GGUF stub decides what llama.cpp will open: its own 8192, not the header's trained window" {
@@ -469,17 +524,19 @@ test "an engine that opens less than a per-model ctx_size fails the load by name
     try testing.expectEqual(owner.Source.launch_flag_clamped, flag.source);
 }
 
-test "an outside engine's memory refusal is InsufficientMemory: the load unloads idle models and retries" {
+test "an outside engine's memory refusal is InsufficientMemory and Sushi honors explicit concurrency" {
     const testing = std.testing;
     const overrides = @import("../../../sdk/util/system.zig").memoryOverrides();
     const saved = overrides.*;
     defer overrides.* = saved;
     overrides.load_available = 1;
     const Table = struct {
+        var requested: u32 = 0;
         fn probe(_: abi.Str, _: abi.Str, _: *abi.Verdict) callconv(.c) bool {
             return true;
         }
-        fn loadBytes(_: *const abi.Open, bytes: *u64) callconv(.c) abi.Verdict {
+        fn loadBytes(o: *const abi.Open, bytes: *u64) callconv(.c) abi.Verdict {
+            requested = o.max_concurrent;
             bytes.* = 1 << 20;
             return .{};
         }
@@ -489,10 +546,9 @@ test "an outside engine's memory refusal is InsufficientMemory: the load unloads
     t.load_bytes = Table.loadBytes;
     const registry = try @import("../../../host/registry/registry.zig").ModelRegistry.init(testing.allocator, testing.io, null, 4, 0, null);
     defer registry.deinit();
-    var sch: Scheduler = undefined;
-    sch.allocator = testing.allocator;
-    sch.io = testing.io;
-    sch.queue_cap = 1;
+    var sch = @import("../commit.zig").cacheScheduler(testing.allocator);
+    sch.max_concurrent = 4;
+    sch.queue_cap = 36;
     sch.registry = registry;
     var config: ModelConfig = .{ .model_type = "example" };
     const params = .{
@@ -504,6 +560,18 @@ test "an outside engine's memory refusal is InsufficientMemory: the load unloads
         .tokenize_cache_entries = @as(u32, 0),
     };
     try testing.expectError(error.InsufficientMemory, loadOutside(&sch, params, "example engine", .plugin, &t));
+    try testing.expectEqual(36, Table.requested);
+    const launch = @import("../../../host/http/server.zig").launch();
+    const saved_limit = launch.max_concurrent;
+    defer launch.max_concurrent = saved_limit;
+    launch.max_concurrent = 4;
+    try testing.expectError(error.InsufficientMemory, loadOutside(&sch, params, "sushi", .sushi, &t));
+    try testing.expectEqual(4, Table.requested);
+    launch.max_concurrent = null;
+    sch.max_concurrent = 1;
+    sch.queue_cap = 33;
+    try testing.expectError(error.InsufficientMemory, loadOutside(&sch, params, "sushi", .sushi, &t));
+    try testing.expectEqual(33, Table.requested);
 }
 
 test "a GGUF past free memory is refused before llama.cpp opens it" {
@@ -523,13 +591,9 @@ test "a GGUF past free memory is refused before llama.cpp opens it" {
     defer testing.allocator.free(path);
     const registry = try @import("../../../host/registry/registry.zig").ModelRegistry.init(testing.allocator, testing.io, null, 4, 0, null);
     defer registry.deinit();
-    var sch: Scheduler = undefined;
-    sch.allocator = testing.allocator;
-    sch.io = testing.io;
+    var sch = @import("../commit.zig").cacheScheduler(testing.allocator);
     sch.queue_cap = 1;
     sch.registry = registry;
-    sch.hot_prefix_cache = null;
-    sch.metrics = null;
     sch.engine_gauges = .{};
     var config: ModelConfig = .{ .model_type = "gguf" };
     const params = .{
@@ -560,9 +624,7 @@ test "a bill that holds its KV takes the load headroom on the weights alone" {
     t.load_bytes = Table.loadBytes;
     const registry = try @import("../../../host/registry/registry.zig").ModelRegistry.init(testing.allocator, testing.io, null, 4, 0, null);
     defer registry.deinit();
-    var sch: Scheduler = undefined;
-    sch.allocator = testing.allocator;
-    sch.io = testing.io;
+    var sch = @import("../commit.zig").cacheScheduler(testing.allocator);
     sch.registry = registry;
     const params = .{ .entry = try registry.registerStub("cold", "/nonexistent", 0) };
     var host: abi.Host = .{ .ctx = undefined, .log = undefined, .wake = undefined };

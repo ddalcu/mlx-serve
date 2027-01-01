@@ -23,7 +23,7 @@ PASS=0; FAIL=0; MODEL_FAIL=0; RAN=0
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[0;33m'; BLUE='\033[1;34m'; NC='\033[0m'
 
-# logical|display|candidates relative to a model root (tests/_lib_models.sh), first found wins
+# logical|display|candidates relative to a model root (tests/_lib_models.sh), first fitting copy wins
 MODELS=(
     "qwen35-0.8b|Qwen3.5 0.8B 4bit|mlx-community/Qwen3.5-0.8B-MLX-4bit"
     "qwen35-2b|Qwen3.5 2B 4bit|lmstudio-community/Qwen3.5-2B-MLX-4bit|mlx-community/Qwen3.5-2B-MLX-4bit"
@@ -155,8 +155,7 @@ print(f"{call_ok}|{json_ok}|{path_ok}|{content_ok}|{leak_ok}")
 run_model() {
     local logical="$1" display="$2" path="$3"
     echo -e "${BLUE}=== [$logical] $display ===${NC}"
-    if [ ! -d "$path" ]; then echo -e "${YELLOW}SKIP${NC}: not on any model root"; return 0; fi
-    if ! model_fits "$path"; then echo -e "${YELLOW}SKIP${NC}: $(model_gb "$path") GB > $(max_model_gb) GB"; return 0; fi
+    if [ ! -d "$path" ]; then echo -e "${YELLOW}SKIP${NC}: no available pack within $(max_model_gb) GB"; return 0; fi
 
     local log="$T/test_tool_matrix_$logical.log"
     srv_preclean "$PORT"
@@ -233,7 +232,7 @@ trap 'srv_preclean "$PORT"' EXIT
 for entry in "${MODELS[@]}"; do
     IFS='|' read -r logical display rest <<< "$entry"
     IFS='|' read -r -a cands <<< "$rest"
-    run_model "$logical" "$display" "$(find_model "${cands[@]}")"
+    run_model "$logical" "$display" "$(find_fitting_model "${cands[@]}")"
     srv_preclean "$PORT"
 done
 

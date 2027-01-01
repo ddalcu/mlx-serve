@@ -192,7 +192,7 @@ struct GLPVariant: Equatable {
 
 extension LocalModel {
     func glpVariant(in models: [ModelInfo]) -> GLPVariant? {
-        guard let id = ModelSettingsApply.row(for: path, name: name, in: models)?.glpID else { return nil }
+        guard let id = ModelUseState.servedRow(for: path, name: name, in: models)?.glpID else { return nil }
         return GLPVariant(path: path, id: id)
     }
 }

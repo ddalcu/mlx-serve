@@ -162,7 +162,7 @@ enum SandboxAgentRegistry {
           echo "Installing \(spec.displayName) (first run — output streams below)…"
           \(spec.installScript) || { echo "mlx-serve: \(spec.displayName) install failed" >&2; exit 1; }
         fi
-        cd \(VzGuest.shellQuote(cwd)) 2>/dev/null || echo "mlx-serve: workspace share missing — starting in $HOME" >&2
+        cd \(VzGuest.shellQuote(cwd)) 2>/dev/null || { echo "mlx-serve: workspace share missing" >&2; exit 1; }
         \(launch)
         """
     }
