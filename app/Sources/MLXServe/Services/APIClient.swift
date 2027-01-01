@@ -905,6 +905,7 @@ class APIClient {
         var emittedToolCalls = false
         var loopCut = false
         var sawEnd = false
+        var brokeOff = false
         // Accumulated assistant content — used as last-resort source for tool-call
         // recovery when the server streams <tool_call> blocks as plain content
         // (e.g. some Qwen MoE outputs an older binary failed to parse).
@@ -963,7 +964,11 @@ class APIClient {
             guard let choices = chunk["choices"] as? [[String: Any]] else { continue }
             // Explicit loop details identify an intentional cut even with
             // finish_reason "stop"; bare "length" identifies a max_tokens cap.
-            if choices.first?["finish_reason"] is String { sawEnd = true }
+            if let reason = choices.first?["finish_reason"] as? String {
+                sawEnd = true
+                // Our server says "abort" when it stops under a reply, then sends [DONE].
+                if reason == "abort" || reason == "error" { brokeOff = true }
+            }
             if let cause = Self.truncationCause(fromChoice: choices.first) {
                 loopCut = loopCut || TruncationNotice.endsTurn(cause: cause)
                 continuation.yield(.truncated(cause))
@@ -1061,9 +1066,9 @@ class APIClient {
             }
         }
 
-        // Neither end signal: the server went away mid-reply. A cancelled
-        // read ends the same way, and is not a failure.
-        if !sawEnd && !emittedToolCalls && !Task.isCancelled {
+        // No end signal, or an aborted one: the server went away mid-reply.
+        // A cancelled read is not a failure.
+        if (!sawEnd || brokeOff) && !emittedToolCalls && !Task.isCancelled {
             continuation.yield(.serverError(L10n.text("The connection closed before the reply finished.")))
         }
 

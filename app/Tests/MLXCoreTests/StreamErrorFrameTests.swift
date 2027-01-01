@@ -60,6 +60,15 @@ final class StreamErrorFrameTests: XCTestCase {
         }
     }
 
+    func testAReplyTheServerAbortedIsMarkedDespiteDone() async throws {
+        for reason in ["abort", "error"] {
+            let end = "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"\(reason)\"}]}"
+            let cut = try await parse([Self.frame(content: "half"), end, "data: [DONE]"])
+            XCTAssertEqual(cut.text, "half", reason)
+            XCTAssertEqual(cut.errors, 1, reason)
+        }
+    }
+
     func testACancelledStreamIsNotMarked() async throws {
         let input = AsyncStream<String> { $0.yield(Self.frame(content: "half")) }
         let output = AsyncThrowingStream<SSEEvent, Error>.makeStream()
