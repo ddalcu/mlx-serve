@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **A new request no longer waits for memory** that an already read prompt has given back.
+
 ## v27.1.1 — Bigger models. Faster answers.
 
 ![MLX-Serve v27.1.1 — Panda holding sushi and a wave. Qwen4 35B on a 24 GB Mac, HY4.1 Flash on a 96 GB Mac. Sushi is back. Meet Splash.](https://raw.githubusercontent.com/ddalcu/mlx-serve/main/media/v27.1.1/banner.png)

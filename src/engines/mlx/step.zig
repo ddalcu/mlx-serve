@@ -13,6 +13,7 @@ const testing = std.testing;
 
 const slotHoldsForMemory = @import("admission/pending.zig").slotHoldsForMemory;
 const releasePromise = @import("admission/pending.zig").releasePromise;
+const settlePromise = @import("admission/pending.zig").settlePromise;
 const AdmitCand = @import("admission/pending.zig").AdmitCand;
 const admitPendingTick = @import("admission/pending.zig").admitPendingTick;
 const slotSingleFlight = @import("batching/verdict.zig").slotSingleFlight;
@@ -38,7 +39,7 @@ const slotJoinTail = @import("prefill_interleave.zig").slotJoinTail;
 const interleaveDecodeTick = @import("prefill_interleave.zig").interleaveDecodeTick;
 const joinTickOwed = @import("prefill_interleave.zig").joinTickOwed;
 const Scheduler = @import("scheduler.zig").Scheduler;
-const promiseMaterialized = @import("scheduler/params.zig").promiseMaterialized;
+const SIBLING_MARGIN_BYTES = @import("scheduler/params.zig").SIBLING_MARGIN_BYTES;
 const Slot = @import("slot.zig").Slot;
 const prefill_rows = @import("batched/prefill_rows.zig");
 const MAX_BATCH_ROWS = @import("batched/layered.zig").MAX_BATCH_ROWS;
@@ -583,10 +584,7 @@ pub fn chatPass(sch: *Scheduler, mode: ChatPassMode) ChatPassResult {
         while (i < sch.decoding.items.len) {
             const s = sch.decoding.items[i];
             const drop = s.cancelled.load(.acquire) or s.finished or s.error_code != null;
-            const grown = if (s.legacy_gen) |*g| promiseMaterialized(g.completion_tokens) else false;
-            if (drop or grown) {
-                releasePromise(sch, s);
-            }
+            if (drop) releasePromise(sch, s) else settlePromise(sch, s);
             if (drop) {
                 if (!s.finished and s.error_code == null) {
                     // Past the buffer, the slot stays for the next step's cull to tell.
@@ -651,7 +649,7 @@ fn recordLiveSession(sch: *Scheduler, s: *const Slot, phase: metrics_mod.Session
     sch.live_session_count += 1;
 }
 
-fn slotStateBytes(s: *const Slot) u64 {
+pub fn slotStateBytes(s: *const Slot) u64 {
     var bytes = s.cache.residentBytes();
     if (s.ssm_entries) |ents| for (ents) |*e| {
         bytes += transformer_mod.ssmEntryBytes(e);
@@ -883,6 +881,70 @@ fn expectLatePrefillError(cause: anyerror) !void {
     try testing.expectEqual(error.OutOfMemory, settlePrefillFailure(&slot, cause));
     try testing.expect(ffi.latchingFaultFiredForTest());
     try ffi.checkErrorDecode();
+}
+
+test "a request gives back its prompt's pass once the step after the prompt has run" {
+    const mlx = @import("../../mlx/ffi.zig");
+    const abi = @import("../../abi/plugin.zig");
+    const admit = @import("admission/admit.zig");
+    const TwoModels = @import("cache/budget.zig").TwoModels;
+    const Stub = struct {
+        fn forward(_: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
+            if (f.logits == .none) return .ok;
+            var x = mlx.mlx_array_new();
+            TwoModels.ones(&x, &.{ 1, if (f.logits == .last_row) 1 else @intCast(f.rows), 4 }, .float32) catch return .refuse(.failed, "no logits");
+            out.logits = .{ .ctx = x.ctx };
+            return .ok;
+        }
+    };
+    const table: abi.ModelTable = .{ .name = .of("stub"), .claims = undefined, .parse = undefined, .free_parsed = undefined, .bill = undefined, .load = undefined, .unload = undefined, .forward = &Stub.forward, .cache = &.{}, .weights = &.{} };
+    admit.installSchedulerHooks(true);
+    defer admit.installSchedulerHooks(false);
+    var tok = @import("../../sdk/tokenizer/tokenizer.zig").Tokenizer.initEmptyForTests(testing.allocator, .byte_level_bpe);
+    defer tok.deinit();
+    // The steps after a prompt run in the loop's own pass, or inside another prompt's.
+    for ([_]bool{ false, true }) |nested| {
+        var binding: @import("plugin/config.zig").Binding = .{ .table = &table };
+        var served: @import("../../sdk/config/served_context.zig").ServedContext = .{ .state = .decided, .tokens = 8192 };
+        var t: TwoModels = .{};
+        try t.init(0);
+        defer t.deinit();
+        t.sch.live_gen_ms = 0;
+        t.sch.no_batched_decode = false;
+        t.sch.force_batched = false;
+        t.sch.shutdown = .init(false);
+        t.sch.budget_revise_sw = null;
+        t.sch.inflight_generated_tokens = .init(0);
+        t.cfg[0].served = &served;
+        var stub_cfg = t.cfg[0]; // the bill stays the fixture's own
+        stub_cfg.plugin = &binding;
+        var xfm = try @import("modules/shell.zig").moduleShell(testing.allocator, stub_cfg, mlx.mlx_default_cpu_stream_new());
+        defer xfm.deinit();
+        var state: u8 = 0;
+        var bound: @import("plugin/driver.zig").Bound = .{ .table = &table, .model = &state };
+        xfm.plugin = &bound;
+        defer xfm.plugin = null;
+        t.model[0].transformer = &xfm;
+        defer t.model[0].transformer = null;
+        t.model[0].tokenizer = &tok;
+        defer t.model[0].tokenizer = null;
+        const ids = TwoModels.prompt(4096, 1);
+        const read = try t.request(0, &ids);
+        read.prefix_cache = null;
+        const next = try t.request(0, &ids);
+        defer next.deinit();
+        // Not quite room for two whole bills.
+        const bill = admit.prefillBillNumbersNow(&t.cfg[0], ids.len, 16, .dense, false)[0];
+        t.leaveFree(2 * bill + SIBLING_MARGIN_BYTES - TwoModels.MIB);
+        read.in_pass.store(1, .release);
+        try testing.expectEqual(AdmitOutcome.decoding, prefillAdmitted(&t.sch, read));
+        read.in_pass.store(0, .release);
+        for ([_]bool{ true, true, false }, 0..) |held, tokens| {
+            if (tokens > 0) _ = if (nested) interleaveDecodeTick(&t.sch) else @intFromEnum(chatPass(&t.sch, .yield));
+            try testing.expectEqual(tokens, read.legacy_gen.?.completion_tokens);
+            try testing.expectEqual(held, slotHoldsForMemory(&t.sch, next));
+        }
+    }
 }
 
 test "a slot held for memory does not hold back the rest of its batch" {

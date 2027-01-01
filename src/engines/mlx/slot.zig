@@ -146,6 +146,8 @@ pub const Slot = struct {
     /// Since the first memory hold: past `HELD_DRAIN_AFTER_NS` nothing new prefills behind the slot.
     held_sw: ?@import("../../sdk/util/io_util.zig").Stopwatch = null,
     memory_promised: u64 = 0,
+    /// The part of `memory_promised` that only the prompt's pass uses.
+    pass_promised: u64 = 0,
     promise_epoch: u32 = 0,
     /// This tick decodes plain (batched) although the slot's MTP head is armed: the
     /// batched forward captures its hidden so the next solo tick can resume speculating.

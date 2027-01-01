@@ -165,6 +165,11 @@ pub fn prefillBillNumbersNow(config: *const model_mod.ModelConfig, prompt_len: u
     return .{ bill.needed, bill.available };
 }
 
+/// The cold bill without the prompt's pass: the same bill at a pass of one row.
+pub fn prefillKept(config: *const model_mod.ModelConfig, prompt_len: usize, max_tokens: u32, kv_cfg: transformer_mod.KVQuantConfig, enable_mtp: bool) u64 {
+    return prefillNeededAtChunk(config, prompt_len, max_tokens, billedKvBits(kv_cfg), 1, .{ .mtp_on = enable_mtp });
+}
+
 /// Bytes the bill of `prefillFitsNow` lacks.
 pub fn prefillShortNow(config: *const model_mod.ModelConfig, prompt_len: usize, max_tokens: u32, kv_cfg: transformer_mod.KVQuantConfig, warm_matched: u64, warm_capacity: u64, warm_will_donate: bool, enable_mtp: bool) u64 {
     const bill = prefillAdmissionBill(config, prompt_len, max_tokens, kv_cfg, null, .{ .matched_tokens = warm_matched, .capacity_tokens = warm_capacity, .will_donate = warm_will_donate, .mtp_on = enable_mtp });
@@ -203,6 +208,7 @@ pub fn installSchedulerHooks(on: bool) void {
     scheduler_mod.prefill_admission_fits = if (on) &prefillFitsNow else null;
     scheduler_mod.prefill_admission_short = if (on) &prefillShortNow else null;
     scheduler_mod.globals().prefill_admission_numbers = if (on) &prefillBillNumbersNow else null;
+    scheduler_mod.prefill_admission_kept = if (on) &prefillKept else null;
     scheduler_mod.prefill_request_chunk = if (on) &requestPrefillChunkNow else null;
     // The published budget is per model; retire it whenever the scheduler drops the cache.
     scheduler_mod.hot_cache_budget_invalidate = if (on) &clearResolvedPrefixCacheMem else null;
@@ -340,6 +346,18 @@ test "a refusal names the credit it COMPARED, never the residency it cannot take
     try t.expectEqual(7_802 * mb, reclaimable.evictionCredit());
     try t.expectEqual(@as(u64, 0), pinnedResidentBytes(reclaimable));
     try t.expect(reclaimable.fitsAfterEviction());
+}
+
+test "prefillKept: a read prompt keeps its rows billed, and less than the pass that read it" {
+    const t = std.testing;
+    const bills_test = @import("bills_test.zig");
+    for ([_]model_mod.ModelConfig{ bills_test.longCtxTestConfig(), bills_test.qwen4DeployedTestConfig(), bills_test.glm5TestConfig() }) |config| {
+        for ([_]usize{ 7_340, 49_086, 102_400 }) |rows| {
+            const kept = prefillKept(&config, rows, 4_096, .dense, false);
+            try t.expect(kept > rows * config.kvBytesPerToken());
+            try t.expect(kept < prefillNeededAtChunk(&config, rows, 4_096, 16, 8_192, .{}));
+        }
+    }
 }
 
 test "the guard credits only PROVABLY reclaimable cache bytes, never the entry a restore will pin" {
