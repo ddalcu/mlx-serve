@@ -13,10 +13,8 @@ class DownloadManager: ObservableObject {
             if !isProgressTick { readyCache.removeAll() }
         }
     }
-    /// New files per checked pack, keyed by repo (`PackUpdateCheck`).
+    /// New files per checked folder.
     @Published var packUpdates: [String: PackUpdate] = [:]
-    /// The folder each `packUpdates` entry was judged in.
-    var packDirs: [String: String] = [:]
     /// Latest HF listing per checked repo (path -> size), read by the socket's gem catalog.
     @Published var packListings: [String: [String: Int64]] = [:]
     /// The last manual "Check for Updates", keyed by `LocalModel.id`.
@@ -1184,8 +1182,10 @@ class DownloadManager: ObservableObject {
     /// Delete a gem's files (the socket's "remove" with delete).
     func removeGem(_ gem: DrafterGem, modelDir: String) {
         guard let dir = gemPath(gem, modelDir: modelDir) else { return }
+        let listing = gem.subfolder == nil ? nil : packListings[gem.repo]
+        if listing == nil { forgetVerdicts(in: gem.subfolder == nil ? dir : modelDir) }
         try? FileManager.default.removeItem(atPath: dir)
-        forgetVerdicts(in: gem.subfolder == nil ? dir : modelDir)
+        if let listing { judge(repoId: gem.repo, dir: modelDir, entries: listing.map { ["type": "file", "path": $0.key, "size": $0.value] as [String: Any] }, drafterOff: true) }
     }
 
     private func fetchGem(_ gem: DrafterGem, modelDir: String, alertOnFailure: Bool) async -> Bool {
@@ -1721,14 +1721,15 @@ class DownloadManager: ObservableObject {
     }
 
     private func removeModelDir(_ dir: String) {
-        Self.removeModelFiles(at: dir, roots: [modelsDir])
         forgetVerdicts(in: dir)
+        Self.removeModelFiles(at: dir, roots: [modelsDir])
     }
 
     /// What was said about files that are gone does not hold for what lands there next.
     private func forgetVerdicts(in dir: String) {
-        updateChecks = updateChecks.filter { $0.value.dir != dir }
-        for (repo, judged) in packDirs where judged == dir { packUpdates[repo] = nil }
+        let key = PackUpdateCheck.folderKey(dir)
+        updateChecks = updateChecks.filter { PackUpdateCheck.folderKey($0.value.dir) != key }
+        packUpdates[key] = nil
     }
 
     /// True if `error` represents a user/task cancellation rather than a
@@ -1972,7 +1973,9 @@ class DownloadManager: ObservableObject {
             }
 
             downloads[repoId] = DownloadState(progress: 1.0, status: .completed, statusText: "Complete", fileIndex: shards.count, fileCount: shards.count)
-            for (id, check) in updateChecks where check.repo == repoId && check.dir == destDir && check.selection == .gguf(primaryName) {
+            for (id, check) in updateChecks where check.repo == repoId && check.selection == .gguf(primaryName) &&
+                PackUpdateCheck.folderKey((destDir as NSString).appendingPathComponent(shards.first ?? ""))
+                    .hasPrefix(PackUpdateCheck.folderKey(check.dir) + "/") {
                 updateChecks[id]?.result = .upToDate
             }
         } catch {
@@ -2757,16 +2760,16 @@ class DownloadManager: ObservableObject {
         // dirs are also pruned.
         for root in ownedRoots {
             if let existing = Self.existingModelDir(rootDir: root, repoId: repoId) {
-                try? fm.removeItem(atPath: existing)
                 forgetVerdicts(in: existing)
+                try? fm.removeItem(atPath: existing)
             }
         }
         // If the new-layout target also exists separately (e.g. interrupted
         // download), remove it too.
         let newPath = newLayoutDir(for: repoId)
         if fm.fileExists(atPath: newPath) {
-            try? fm.removeItem(atPath: newPath)
             forgetVerdicts(in: newPath)
+            try? fm.removeItem(atPath: newPath)
         }
         // Prune now-empty author dirs — in whichever owned root held the model.
         let parts = repoId.split(separator: "/").map(String.init)

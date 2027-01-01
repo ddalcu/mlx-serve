@@ -249,9 +249,8 @@ struct ModelSettingsSheet: View {
         socket.bindsDflash(localDrafter: packDrafter != nil)
     }
 
-    private var repoId: String {
-        appState.localModels.first { $0.path == request.path }?.name ?? (request.path as NSString).lastPathComponent
-    }
+    private var localModel: LocalModel? { appState.localModels.first { $0.path == request.path } }
+    private var repoId: String { localModel?.name ?? (request.path as NSString).lastPathComponent }
 
     private var specLine: String? { ModelSettingsApply.speculationStatus(live) }
 
@@ -650,7 +649,7 @@ struct ModelSettingsSheet: View {
         .onChange(of: speculationDir) { _, directory in
             if isGguf { packDrafter = directory.flatMap { DrafterGems.packDrafterFolder(modelDir: $0) } }
         }
-        .task { await downloads.checkPackUpdate(repoId: repoId, dir: request.path, force: true) }
+        .task { await downloads.checkPackUpdate(repoId: repoId, dir: request.path, source: localModel?.source, force: true) }
     }
 
     private func save() async {

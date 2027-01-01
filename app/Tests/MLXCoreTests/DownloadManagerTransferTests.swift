@@ -40,6 +40,11 @@ final class DownloadManagerTransferTests: XCTestCase {
         DownloadSession.shared.invalidateAndCancel()
         DownloadSession.shared = savedSession
         HuggingFaceStubProtocol.reset()
+        // A pack check leaves a daily stamp under its folder.
+        for key in UserDefaults.standard.dictionaryRepresentation().keys
+        where key.hasPrefix("packUpdateChecked.") && key.contains((tempRoot as NSString).lastPathComponent) {
+            UserDefaults.standard.removeObject(forKey: key)
+        }
         try? FileManager.default.removeItem(atPath: tempRoot)
     }
 
@@ -116,15 +121,15 @@ final class DownloadManagerTransferTests: XCTestCase {
     /// A pack on disk with its config.json, on a hub that has since gained `drafter/` (and any `extra`).
     private func packThatGainedADrafter(extra: [(String, Data)] = []) throws -> (repo: String, dir: String) {
         let repo = "ddalcu/fixture-\(UUID().uuidString)"
-        addTeardownBlock { UserDefaults.standard.removeObject(forKey: "packUpdateChecked." + repo) }
         HuggingFaceStubProtocol.serve(repo: repo, files: [("config.json", Data("{}".utf8)),
                                                           ("drafter/config.json", Data("{}".utf8))] + extra)
         return (repo, try writeModel(repo, [("config.json", Data("{}".utf8))]))
     }
 
-    private func model(_ repo: String, path: String, quantFile: String? = nil) -> LocalModel {
-        LocalModel(id: "mlxServe:\(repo)" + (quantFile.map { "#" + $0 } ?? ""), name: repo, path: path,
-                   sizeFormatted: "1 GB", modelType: "qwen3", source: .mlxServe, kind: .base, quantFile: quantFile)
+    private func model(_ repo: String, path: String, source: LocalModelSource = .mlxServe,
+                       quantFile: String? = nil) -> LocalModel {
+        LocalModel(id: "\(source.rawValue):\(repo)" + (quantFile.map { "#" + $0 } ?? ""), name: repo, path: path,
+                   sizeFormatted: "1 GB", modelType: "qwen3", source: source, kind: .base, quantFile: quantFile)
     }
 
     private let drafterPending = UpdateResult.update(PackUpdate(files: 1, bytes: 2))
@@ -167,7 +172,7 @@ final class DownloadManagerTransferTests: XCTestCase {
         await fulfillment(of: [finished], timeout: 60)
 
         XCTAssertEqual(manager.updateChecks["m"]?.result, .upToDate)
-        XCTAssertNil(manager.packUpdates[pack])
+        XCTAssertNil(manager.packUpdates[PackUpdateCheck.folderKey(dir)])
     }
 
     func testAPackCheckJudgesAGgufQuantByItsOwnFiles() async throws {
@@ -183,71 +188,93 @@ final class DownloadManagerTransferTests: XCTestCase {
                                    selection: .gguf(quant)))
     }
 
-    func testDownloadingAQuantClearsItsFailedCheck() async throws {
-        let quant = "m-Q4_K_M.gguf"
-        let files = [(quant, Data(count: 5))]
-        HuggingFaceStubProtocol.serve(repo: repoId, files: files, listingsBeforeFailure: 0)
+    func testASplitQuantInASubfolderIsCurrentOnceDownloaded() async throws {
+        let primary = "m-Q8_0-00001-of-00002.gguf"
+        let shards = ["Q8_0/" + primary, "Q8_0/m-Q8_0-00002-of-00002.gguf"]
+        let files = shards.map { ($0, Data(count: 5)) }
+        HuggingFaceStubProtocol.serve(repo: repoId, files: files)
         let manager = DownloadManager(modelsRoot: tempRoot)
         let dir = try writeModel(repoId, [])
-        let m = model(repoId, path: (dir as NSString).appendingPathComponent(quant), quantFile: quant)
-        manager.updateChecks[m.id] = await manager.checkForUpdate(m, drafterOff: false)
-        XCTAssertEqual(manager.updateChecks[m.id]?.result, .failed)
+        let m = model(repoId, path: (dir as NSString).appendingPathComponent(shards[0]), quantFile: primary)
+        manager.updateChecks[m.id] = UpdateCheck(result: .failed, repo: repoId,
+                                                  dir: (dir as NSString).appendingPathComponent("Q8_0"),
+                                                  selection: .gguf(primary))
 
-        HuggingFaceStubProtocol.serve(repo: repoId, files: files)
-        await manager.downloadGguf(repoId: repoId, files: [quant], destDirOverride: dir)
+        await manager.downloadGguf(repoId: repoId, files: shards, destDirOverride: dir)
 
         XCTAssertEqual(manager.updateChecks[m.id]?.result, .upToDate)
     }
 
-    func testAPendingUpdateShowsOnlyOnTheCopyThatWasChecked() async throws {
+    func testTwoCopiesEachKeepTheirOwnPendingUpdate() async throws {
+        let (pack, first) = try packThatGainedADrafter()
+        let second = try writeModel(pack + "-second", [("config.json", Data("{}".utf8))])
+        let manager = DownloadManager(modelsRoot: tempRoot)
+
+        await manager.checkPackUpdate(repoId: pack, dir: first, source: .mlxServe)
+        await manager.checkPackUpdate(repoId: pack, dir: second, source: .custom)
+        XCTAssertNotNil(manager.packUpdates[PackUpdateCheck.folderKey(first)])
+        XCTAssertNotNil(manager.packUpdates[PackUpdateCheck.folderKey(second)])
+
+        await manager.download(repoId: pack, destDirOverride: second)
+        XCTAssertNotNil(manager.packUpdates[PackUpdateCheck.folderKey(first)])
+        XCTAssertNil(manager.packUpdates[PackUpdateCheck.folderKey(second)])
+    }
+
+    func testASymlinkedModelsFolderIsOneFolder() async throws {
+        let (pack, _) = try packThatGainedADrafter()
+        let link = tempRoot + "-link"
+        try FileManager.default.createSymbolicLink(atPath: link, withDestinationPath: tempRoot)
+        addTeardownBlock { try? FileManager.default.removeItem(atPath: link) }
+        let manager = DownloadManager(modelsRoot: link)
+        let linked = DownloadManager.newLayoutDir(rootDir: link, repoId: pack)
+        let m = try XCTUnwrap(DownloadManager.makeLocalModels(atDir: linked, displayName: pack, idKey: pack,
+                                                              source: .mlxServe).first)
+        XCTAssertNotEqual(m.path, linked, "the scan resolves the link")
+        manager.updateChecks[m.id] = UpdateCheck(result: .upToDate, repo: pack, dir: m.path)
+        await manager.checkPackUpdate(repoId: pack, dir: m.path)
+        XCTAssertEqual(manager.updateChecks[m.id]?.result, drafterPending)
+
+        await manager.download(repoId: pack)
+
+        XCTAssertEqual(manager.updateChecks[m.id]?.result, .upToDate)
+        XCTAssertNil(manager.packUpdates[PackUpdateCheck.folderKey(m.path)], "the daily check's update went too")
+    }
+
+    func testAPackAnotherAppOwnsGetsNoPendingUpdate() async throws {
         let (pack, dir) = try packThatGainedADrafter()
         let manager = DownloadManager(modelsRoot: tempRoot)
 
-        await manager.checkPackUpdate(repoId: pack, dir: dir, force: true)
-
-        XCTAssertNotNil(manager.packUpdate(for: model(pack, path: dir)))
-        XCTAssertNil(manager.packUpdate(for: model(pack, path: dir + "-copy")))
+        for source in [LocalModelSource.lmStudio, .huggingFace, .mtplx, .osaurus] {
+            await manager.checkPackUpdate(repoId: pack, dir: dir, source: source)
+            XCTAssertNil(manager.packUpdates[PackUpdateCheck.folderKey(dir)], "\(source)")
+        }
     }
 
-    func testDeletingAModelForgetsItsVerdict() async throws {
+    func testDeletingAModelForgetsItsVerdict() throws {
         let manager = DownloadManager(modelsRoot: tempRoot)
         let row = model("acme/by-row", path: try writeModel("acme/by-row", Self.fixtureFiles()))
-        let byRepo = try writeModel("acme/by-repo", Self.fixtureFiles())
-        manager.updateChecks = [
-            row.id: UpdateCheck(result: .upToDate, repo: "acme/by-row", dir: row.path),
-            "mlxServe:acme/by-repo": UpdateCheck(result: .failed, repo: "acme/by-repo", dir: byRepo),
-        ]
+        manager.updateChecks = [row.id: UpdateCheck(result: .upToDate, repo: "acme/by-row", dir: row.path)]
 
         manager.deleteModel(row)
+
         XCTAssertNil(manager.updateChecks[row.id])
-
-        manager.deleteModel(repoId: "acme/by-repo")
-        XCTAssertTrue(manager.updateChecks.isEmpty, "\(manager.updateChecks)")
     }
 
-    func testRemovingAQuantForgetsOnlyThatQuantsVerdict() throws {
-        let manager = DownloadManager(modelsRoot: tempRoot)
-        let dir = try writeModel(repoId, [("a.gguf", Data(count: 1)), ("b.gguf", Data(count: 1))])
-        let kept = UpdateCheck(result: .upToDate, repo: repoId, dir: dir, selection: .gguf("b.gguf"))
-        manager.updateChecks = ["a": UpdateCheck(result: .upToDate, repo: repoId, dir: dir, selection: .gguf("a.gguf")),
-                                "b": kept]
-
-        manager.removeGgufQuant(at: (dir as NSString).appendingPathComponent("a.gguf"))
-
-        XCTAssertEqual(manager.updateChecks, ["b": kept])
-    }
-
-    func testRemovingAPackDrafterForgetsTheModelsVerdict() throws {
-        let manager = DownloadManager(modelsRoot: tempRoot)
-        let dir = try writeModel(repoId, [("config.json", Data("{}".utf8))])
+    func testRemovingAPackDrafterKeepsTheWeightsUpdate() async throws {
+        let (pack, dir) = try packThatGainedADrafter(extra: [("model.safetensors", Data(count: 7))])
         let drafter = (dir as NSString).appendingPathComponent("drafter")
         try FileManager.default.createDirectory(atPath: drafter, withIntermediateDirectories: true)
         try Data("{}".utf8).write(to: URL(fileURLWithPath: (drafter as NSString).appendingPathComponent("config.json")))
-        manager.updateChecks["m"] = UpdateCheck(result: .upToDate, repo: repoId, dir: dir)
+        let manager = DownloadManager(modelsRoot: tempRoot)
+        manager.updateChecks["m"] = UpdateCheck(result: .upToDate, repo: pack, dir: dir, selection: .chat(drafter: true))
+        await manager.checkPackUpdate(repoId: pack, dir: dir)
 
-        manager.removeGem(DrafterGem(kind: .packDrafter, repo: repoId, subfolder: "drafter", sizeGB: 0), modelDir: dir)
+        manager.removeGem(DrafterGem(kind: .packDrafter, repo: pack, subfolder: "drafter", sizeGB: 0), modelDir: dir)
 
-        XCTAssertNil(manager.updateChecks["m"])
+        XCTAssertEqual(manager.updateChecks["m"],
+                       UpdateCheck(result: .update(PackUpdate(files: 1, bytes: 7)), repo: pack, dir: dir,
+                                   selection: .chat(drafter: false)))
+        XCTAssertNotNil(manager.packUpdates[PackUpdateCheck.folderKey(dir)])
     }
 
     func testTheProgressBarOnlyEverMovesForward() async throws {
@@ -338,15 +365,12 @@ final class DownloadManagerTransferTests: XCTestCase {
         let finished = expectation(description: "download settled")
         manager.start(repoId: repoId) { finished.fulfill() }
         await fulfillment(of: [firstChunk], timeout: 10)
-        manager.updateChecks["m"] = UpdateCheck(result: .upToDate, repo: repoId,
-                                                dir: DownloadManager.newLayoutDir(rootDir: tempRoot, repoId: repoId))
         manager.cancel(repoId)
         await fulfillment(of: [finished], timeout: 30)
 
         XCTAssertNil(manager.downloads[repoId], "a cancelled download must not leave a row")
         let dir = DownloadManager.newLayoutDir(rootDir: tempRoot, repoId: repoId)
         XCTAssertFalse(FileManager.default.fileExists(atPath: dir), "cancel must leave zero footprint")
-        XCTAssertNil(manager.updateChecks["m"], "the folder it judged is gone")
     }
 
     /// A bundle's dependency can be a chat model installed long before (LTX's Gemma 3 12B).

@@ -63,6 +63,8 @@ struct UpdateCheck: Equatable {
 enum PackUpdateCheck {
     static let interval: TimeInterval = 24 * 3600
 
+    static func folderKey(_ path: String) -> String { (path as NSString).resolvingSymlinksInPath }
+
     /// What a pack's download would fetch: the whole pack, less its `drafter/`
     /// when the socket is switched off.
     static func wanted(_ entries: [[String: Any]], withDrafter: Bool) -> [(String, Int64)] {
@@ -94,13 +96,7 @@ enum PackUpdateCheck {
     /// What to check for a local model. Another tool's folder is never written
     /// into; without a source marker the repo is guessed from the folder name.
     static func target(for m: LocalModel, marker: PackSource?, drafterOff: Bool) -> UpdateTarget {
-        switch m.source {
-        case .lmStudio: return .skipped("managed by LM Studio")
-        case .huggingFace: return .skipped("managed by the Hugging Face cache")
-        case .mtplx: return .skipped("managed by MTPLX")
-        case .osaurus: return .skipped("managed by Osaurus")
-        case .mlxServe, .custom: break
-        }
+        if let reason = ownershipSkipReason(for: m.source) { return .skipped(reason) }
         guard let repo = marker?.repo ?? ModelCard.repoId(localName: m.name) else { return .skipped("no Hugging Face name") }
         if let quant = m.quantFile { return .check(repo: repo, selection: .gguf(quant)) }
         if let sub = marker?.subfolder { return .check(repo: repo, selection: .variant(sub)) }
@@ -110,6 +106,16 @@ enum PackUpdateCheck {
             return .check(repo: repo, selection: .media(comp.selection))
         }
         return .check(repo: repo, selection: .chat(drafter: !drafterOff))
+    }
+
+    static func ownershipSkipReason(for source: LocalModelSource) -> String? {
+        switch source {
+        case .lmStudio: "managed by LM Studio"
+        case .huggingFace: "managed by the Hugging Face cache"
+        case .mtplx: "managed by MTPLX"
+        case .osaurus: "managed by Osaurus"
+        case .mlxServe, .custom: nil
+        }
     }
 
     /// The listing's files a selection covers, as local paths with their sizes.
@@ -169,8 +175,7 @@ enum PackUpdateCheck {
         }
         func section(_ title: String, _ names: [String]) -> String? {
             guard !names.isEmpty else { return nil }
-            let more = names.count > 5 ? [L10n.format("and %lld more", Int64(names.count - 5))] : []
-            return ([title] + names.prefix(5) + more).joined(separator: "\n")
+            return ([title] + names.prefix(5) + (names.count > 5 ? [L10n.format("and %lld more", Int64(names.count - 5))] : [])).joined(separator: "\n")
         }
         let count = current == 0 ? nil
             : L10n.format(current == 1 ? "%lld model is up to date." : "%lld models are up to date.", Int64(current))
@@ -287,36 +292,32 @@ extension DownloadManager {
     }
 
     /// Refresh one pack's listing and pending update. `force` skips the daily gate.
-    func checkPackUpdate(repoId: String, dir: String, force: Bool = false) async {
-        guard Self.isCheckable(repoId: repoId, dir: dir) else { return }
-        let key = "packUpdateChecked." + repoId
+    func checkPackUpdate(repoId: String, dir: String, source: LocalModelSource? = nil, force: Bool = false) async {
+        if let source, PackUpdateCheck.ownershipSkipReason(for: source) != nil { return }
+        guard PackUpdateCheck.isChecked(repoId: repoId),
+              FileManager.default.fileExists(atPath: (dir as NSString).appendingPathComponent("config.json")) else { return }
+        let key = "packUpdateChecked." + PackUpdateCheck.folderKey(dir)
         let last = UserDefaults.standard.object(forKey: key) as? Date
         guard force || PackUpdateCheck.isDue(lastChecked: last) else { return }
         guard let entries = await fetchListing(repoId: repoId) else { return }
         UserDefaults.standard.set(Date(), forKey: key)
         packListings[repoId] = PackUpdateCheck.sizes(entries)
-        packDirs[repoId] = dir
-        judge(repoId: repoId, dir: dir, entries: entries)
+        judge(repoId: repoId, dir: dir, entries: entries, packUpdateRequested: true)
     }
 
-    /// A listing just read is the truth for `dir`: judge its pending update and every verdict on it again.
-    /// Each verdict is judged by its own files; a whole-model one follows the drafter setting of today.
-    func judge(repoId: String, dir: String, entries: [[String: Any]]) {
-        let drafterOff = ModelSettingsFile.load().override(for: dir)?.drafter == "off"
-        if packDirs[repoId] == dir {
-            packUpdates[repoId] = PackUpdateCheck.pending(PackUpdateCheck.wanted(entries, withDrafter: !drafterOff), inDir: dir)
+    /// Rechecks this folder's pack and model updates against a fresh listing and today's drafter setting.
+    func judge(repoId: String, dir: String, entries: [[String: Any]], drafterOff override: Bool? = nil, packUpdateRequested: Bool = false) {
+        let key = PackUpdateCheck.folderKey(dir)
+        let drafterOff = override ?? (ModelSettingsFile.load().override(for: key)?.drafter == "off")
+        if packUpdateRequested || packUpdates[key] != nil {
+            packUpdates[key] = PackUpdateCheck.pending(PackUpdateCheck.wanted(entries, withDrafter: !drafterOff), inDir: dir)
         }
         let drafter = !drafterOff && entries.contains { ($0["path"] as? String)?.hasPrefix(DrafterGems.packFolder + "/") == true }
-        for (id, var check) in updateChecks where check.repo == repoId && check.dir == dir {
+        for (id, var check) in updateChecks where check.repo == repoId && PackUpdateCheck.folderKey(check.dir) == key {
             if case .chat = check.selection { check.selection = .chat(drafter: drafter) }
             check.result = PackUpdateCheck.classify(status: 200, wanted: PackUpdateCheck.wanted(entries, selection: check.selection), inDir: dir)
             updateChecks[id] = check
         }
-    }
-
-    /// The daily check's pending update, only for the copy it looked at.
-    func packUpdate(for m: LocalModel) -> PackUpdate? {
-        packDirs[m.name] == m.path ? packUpdates[m.name] : nil
     }
 
     /// Daily sweep over every local chat pack and downloaded gem worth checking.
@@ -325,14 +326,10 @@ extension DownloadManager {
         packSweepRunning = true
         defer { packSweepRunning = false }
         for m in models where m.quantFile == nil && m.isChatPickable {
-            await checkPackUpdate(repoId: m.name, dir: m.path)
+            await checkPackUpdate(repoId: m.name, dir: m.path, source: m.source)
         }
         for repo in Self.downloadedGemRepos() {
             await checkPackUpdate(repoId: repo, dir: Self.gemDir(repo: repo))
         }
-    }
-
-    private static func isCheckable(repoId: String, dir: String) -> Bool {
-        PackUpdateCheck.isChecked(repoId: repoId) && FileManager.default.fileExists(atPath: (dir as NSString).appendingPathComponent("config.json"))
     }
 }
