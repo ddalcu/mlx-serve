@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { apiPrefix, pageServer } from "../src/lib/core/console";
 import { Connection } from "../src/lib/state/connection.svelte";
 
@@ -22,6 +22,24 @@ const memory = () => {
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 
 describe("Connection", () => {
+  it("allows a cold LAN catalogue to take longer than the health check", async () => {
+    vi.useFakeTimers();
+    try {
+      const fetch = async (url: string | URL | Request) => {
+        if (String(url).endsWith("/health")) return json({ status: "ok" });
+        await new Promise((resolve) => setTimeout(resolve, 6000));
+        return json({ data: [{ id: "cold", loaded: false, capabilities: ["chat"] }] });
+      };
+      const conn = new Connection("http://studio.lan:11234", memory(), { fetch: fetch as typeof globalThis.fetch });
+      const done = conn.refresh();
+      await vi.advanceTimersByTimeAsync(6000);
+      await done;
+      expect(conn.selectedModel).toBe("cold");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("lists models and picks a loaded chat model when the server answers", async () => {
     const fetch = async (url: string | URL | Request) => {
       const path = new URL(String(url)).pathname;

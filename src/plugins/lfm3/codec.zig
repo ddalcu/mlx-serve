@@ -52,9 +52,7 @@ pub const Codec = struct {
         var res = Resident.adopt(try load_weights.loadWeightsSingleFile(gpa, try std.fmt.bufPrint(&path, "{s}/" ++ dir_name ++ "/model.safetensors", .{ctx.model_dir.slice()})));
         defer res.deinit();
         const src = res.source();
-        var lctx = ctx.*;
-        lctx.weights = &src;
-        var r = try reader.Reader.open(&lctx, "{}", "decoder");
+        var r = try reader.Reader.openSource(ctx.stream, &src, "{}", "decoder");
         defer r.close();
         // The reference names FSQ's projection `quantizer.fsq.project_out` before its sanitize.
         const fsq = if (r.has("quantizer.project_out.weight")) "quantizer.project_out" else "quantizer.fsq.project_out";

@@ -14,7 +14,8 @@ export abstract class MediaRun<R extends Saved = Saved> {
   step = $state(0);
   total = $state(0);
   saveError = $state("");
-  saving = $state(false);
+  // Coalesce overlapping retries for one result. A cancelled run may still be committing to the Library.
+  #saving = new WeakSet<R>();
   run = $state.raw<AbortController | null>(null);
   result = $state<R | null>(null);
   readonly library: Pick<Library, "add">;
@@ -79,15 +80,16 @@ export abstract class MediaRun<R extends Saved = Saved> {
 
   async save() {
     const result = this.result;
-    if (!result || result.id || this.saving) return;
-    this.saving = true;
+    if (!result || result.id || this.#saving.has(result)) return;
+    this.#saving.add(result);
+    let error = "";
     try {
       result.id = await this.library.add(result);
-      this.saveError = "";
     } catch (e) {
-      this.saveError = t(this.saveFailed, [e instanceof Error ? e.message : t("storage unavailable")]);
+      error = t(this.saveFailed, [e instanceof Error ? e.message : t("storage unavailable")]);
     }
-    this.saving = false;
+    this.#saving.delete(result);
+    if (this.result === result) this.saveError = error;
   }
 
   abstract generate(client: Client, ...args: never[]): Promise<void>;

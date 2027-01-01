@@ -161,6 +161,56 @@ describe("buildAudioRequest: music", () => {
 });
 
 describe("AudioController", () => {
+  it.each([false, true])("isolates saves across cancellation (new save fails %s)", async (newFails) => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const add = vi.fn(async () => "new-id").mockImplementationOnce(async () => {
+      await gate;
+      if (!newFails) throw Error("old failure");
+      return "old-id";
+    }).mockImplementationOnce(async () => {
+      if (newFails) throw Error("new failure");
+      return "new-id";
+    });
+    const c = new AudioController({ add }, async () => ({ blob: new Blob(), elapsedMs: 1, wireBytes: 1 }));
+    const generate = (prompt: string) => c.generate({} as never, buildAudioRequest(ace, draft(ace, { prompt }), {}), "s");
+    const old = generate("first");
+    await vi.waitFor(() => expect(add).toHaveBeenCalledOnce());
+    await c.save();
+    expect(add).toHaveBeenCalledOnce();
+    c.cancel();
+    await generate("second");
+    release();
+    await old;
+    expect(add).toHaveBeenCalledTimes(2);
+    if (newFails) {
+      expect(c.saveError).toContain("new failure");
+      await c.save();
+    }
+    expect(c.result).toMatchObject({ id: "new-id", prompt: "second" });
+    expect(c.saveError).toBe("");
+    expect(c.run).toBeNull();
+  });
+
+  it("two rapid Retry clicks produce exactly one write and one saved result", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const add = vi.fn(async () => {
+      await gate;
+      return "saved";
+    }).mockRejectedValueOnce(Error("retry"));
+    const c = new AudioController({ add }, async () => ({ blob: new Blob(), elapsedMs: 1, wireBytes: 1 }));
+    await c.generate({} as never, buildAudioRequest(ace, draft(ace), {}), "s");
+    expect(c.saveError).toContain("retry");
+    const both = Promise.all([c.save(), c.save()]);
+    release();
+    await both;
+    await c.save();
+    expect(c.result?.id).toBe("saved");
+    expect(c.saveError).toBe("");
+    expect(add).toHaveBeenCalledTimes(2);
+  });
+
   it("keeps the score a YuE2 song was rendered from and names its stages", async () => {
     let stage = "";
     const request = vi.fn(async (_c: unknown, _p: string, _b: unknown, o: { onProgress?: (e: Record<string, unknown>) => void }) => {

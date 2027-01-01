@@ -17,10 +17,11 @@ enum SettingsSearch {
 
     /// True when `query` should keep a row whose searchable text is `haystack`
     /// (conventionally `[title, explainer]`). A blank query keeps everything.
-    static func matches(query: String, in haystack: [String]) -> Bool {
+    static func matches(query: String, in haystack: [String], engines: [ServerEngine] = []) -> Bool {
         let needles = tokens(query)
         if needles.isEmpty { return true }
-        let hay = normalize((haystack + haystack.map(L10n.text)).joined(separator: " "))
+        let badges = engines.flatMap { [$0.rawValue, $0.badge] }
+        let hay = normalize((haystack + haystack.map(L10n.text) + badges).joined(separator: " "))
         if hay.isEmpty { return false }
         return needles.allSatisfy { hay.contains($0) }
     }
@@ -42,21 +43,26 @@ enum SettingsSearch {
 
     /// How one Settings section behaves under the current filter.
     ///
-    /// Matched on the TITLE only. Section subtitles are long prose that name
+    /// Match the title and badges. Section subtitles are long prose that name
     /// half the app — "MLX Performance" is subtitled "…and the cross-request hot
     /// prefix cache…", so including it would make a search for "prefix cache"
     /// open that whole section, Concurrent requests and KV quantization
     /// included. Rows carry the searchable substance; the title is just the
     /// wholesale switch.
-    static func section(query: String, title: String) -> SectionFilter {
-        let headerMatches = matches(query: query, in: [title])
+    static func section(query: String, title: String, engines: [ServerEngine] = []) -> SectionFilter {
+        let headerMatches = matches(query: query, in: [title], engines: engines)
+        // A section badge already satisfies that part of a query such as "MLX Recall".
+        let terms = tokens(query)
+        let remaining = engines.isEmpty ? query : terms.filter {
+            !matches(query: $0, in: [], engines: engines)
+        }.joined(separator: " ")
         return SectionFilter(
-            filtering: !tokens(query).isEmpty,
+            filtering: !terms.isEmpty,
             headerMatches: headerMatches,
             // A title hit shows the entire section — its rows must not filter
             // themselves out. Searching "telegram" should surface the bot-token
             // row even though that row's own text never says "telegram".
-            childQuery: headerMatches ? "" : query
+            childQuery: headerMatches ? "" : remaining
         )
     }
 
@@ -65,7 +71,7 @@ enum SettingsSearch {
     struct SectionFilter: Equatable {
         /// A filter is active (the query has at least one token).
         let filtering: Bool
-        /// The section's own title/subtitle satisfied the query.
+        /// The section's title or engine badges satisfied the query.
         let headerMatches: Bool
         /// The query the section's rows should filter themselves against.
         let childQuery: String

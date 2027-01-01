@@ -135,6 +135,12 @@ struct SocketBadge: Equatable {
 }
 
 extension DrafterGems {
+    /// Match src/sdk/spec/dflash_contract.zig even when the sidecar declares its target's model_type.
+    static func hasDflashContract(_ root: [String: Any]) -> Bool {
+        let nested = root["dflash_config"] as? [String: Any]
+        return ["block_size", "mask_token_id", "target_layer_ids"].allSatisfy { nested?[$0] != nil || root[$0] != nil }
+    }
+
     /// The stone a drafter `config.json` declares, read like `dflash.zig`: the
     /// contract triple nested-first, a Markov head is DSpark, a selector or
     /// dynamic convs DFlash2; a Gemma assistant is the one non-DFlash drafter.
@@ -142,7 +148,7 @@ extension DrafterGems {
         if (root["model_type"] as? String)?.hasSuffix("_assistant") == true { return .ruby }
         let nested = root["dflash_config"] as? [String: Any] ?? [:]
         func get(_ k: String) -> Any? { nested[k] ?? root[k] }
-        guard get("block_size") != nil, get("mask_token_id") != nil, get("target_layer_ids") != nil else { return nil }
+        guard hasDflashContract(root) else { return nil }
         let archs = root["architectures"] as? [String] ?? []
         if root["markov_rank"] != nil || get("projector_type") as? String == "dspark" || archs.contains(where: { $0.contains("DSpark") }) {
             return .amethyst

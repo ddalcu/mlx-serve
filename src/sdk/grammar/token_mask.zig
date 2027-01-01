@@ -9,7 +9,7 @@
 //! -----------
 //! A step probes only tokens whose first two bytes the grammar can accept
 //! (`by_first_single` / `by_first_multi` + `second_off` under `allowedBytes`),
-//! and inside a string body every quote-free token is admitted without a walk.
+//! and at scalar boundaries quote-free tokens with complete UTF-8 skip the walk.
 //! Probed buckets pack their token bytes contiguously into `probe_bytes` in
 //! walk order so probing streams linearly instead of chasing `bytes[id]`.
 //! The naive full-vocab walk cost up to a second per generated token on a 248k
@@ -24,7 +24,7 @@ pub const Grammar = grammar_mod.Grammar;
 /// Plain JSON-string token entry stored in `TokenBytes.string_plain` (SoA).
 pub const PlainToken = struct {
     id: u32,
-    /// Characters it adds, the unit `maxLength` counts: a continuation byte adds none.
+    /// Unicode scalars this complete UTF-8 token adds.
     chars: u32,
 };
 
@@ -58,8 +58,8 @@ pub const TokenBytes = struct {
     /// `by_first_multi[b]` slice `second_off[b][c]..second_off[b][c + 1]` is the
     /// run of multi-byte tokens with second byte `c` inside bucket `b`.
     second_off: [256][SECOND_BYTES + 1]u32,
-    /// Probe-able tokens legal anywhere in a JSON string body: no quote,
-    /// backslash or control byte, stored in a SoA layout with precomputed character counts.
+    /// Complete UTF-8 tokens without quotes, backslashes or controls,
+    /// indexed with precomputed scalar counts.
     string_plain: std.MultiArrayList(PlainToken).Slice,
     /// Maximum `chars` across all entries in `string_plain` (0 when empty).
     max_plain_chars: u32,
@@ -206,7 +206,7 @@ fn probeable(maybe: ?[]const u8, id: usize, eos_id: ?u32) ?[]const u8 {
 
 fn isStringPlain(b: []const u8) bool {
     for (b) |c| if (c == '"' or c == '\\' or c < 0x20) return false;
-    return true;
+    return std.unicode.utf8ValidateSlice(b);
 }
 
 pub const BuildError = error{OutOfMemory};
@@ -740,4 +740,45 @@ test "buildMask: maxLength counts characters, a byte-split one included" {
     for ("\x97\xa5") |b| try testing.expect(try g.acceptByte(b));
     _ = try buildMask(&g, &tb, &mask);
     try testing.expectEqualSlices(bool, &.{ false, false, true, false, false, false }, &mask);
+}
+
+test "buildMask: raw and escaped scalar tokens respect length and split boundaries" {
+    const a = testing.allocator;
+    var schema = try parseSchema(a, "{\"type\":[\"null\",\"string\"],\"minLength\":1,\"maxLength\":1}");
+    defer schema.deinit();
+    var arena = std.heap.ArenaAllocator.init(a);
+    const pieces = [_]?[]const u8{
+        "x",
+        "😀",
+        "\\uD83D\\uDE00",
+        "\\uD83D",
+        "\\uDE00",
+        "\"",
+        "\xf0",
+        "\x9f\x98\x80",
+        "\xed\xa0\x80",
+        "\\uD83D\\n",
+        "\\n",
+        "x\xf0",
+    };
+    const vocab = try arena.allocator().dupe(?[]const u8, &pieces);
+    var tb = try TokenBytes.init(arena, vocab, null);
+    defer tb.deinit();
+
+    for ([_]struct { prefix: []const u8, expected: [pieces.len]bool }{
+        .{ .prefix = "\"", .expected = .{ true, true, true, true, false, false, true, false, false, false, true, false } },
+        .{ .prefix = "\"\xf0", .expected = .{ false, false, false, false, false, false, false, true, false, false, false, false } },
+        .{ .prefix = "\"\\uD83D", .expected = .{ false, false, false, false, true, false, false, false, false, false, false, false } },
+        .{ .prefix = "\"\\uD83D\\uDE00", .expected = .{ false, false, false, false, false, true, false, false, false, false, false, false } },
+    }) |case| {
+        var g = try Grammar.init(a, &schema);
+        defer g.deinit();
+        for (case.prefix) |byte| try testing.expect(try g.acceptByte(byte));
+        var fast: [pieces.len]bool = undefined;
+        var brute: [pieces.len]bool = undefined;
+        _ = try buildMask(&g, &tb, &fast);
+        try bruteMask(&g, &tb, &brute);
+        try testing.expectEqualSlices(bool, &case.expected, &brute);
+        try testing.expectEqualSlices(bool, &case.expected, &fast);
+    }
 }

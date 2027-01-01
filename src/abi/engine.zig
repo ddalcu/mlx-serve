@@ -146,6 +146,24 @@ pub const CacheHint = extern struct {
     cold: bool = false, // true: read no kept state (the exactness contracts' cold reference)
 };
 
+/// Absolute counts including cached tokens. The update is borrowed for one callback.
+pub const ProgressUpdate = extern struct {
+    size: u32 = @sizeOf(ProgressUpdate),
+    processed: u64 = 0,
+    total: u64 = 0,
+    cached: u64 = 0,
+    elapsed_micros: u64 = 0,
+
+    pub const min_size: u32 = @offsetOf(ProgressUpdate, "elapsed_micros") + @sizeOf(u64);
+};
+
+/// An accepted request's progress callbacks must return before its finished event.
+/// A refusal emits no callbacks. The host owns ctx until finished, including during cancellation.
+pub const ProgressSink = extern struct {
+    ctx: ?*anyopaque = null,
+    event: ?*const fn (ctx: ?*anyopaque, update: *const ProgressUpdate) callconv(.c) void = null,
+};
+
 /// Valid only during `submit`: the engine copies what it keeps.
 pub const Request = extern struct {
     size: u32 = @sizeOf(Request),
@@ -164,6 +182,14 @@ pub const Request = extern struct {
     no_drafts: bool = false, // no speculative round of any kind: the plain reference of the exactness contracts
     prompt_logprobs: bool = false, // Caps.prompt_logprobs
     salt: u64 = 0, // kept state is never shared across salts (X-Cache-Group, adapter, GLP, ablation)
+    /// Optional per-request prefill progress; absent on older request layouts.
+    progress: ProgressSink = .{},
+
+    pub fn progressSink(self: *const Request) ?*const ProgressSink {
+        if (self.size < @offsetOf(Request, "progress") + @sizeOf(ProgressSink)) return null;
+        if (self.progress.event == null) return null;
+        return &self.progress;
+    }
 };
 
 pub const Logprob = extern struct { token: u32, logprob: f32, top: Span(Bias) }; // top: (token, logprob) pairs
@@ -399,7 +425,9 @@ test "engine abi: extern layouts are pinned (64-bit)" {
     try expectLayout(ToolGate, 48, .{ .size = 0, .opener = 8, .names = 24, .think_end = 40 });
     try expectLayout(Media, 40, .{ .kind = 0, .at = 4, .width = 8, .height = 12, .data = 16, .hash = 32 });
     try expectLayout(CacheHint, 24, .{ .history_len = 0, .key = 8, .keep = 16, .cold = 17 });
-    try expectLayout(Request, 216, .{ .size = 0, .prompt = 8, .media = 24, .max_tokens = 40, .sampling = 48, .eos = 104, .logprobs = 120, .grammar = 128, .think = 136, .tool_gate = 144, .cache = 152, .background = 176, .options_json = 184, .no_drafts = 200, .prompt_logprobs = 201, .salt = 208 });
+    try expectLayout(Request, 232, .{ .size = 0, .prompt = 8, .media = 24, .max_tokens = 40, .sampling = 48, .eos = 104, .logprobs = 120, .grammar = 128, .think = 136, .tool_gate = 144, .cache = 152, .background = 176, .options_json = 184, .no_drafts = 200, .prompt_logprobs = 201, .salt = 208, .progress = 216 });
+    try expectLayout(ProgressUpdate, 40, .{ .size = 0, .processed = 8, .total = 16, .cached = 24, .elapsed_micros = 32 });
+    try expectLayout(ProgressSink, 16, .{ .ctx = 0, .event = 8 });
     try expectLayout(Logprob, 24, .{ .token = 0, .logprob = 4, .top = 8 });
     try expectLayout(Stats, 80, .{ .size = 0, .rounds = 8, .drafted = 16, .accepted = 24, .prefill_ns = 32, .decode_ns = 40, .spec_mode = 48, .telemetry_json = 64 });
     try expectLayout(Event, 200, .{ .size = 0, .kind = 4, .cached = 8, .tokens = 16, .logprobs = 32, .reason = 48, .stats = 56, .verdict = 64, .prompt_tokens = 88, .prompt_logprobs = 96, .constraint_at = 112, .constraint_offset = 116, .finish_details = 120, .loop_trim_start = 136, .refused_needed = 144, .refused_available = 152, .codes = 160, .samples = 176, .sample_rate = 192 });
@@ -454,6 +482,22 @@ test "engine abi: enum tags and constants are pinned" {
     try testing.expectEqual(@as(u8, 4), @intFromEnum(Progress.prefill_done));
     try testing.expectEqualStrings("mlx_serve_engine_v1", entry_symbol);
     try testing.expectEqual(@as(u32, 1), version);
+}
+
+test "engine abi: request progress sink is size gated" {
+    const prompt = [_]u32{1};
+    var r: Request = .{ .prompt = span(u32, &prompt), .max_tokens = 1 };
+    try testing.expect(r.progressSink() == null);
+    const Fake = struct {
+        fn event(_: ?*anyopaque, _: *const ProgressUpdate) callconv(.c) void {}
+    };
+    r.progress = .{ .event = &Fake.event };
+    r.size = @offsetOf(Request, "progress");
+    try testing.expect(r.progressSink() == null);
+    r.size = @offsetOf(Request, "progress") + @sizeOf(ProgressSink) - 1;
+    try testing.expect(r.progressSink() == null);
+    r.size = @sizeOf(Request);
+    try testing.expect(r.progressSink() != null);
 }
 
 test "engine abi: a field at its neutral value asks for nothing" {
