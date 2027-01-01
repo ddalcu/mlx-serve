@@ -25,18 +25,22 @@ struct ModelBrowserPane: View {
     /// Counts beside the section names, from the ONE shared builder so they
     /// cannot drift from what the panes list.
     private var badges: ModelBrowserBadgeCounts {
+        .live(localModelCount: appState.localModels.count,
+              activeDownloadCount: activeDownloads.count,
+              mediaReadyCount: Self.mediaReadyCount { downloads.bundleReady($0) })
+    }
+
+    static func mediaReadyCount(_ isReady: (MediaBundle) -> Bool) -> Int {
         func readyCount<P: MediaModelPreset>(_ presets: [P]) -> Int {
-            presets.filter { downloads.bundleReady($0.bundle) }.count
+            presets.filter { isReady($0.bundle) }.count
         }
-        let media = readyCount(ImageModelPreset.all)
+        return readyCount(ImageModelPreset.all)
             + readyCount(AudioModelPreset.allIncludingVoiceOnly)
             + readyCount(VideoModelPreset.all)
             + readyCount(MusicModelPreset.all)
             + readyCount(SoundModelPreset.all)
             + readyCount(Model3DModelPreset.modelBrowserCatalog)
-        return .live(localModelCount: appState.localModels.count,
-                     activeDownloadCount: activeDownloads.count,
-                     mediaReadyCount: media)
+            + readyCount([SpeechToTextPreset()])
     }
 
     var body: some View {
@@ -1042,6 +1046,15 @@ private struct MediaPane: View {
                     ForEach(AudioModelPreset.allIncludingVoiceOnly) { MediaModelRow(preset: $0, modality: .voice, memory: memory) }
                 }
                 ModelGroupSection(
+                    title: "Speech to text",
+                    subtitle: "For dictation, voice mode and tray transcripts.",
+                    systemImage: "mic",
+                    tint: .red
+                ) {
+                    // No create pane, so no Use: transcription picks the pack up once it is on disk.
+                    MediaModelRow(preset: SpeechToTextPreset(), modality: nil, memory: memory)
+                }
+                ModelGroupSection(
                     title: "Video",
                     subtitle: "Text/image-to-video, with optional audio.",
                     systemImage: "film",
@@ -1124,7 +1137,7 @@ private struct ModelGroupSection<Content: View>: View {
 /// groups by it, so the call site knows it exactly.
 private struct MediaModelRow<Preset: MediaModelPreset>: View {
     let preset: Preset
-    let modality: MediaModality
+    let modality: MediaModality?
     let memory: SystemMemoryInfo
     @EnvironmentObject var downloads: DownloadManager
     @EnvironmentObject var appState: AppState
@@ -1156,7 +1169,9 @@ private struct MediaModelRow<Preset: MediaModelPreset>: View {
                     .fixedSize(horizontal: false, vertical: true)
 
                 if bundle.components.count > 1 {
-                    Text(L10n.format("Includes %lld models (e.g. a text encoder)", Int64(bundle.components.count)))
+                    Text(modality == nil
+                        ? L10n.text("Includes add-ons for timestamps and speaker names")
+                        : L10n.format("Includes %lld models (e.g. a text encoder)", Int64(bundle.components.count)))
                         .font(.app(.caption2))
                         .foregroundStyle(.tertiary)
                 }
@@ -1199,7 +1214,13 @@ private struct MediaModelRow<Preset: MediaModelPreset>: View {
     private var actionControl: some View {
         if isReady {
             HStack(spacing: 6) {
-                UseMediaModelButton(modality: modality, name: preset.name)
+                if let modality {
+                    UseMediaModelButton(modality: modality, name: preset.name)
+                } else {
+                    Text("✓ On disk")
+                        .font(.app(.caption).weight(.medium))
+                        .foregroundStyle(.green)
+                }
                 Button {
                     confirmDelete = true
                 } label: {
@@ -1251,7 +1272,7 @@ private struct MediaModelRow<Preset: MediaModelPreset>: View {
     }
 
     private func startDownload() {
-        downloads.startBundle(bundle) { appState.refreshModels() }
+        downloads.startBundle(bundle) { appState.refreshModels(); appState.server.rescanModels() }
     }
 }
 
