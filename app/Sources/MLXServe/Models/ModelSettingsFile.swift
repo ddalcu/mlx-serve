@@ -450,14 +450,13 @@ enum ContextIncreaseTarget: Equatable {
         hasOverride ? .modelSettings : .appSettings
     }
 
-    /// The button's tooltip, spelled as a catalog key: it names the page the button
-    /// opens, since a model's own context size outranks the global one.
-    var help: String {
-        switch self {
-        case .modelSettings:
-            "Open Model Settings ▸ Context size. A larger window needs more memory and takes effect when the model loads."
-        case .appSettings:
-            "Open Settings ▸ Server ▸ Context size. A larger window needs more memory and takes effect when the server restarts."
-        }
+    /// Read when the click happens, against the file as it is then: an override
+    /// added while the card is on screen still counts.
+    static func resolve(for path: String, settingsPath: String = ModelSettingsFile.defaultPath) -> ContextIncreaseTarget {
+        resolve(hasOverride: ModelSettingsFile.load(path: settingsPath).hasSettings(for: path))
     }
+
+    /// The button's tooltip, spelled as a catalog key. The page is picked at the
+    /// click, so the tooltip names none.
+    static let help = "Open the context size setting. A larger window needs more memory and takes effect when the model next loads."
 }

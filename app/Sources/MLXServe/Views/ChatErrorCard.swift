@@ -8,10 +8,8 @@ import SwiftUI
 /// that is fixable from here — offers the setting that fixes it.
 struct ChatErrorCard: View {
     let notice: ChatErrorNotice
-    /// Where the button takes the reader; the tooltip names the same page.
-    let contextTarget: ContextIncreaseTarget
-    /// Opens the context-size control `contextTarget` names. Passed in rather than
-    /// reached for so the card stays renderable outside the chat window.
+    /// Opens the context-size control. Passed in rather than reached for so the
+    /// card stays renderable outside the chat window.
     let onIncreaseContext: () -> Void
 
     var body: some View {
@@ -48,7 +46,7 @@ struct ChatErrorCard: View {
                     .clipShape(Capsule())
                     .overlay(Capsule().stroke(Color.primary.opacity(0.15), lineWidth: 1))
                     .padding(.top, 2)
-                    .help(L10n.text(contextTarget.help))
+                    .help(L10n.text(ContextIncreaseTarget.help))
                 }
             }
             Spacer(minLength: 0)

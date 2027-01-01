@@ -251,17 +251,20 @@ final class ModelSettingsFileTests: XCTestCase {
     }
 
     /// The overflow card's button goes to the per-model sheet only when that
-    /// model already has overrides; otherwise Settings, as before. Its tooltip
-    /// names the page the button opens, and both tooltips are translated.
+    /// model already has overrides; otherwise Settings, as before. The click
+    /// re-reads the file, so an override written while the card is on screen
+    /// still counts, and the tooltip is translated in both catalogs.
     func testContextIncreaseTarget() throws {
         XCTAssertEqual(ContextIncreaseTarget.resolve(hasOverride: true), .modelSettings)
         XCTAssertEqual(ContextIncreaseTarget.resolve(hasOverride: false), .appSettings)
 
-        XCTAssertNotEqual(ContextIncreaseTarget.modelSettings.help, ContextIncreaseTarget.appSettings.help)
-        XCTAssertTrue(ContextIncreaseTarget.modelSettings.help.hasPrefix("Open Model Settings"),
-                      ContextIncreaseTarget.modelSettings.help)
-        XCTAssertTrue(ContextIncreaseTarget.appSettings.help.hasPrefix("Open Settings ▸ Server"),
-                      ContextIncreaseTarget.appSettings.help)
+        let path = tempPath()
+        XCTAssertEqual(ContextIncreaseTarget.resolve(for: "/m/a", settingsPath: path), .appSettings)
+        var file = ModelSettingsFile.load(path: path)
+        file.set(ModelOverride(ctxSize: 65_536), for: "/m/a")
+        try file.save(path: path)
+        XCTAssertEqual(ContextIncreaseTarget.resolve(for: "/m/a", settingsPath: path), .modelSettings)
+        XCTAssertEqual(ContextIncreaseTarget.resolve(for: "/m/b", settingsPath: path), .appSettings)
 
         let resources = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent()
@@ -269,9 +272,7 @@ final class ModelSettingsFileTests: XCTestCase {
         for lang in ["zh-Hans", "ko"] {
             let data = try Data(contentsOf: resources.appendingPathComponent("\(lang).lproj/Localizable.strings"))
             let entries = try XCTUnwrap(PropertyListSerialization.propertyList(from: data, format: nil) as? [String: String])
-            for target in [ContextIncreaseTarget.modelSettings, .appSettings] {
-                XCTAssertNotNil(entries[target.help], "\(lang): \(target.help)")
-            }
+            XCTAssertNotNil(entries[ContextIncreaseTarget.help], "\(lang): \(ContextIncreaseTarget.help)")
         }
     }
 }

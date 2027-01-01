@@ -2717,25 +2717,21 @@ struct ChatDetailView: View {
         let onFork: (() -> Void)? = ChatFork.isForkable(session?.messages ?? [], at: m.id)
             ? { appState.forkSession(sessionId, from: m.id) }
             : nil
-        // Read once, so the card's tooltip and its button cannot name two
-        // different pages.
-        let contextTarget: ContextIncreaseTarget = m.errorNotice?.offersContextAction == true
-            ? ContextIncreaseTarget.resolve(hasOverride: ModelSettingsFile.load().hasSettings(for: appState.selectedModelPath))
-            : .appSettings
+        // The page is the settings file's answer at the CLICK, not the row's:
+        // an override can be written while the card is on screen.
         return MessageBubble(
             message: m,
             sources: sourcesFor(m),
             liveTokens: m.isStreaming ? chatEngine.liveCompletionTokens(for: sessionId) : 0,
             onIncreaseContext: {
-                switch contextTarget {
+                let path = appState.selectedModelPath
+                switch ContextIncreaseTarget.resolve(for: path) {
                 case .modelSettings:
-                    let path = appState.selectedModelPath
                     modelSettings = ModelSettingsRequest(path: path, title: ModelDisplayName.pretty((path as NSString).lastPathComponent))
                 case .appSettings:
                     appState.showSettings()
                 }
             },
-            contextTarget: contextTarget,
             onDelete: onDelete,
             onEdit: onEdit,
             onRegenerate: onRegenerate,
@@ -4471,7 +4467,6 @@ enum StreamingLines {
 extension MessageBubble: Equatable {
     static func == (a: MessageBubble, b: MessageBubble) -> Bool {
         a.message == b.message && a.sources == b.sources && a.liveTokens == b.liveTokens
-            && a.contextTarget == b.contextTarget
             && (a.onDelete == nil) == (b.onDelete == nil)
             && (a.onEdit == nil) == (b.onEdit == nil)
             && (a.onRegenerate == nil) == (b.onRegenerate == nil)
@@ -4489,12 +4484,10 @@ struct MessageBubble: View {
     var sources: [WebSource] = []
     /// Tokens this reply has streamed so far; 0 once it is finished.
     var liveTokens: Int = 0
-    /// Opens the context control, for the overflow card's button; `contextTarget` says where.
+    /// Opens the context control, for the overflow card's button.
     /// Defaults to a no-op so surfaces that only DISPLAY a transcript (the task
     /// run viewer) don't have to route an action they have no window for.
     var onIncreaseContext: () -> Void = {}
-    /// Where `onIncreaseContext` goes; the card's tooltip names the same page.
-    var contextTarget: ContextIncreaseTarget = .appSettings
     /// Removes this message from the conversation. nil on read-only surfaces —
     /// a task run's transcript is a record, so it has no delete affordance
     /// rather than one that silently does nothing.
@@ -4549,7 +4542,7 @@ struct MessageBubble: View {
         // A failure notice is not model output: it renders as its own card
         // across the column, never inside an assistant bubble.
         if let notice = message.errorNotice {
-            ChatErrorCard(notice: notice, contextTarget: contextTarget, onIncreaseContext: onIncreaseContext)
+            ChatErrorCard(notice: notice, onIncreaseContext: onIncreaseContext)
         } else {
             messageBody
         }
