@@ -15,6 +15,8 @@ class DownloadManager: ObservableObject {
     }
     /// New files per checked pack, keyed by repo (`PackUpdateCheck`).
     @Published var packUpdates: [String: PackUpdate] = [:]
+    /// The folder each `packUpdates` entry was judged in.
+    var packDirs: [String: String] = [:]
     /// Latest HF listing per checked repo (path -> size), read by the socket's gem catalog.
     @Published var packListings: [String: [String: Int64]] = [:]
     /// The last manual "Check for Updates", keyed by `LocalModel.id`.
@@ -884,6 +886,8 @@ class DownloadManager: ObservableObject {
             guard let files = try JSONSerialization.jsonObject(with: listData) as? [[String: Any]] else {
                 throw URLError(.cannotParseResponse)
             }
+            // However this ends, what it wrote may have changed what was said about `destDir`.
+            defer { judge(repoId: repoId, dir: destDir, entries: files) }
 
             // The shard index lists the checkpoint's own parts; `weightDefect`
             // flags the folder "Missing shards" for any it names that is absent.
@@ -1181,6 +1185,7 @@ class DownloadManager: ObservableObject {
     func removeGem(_ gem: DrafterGem, modelDir: String) {
         guard let dir = gemPath(gem, modelDir: modelDir) else { return }
         try? FileManager.default.removeItem(atPath: dir)
+        forgetVerdicts(in: gem.subfolder == nil ? dir : modelDir)
     }
 
     private func fetchGem(_ gem: DrafterGem, modelDir: String, alertOnFailure: Bool) async -> Bool {
@@ -1379,25 +1384,9 @@ class DownloadManager: ObservableObject {
                 Self.removePartials(self.downloads.removeValue(forKey: repo)?.files, under: dir)
             }
             self.activeTasks.removeValue(forKey: repo)
-            if !Task.isCancelled, self.downloads[repo]?.status == .completed {
-                // Quants of one repo share a folder, so the selection tells them apart.
-                for (id, other) in self.updateChecks where other.repo == repo && other.dir == dir && other.selection == check.selection {
-                    self.updateChecks[id]?.result = .upToDate
-                }
-                self.packUpdates[repo] = nil
-            }
             onFinish()
         }
         activeTasks[repo] = task
-    }
-
-    /// `startUpdate` for one listed model, clearing its update badge once the files landed.
-    func applyUpdate(_ check: UpdateCheck, for model: LocalModel, onFinish: @escaping @MainActor () -> Void) {
-        startUpdate(check) { [weak self] in
-            onFinish()
-            guard let self, self.downloads[check.repo]?.status == .completed else { return }
-            self.packUpdates[model.name] = nil
-        }
     }
 
     private static func fileSelections(_ selection: UpdateSelection) -> [FileSelection] {
@@ -1521,7 +1510,7 @@ class DownloadManager: ObservableObject {
             downloads.removeValue(forKey: comp.repo)
             let dir = newLayoutDir(for: comp.repo)
             if created {
-                Self.removeModelFiles(at: dir, roots: [modelsDir])
+                removeModelDir(dir)
             } else {
                 Self.removePartials(under: dir)
             }
@@ -1652,7 +1641,7 @@ class DownloadManager: ObservableObject {
     private func finalizeIfCancelledVariant(repoId: String, dest: String) {
         guard Task.isCancelled, !endPaused(repoId, repos: [repoId]) else { return }
         downloads.removeValue(forKey: repoId)
-        Self.removeModelFiles(at: newLayoutDir(for: dest), roots: [modelsDir])
+        removeModelDir(newLayoutDir(for: dest))
     }
 
     /// Convenience for callers that name a single-file quant directly (the
@@ -1703,7 +1692,7 @@ class DownloadManager: ObservableObject {
             case .gguf(let quant): return Self.removePartials(quant.allFiles, under: newLayoutDir(for: repoId))
             case .mlxVariant(let variant):
                 let dest = MlxVariantScan.localRepoId(repoId: repoId, folder: variant.folder)
-                Self.removeModelFiles(at: newLayoutDir(for: dest), roots: [modelsDir])
+                removeModelDir(newLayoutDir(for: dest))
                 return
             default: break
             }
@@ -1728,7 +1717,18 @@ class DownloadManager: ObservableObject {
     /// `.partial` files on disk so the "Resume" button can pick up where it
     /// left off.
     private func wipeDownloadDir(_ repoId: String) {
-        Self.removeModelFiles(at: newLayoutDir(for: repoId), roots: [modelsDir])
+        removeModelDir(newLayoutDir(for: repoId))
+    }
+
+    private func removeModelDir(_ dir: String) {
+        Self.removeModelFiles(at: dir, roots: [modelsDir])
+        forgetVerdicts(in: dir)
+    }
+
+    /// What was said about files that are gone does not hold for what lands there next.
+    private func forgetVerdicts(in dir: String) {
+        updateChecks = updateChecks.filter { $0.value.dir != dir }
+        for (repo, judged) in packDirs where judged == dir { packUpdates[repo] = nil }
     }
 
     /// True if `error` represents a user/task cancellation rather than a
@@ -1850,6 +1850,8 @@ class DownloadManager: ObservableObject {
     @discardableResult
     func removeGgufQuant(at path: String) -> Bool {
         readyCache.removeAll()
+        let quant = UpdateSelection.gguf((path as NSString).lastPathComponent)
+        updateChecks = updateChecks.filter { !($0.value.selection == quant && path.hasPrefix($0.value.dir + "/")) }
         var roots = [modelsDir]
         if let lms = lmStudioRoot { roots.append(lms) }
         if let custom = resolvedCustomRoot() { roots.append(custom) }
@@ -1970,6 +1972,9 @@ class DownloadManager: ObservableObject {
             }
 
             downloads[repoId] = DownloadState(progress: 1.0, status: .completed, statusText: "Complete", fileIndex: shards.count, fileCount: shards.count)
+            for (id, check) in updateChecks where check.repo == repoId && check.dir == destDir && check.selection == .gguf(primaryName) {
+                updateChecks[id]?.result = .upToDate
+            }
         } catch {
             if Task.isCancelled { return }
             let message = error.localizedDescription
@@ -2721,6 +2726,8 @@ class DownloadManager: ObservableObject {
         // defensive backstop, and the roots are scoped to modelsDir so a stray call
         // can never prune into an external tree.
         guard model.isDeletable || unlocked else { return }
+        updateChecks[model.id] = nil
+        if model.quantFile == nil { forgetVerdicts(in: model.path) }
         // A broken folder is deletable wherever it sits, so the ROOT LIST it is
         // bounded by has to widen with it: `roots` is what `removeModelFiles`
         // refuses to remove and stops pruning at, and a foreign root missing
@@ -2751,6 +2758,7 @@ class DownloadManager: ObservableObject {
         for root in ownedRoots {
             if let existing = Self.existingModelDir(rootDir: root, repoId: repoId) {
                 try? fm.removeItem(atPath: existing)
+                forgetVerdicts(in: existing)
             }
         }
         // If the new-layout target also exists separately (e.g. interrupted
@@ -2758,6 +2766,7 @@ class DownloadManager: ObservableObject {
         let newPath = newLayoutDir(for: repoId)
         if fm.fileExists(atPath: newPath) {
             try? fm.removeItem(atPath: newPath)
+            forgetVerdicts(in: newPath)
         }
         // Prune now-empty author dirs — in whichever owned root held the model.
         let parts = repoId.split(separator: "/").map(String.init)

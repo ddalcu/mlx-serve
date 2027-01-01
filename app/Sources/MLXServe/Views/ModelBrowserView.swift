@@ -930,7 +930,7 @@ private struct MyModelsPane: View {
                 } else {
                     Button("Update All") {
                         for item in sweepItems {
-                            downloads.applyUpdate(item.check, for: item.model) { appState.refreshModels() }
+                            downloads.startUpdate(item.check) { appState.refreshModels() }
                         }
                     }
                     .keyboardShortcut(.defaultAction)
@@ -2137,14 +2137,14 @@ private struct LocalModelRow: View {
     /// The manual check's verdict, else the daily check's pending update.
     private var updateCheck: UpdateCheck? {
         if let check = downloads.updateChecks[model.id] { return check }
-        guard let update = downloads.packUpdates[model.name] else { return nil }
+        guard let update = downloads.packUpdate(for: model) else { return nil }
         let drafter = downloads.packListings[model.name]?.keys.contains { $0.hasPrefix(DrafterGems.packFolder + "/") } ?? false
         let off = settingsOverride?.drafter == "off"
         return UpdateCheck(result: .update(update), repo: model.name, dir: model.path, selection: .chat(drafter: drafter && !off))
     }
 
     private func applyUpdate(_ check: UpdateCheck) {
-        downloads.applyUpdate(check, for: model) { appState.refreshModels() }
+        downloads.startUpdate(check) { appState.refreshModels() }
     }
 
     private func performDelete() {

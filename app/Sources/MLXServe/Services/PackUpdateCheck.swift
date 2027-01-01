@@ -278,7 +278,7 @@ extension DownloadManager {
         if case .chat(true) = selection, !wanted.contains(where: { $0.0.hasPrefix(DrafterGems.packFolder + "/") }) {
             selection = .chat(drafter: false)
         }
-        var dir = m.path
+        var dir = base
         if case .gguf = selection, let rel = wanted.first?.0 {
             dir = m.path.hasSuffix("/" + rel) ? String(m.path.dropLast(rel.count + 1)) : base
         }
@@ -295,14 +295,28 @@ extension DownloadManager {
         guard let entries = await fetchListing(repoId: repoId) else { return }
         UserDefaults.standard.set(Date(), forKey: key)
         packListings[repoId] = PackUpdateCheck.sizes(entries)
+        packDirs[repoId] = dir
+        judge(repoId: repoId, dir: dir, entries: entries)
+    }
+
+    /// A listing just read is the truth for `dir`: judge its pending update and every verdict on it again.
+    /// Each verdict is judged by its own files; a whole-model one follows the drafter setting of today.
+    func judge(repoId: String, dir: String, entries: [[String: Any]]) {
         let drafterOff = ModelSettingsFile.load().override(for: dir)?.drafter == "off"
-        let update = PackUpdateCheck.pending(PackUpdateCheck.wanted(entries, withDrafter: !drafterOff), inDir: dir)
-        packUpdates[repoId] = update
-        guard let update else { return }
-        let drafter = !drafterOff && entries.contains { ($0["path"] as? String)?.hasPrefix(DrafterGems.packFolder + "/") == true }
-        for (id, check) in updateChecks where check.result == .upToDate && check.repo == repoId && check.dir == dir {
-            updateChecks[id] = UpdateCheck(result: .update(update), repo: repoId, dir: dir, selection: .chat(drafter: drafter))
+        if packDirs[repoId] == dir {
+            packUpdates[repoId] = PackUpdateCheck.pending(PackUpdateCheck.wanted(entries, withDrafter: !drafterOff), inDir: dir)
         }
+        let drafter = !drafterOff && entries.contains { ($0["path"] as? String)?.hasPrefix(DrafterGems.packFolder + "/") == true }
+        for (id, var check) in updateChecks where check.repo == repoId && check.dir == dir {
+            if case .chat = check.selection { check.selection = .chat(drafter: drafter) }
+            check.result = PackUpdateCheck.classify(status: 200, wanted: PackUpdateCheck.wanted(entries, selection: check.selection), inDir: dir)
+            updateChecks[id] = check
+        }
+    }
+
+    /// The daily check's pending update, only for the copy it looked at.
+    func packUpdate(for m: LocalModel) -> PackUpdate? {
+        packDirs[m.name] == m.path ? packUpdates[m.name] : nil
     }
 
     /// Daily sweep over every local chat pack and downloaded gem worth checking.
