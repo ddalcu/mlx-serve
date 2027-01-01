@@ -413,6 +413,27 @@ test "hunyuan3d: a job on the tiny pack is a GLB; fields and a missing paint sta
     for (cases) |c| try testing.expectEqualStrings(c[1], (try pack.runInputs(c[0], &in)).refused.why.slice());
 }
 
+test "hunyuan3d: cancellation inside the first shape step preserves seeded replay" {
+    if (mlx.virtualGpu()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var pack = try MediaPack(@This()).open(arena.allocator());
+    defer pack.close();
+    const in = [_]abi.Str{.of(pack.fx.inputs[0])};
+    // The tiny pack has three blocks. After one poll it must still be possible
+    // to leave before another denoise step is reported.
+    const body = "{\"image\":\"x\",\"steps\":3,\"octree_resolution\":64,\"seed\":3}";
+    try pack.expectLeaves(body, &in, "denoise", 0);
+    try pack.expectLeaves(body, &in, "denoise", 1);
+
+    const e: *Engine = @ptrCast(@alignCast(pack.engine));
+    const img = @import("../../sdk/media/image_pixels.zig").decodeRgba(gpa, pack.fx.inputs[0]).?;
+    defer img.deinit(gpa);
+    const plain = try e.m.generateGlb(gpa, img.pix, img.w, img.h, .{ .steps = 3, .octree_resolution = 64, .seed = 3 }, null);
+    defer gpa.free(plain);
+    try testing.expectEqualSlices(u8, plain, (try pack.runInputs(body, &in)).ok);
+}
+
 test "hunyuan3d: the tiny pack's latent and SDF grid are bit-equal to its golden run" {
     if (mlx.virtualGpu()) return error.SkipZigTest;
     var arena = std.heap.ArenaAllocator.init(testing.allocator);

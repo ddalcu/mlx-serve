@@ -28,6 +28,7 @@
 //! (src/engines/mlx/generate.zig); deleting the feature is removing those two.
 
 const std = @import("std");
+const LoadCtx = @import("../../../abi/plugin.zig").LoadCtx;
 const env = @import("../../../env.zig");
 const kernelSource = @import("../../../mlx/kernels.zig").source;
 const QsaCfgCache = @import("../../../mlx/kernel_cache.zig").QsaCfgCache;
@@ -1910,7 +1911,11 @@ pub fn loadMtp(
     s: mlx.mlx_stream,
     model_dir: []const u8,
 ) !MtpModel {
-    var weights = if (try ggufMtpWeights(io, allocator, s, model_dir)) |w| w else try mtpWeightsInDir(io, allocator, model_dir);
+    return loadMtpFor(io, allocator, s, model_dir, null);
+}
+
+pub fn loadMtpFor(io: std.Io, allocator: std.mem.Allocator, s: mlx.mlx_stream, model_dir: []const u8, ctx: ?*const LoadCtx) !MtpModel {
+    var weights = if (try ggufMtpWeights(io, allocator, s, model_dir)) |w| w else try mtpWeightsInDir(io, allocator, model_dir, ctx);
     defer weights.deinit();
     return loadMtpFrom(allocator, s, &weights);
 }
@@ -1929,7 +1934,7 @@ fn ggufMtpWeights(io: std.Io, allocator: std.mem.Allocator, s: mlx.mlx_stream, m
     return weights;
 }
 
-fn mtpWeightsInDir(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8) !Weights {
+fn mtpWeightsInDir(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, ctx: ?*const LoadCtx) !Weights {
     const source = blk: {
         var dir = try std.Io.Dir.openDirAbsolute(io, model_dir, .{});
         defer dir.close(io);
@@ -1937,6 +1942,7 @@ fn mtpWeightsInDir(io: std.Io, allocator: std.mem.Allocator, model_dir: []const 
     };
     return switch (source) {
         .sidecar_file => |rel| blk: {
+            if (ctx) |c| if (!c.admitHead(rel)) return error.InsufficientMemory;
             var path_buf: [std.fs.max_path_bytes]u8 = undefined;
             const sidecar_path = try std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ model_dir, rel });
             break :blk try weights_load.loadWeightsSingleFile(allocator, sidecar_path);

@@ -410,6 +410,14 @@ pub const LoadedModel = struct {
         return if (self.engine) |e| e.kind else null;
     }
 
+    /// The Metal bill of an engine outside MLX's allocator. No engine callback under the registry lock.
+    fn otherMetalBytes(self: *const LoadedModel) u64 {
+        return switch (self.engineKind() orelse return 0) {
+            .llama, .splash, .sushi => self.bytes_resident,
+            .mlx, .ane, .plugin => 0,
+        };
+    }
+
     /// Its engine renders its own chat prompt (`Caps.owns_template`): a continuation has nowhere to go.
     pub fn engineOwnsTemplate(self: *const LoadedModel) bool {
         const e = self.engine orelse return false;
@@ -552,6 +560,29 @@ pub const ModelStatus = struct {
             .ready => "ready",
             .error_state => "error",
             .evicting => "evicting",
+        };
+    }
+};
+
+/// A cold load must fit both limits. File-backed GGUF pages already count as
+/// reclaimable RAM, but unloading a GPU-backed GGUF still frees Metal space.
+pub const LoadRoom = struct {
+    ram: u64,
+    metal: u64 = std.math.maxInt(u64),
+
+    pub fn available(self: LoadRoom) u64 {
+        return @min(self.ram, self.metal);
+    }
+
+    pub fn afterPrompts(self: LoadRoom, bytes: u64) LoadRoom {
+        return .{ .ram = self.ram +| bytes, .metal = self.metal +| bytes };
+    }
+
+    pub fn afterUnload(self: LoadRoom, model: *const LoadedModel) LoadRoom {
+        const gpu = if ((model.engineKind() orelse .mlx) == .mlx) model.bytes_resident else model.otherMetalBytes();
+        return .{
+            .ram = if (model.servesGguf()) self.ram else self.ram +| model.bytes_resident,
+            .metal = self.metal +| gpu,
         };
     }
 };
@@ -1504,6 +1535,21 @@ pub const ModelRegistry = struct {
         return bytes;
     }
 
+    /// Resident Metal engines outside MLX's allocator. Use their registered bills
+    /// so no engine callback runs under the lock. ANE and unknown plugins do
+    /// not establish a Metal allocation.
+    pub fn otherMetalBytes(self: *ModelRegistry) u64 {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        var bytes: u64 = 0;
+        var it = self.entries.valueIterator();
+        while (it.next()) |entry| {
+            const model = entry.*;
+            if (model.state == .ready) bytes +|= model.otherMetalBytes();
+        }
+        return bytes;
+    }
+
     fn liveBytesFreed(v: *const LoadedModel) u64 {
         return @max(v.bytes_resident, v.bytes_live) +| mlx_engine.api().hot_cache_bytes(v);
     }
@@ -1553,26 +1599,22 @@ pub const ModelRegistry = struct {
         return bytes;
     }
 
-    /// Idle models a load needing `need` bytes of RAM unloads with `room` free, oldest first: as few
-    /// as make it fit, none when it already fits or when even all of them cannot. Marks each
-    /// `.evicting` into `out`. Engines serving mmapped files (llama.cpp) are skipped: their
-    /// pages already count as free. Caller holds `mutex`.
-    pub fn planRamEvictionsLocked(self: *ModelRegistry, exclude_id: []const u8, out: []*LoadedModel, room: u64, need: u64) usize {
-        if (need <= room) return 0;
+    /// Pick idle models oldest first, skipping any that free no space where the load needs it.
+    /// Mark them only when the whole plan fits. Caller holds `mutex`.
+    pub fn planRamEvictionsLocked(self: *ModelRegistry, exclude_id: []const u8, out: []*LoadedModel, room: LoadRoom, need: u64) usize {
+        if (need <= room.available()) return 0;
         var idle: [16]*LoadedModel = undefined;
         var n_idle: usize = 0;
-        var reachable = room;
         var it = self.entries.valueIterator();
         while (it.next()) |entry_ptr| {
             const e = entry_ptr.*;
             if (e.state != .ready or e.refcount.load(.acquire) != 0 or e.keep_resident or std.mem.eql(u8, e.id, exclude_id)) continue;
-            if (e.servesGguf() or n_idle == idle.len) continue;
+            if (n_idle == idle.len) break;
+            if (e.servesGguf() and room.metal >= need) continue;
             if (mlx_engine.api().holds_pair(e.path)) continue;
             idle[n_idle] = e;
             n_idle += 1;
-            reachable +|= e.bytes_resident;
         }
-        if (reachable < need) return 0;
         std.sort.pdq(*LoadedModel, idle[0..n_idle], {}, struct {
             fn older(_: void, a: *LoadedModel, b: *LoadedModel) bool {
                 return a.last_used_ns < b.last_used_ns;
@@ -1580,12 +1622,19 @@ pub const ModelRegistry = struct {
         }.older);
         var free = room;
         var n: usize = 0;
-        while (free < need and n < out.len) : (n += 1) {
-            self.markEvictingLocked(idle[n]);
-            out[n] = idle[n];
-            free +|= idle[n].bytes_resident;
+        for (idle[0..n_idle]) |model| {
+            const next = free.afterUnload(model);
+            if ((free.ram >= need or next.ram == free.ram) and (free.metal >= need or next.metal == free.metal)) continue;
+            if (n == out.len) return 0;
+            out[n] = model;
+            n += 1;
+            free = next;
+            if (free.available() >= need) {
+                for (out[0..n]) |victim| self.markEvictingLocked(victim);
+                return n;
+            }
         }
-        return n;
+        return 0;
     }
 
     /// Registry resident-memory cap: the explicit value, else Metal's whole working-set limit
@@ -2625,11 +2674,44 @@ test "RAM: idle models unload oldest first, as few as fit the load" {
     reg.mutex.lockUncancelable(io);
     defer reg.mutex.unlock(io);
     var buf: [16]*LoadedModel = undefined;
-    try testing.expectEqual(@as(usize, 0), reg.planRamEvictionsLocked(c.id, &buf, 140, 140));
-    try testing.expectEqual(@as(usize, 1), reg.planRamEvictionsLocked(c.id, &buf, 80, 140));
+    try testing.expectEqual(@as(usize, 0), reg.planRamEvictionsLocked(c.id, &buf, .{ .ram = 140 }, 140));
+    try testing.expectEqual(@as(usize, 1), reg.planRamEvictionsLocked(c.id, &buf, .{ .ram = 80 }, 140));
     try testing.expectEqualStrings("a", buf[0].id);
     try testing.expectEqual(LoadState.evicting, buf[0].state);
     try testing.expectEqual(LoadState.ready, reg.entries.get("b").?.state);
+}
+
+test "RAM: evict only models that free the required resource and only with a complete plan" {
+    const reg = try ModelRegistry.init(testing.allocator, testing.io, null, 3, 0, null);
+    defer reg.deinit();
+    const ane = try makeReadyStub(reg, "ane", 4);
+    const gguf = try makeReadyStub(reg, "gguf", 8);
+    var cpu: Served = undefined;
+    cpu.kind = .ane;
+    var gpu: Served = undefined;
+    gpu.kind = .llama;
+    ane.engine = &cpu;
+    gguf.engine = &gpu;
+    defer ane.engine = null;
+    defer gguf.engine = null;
+    const room: LoadRoom = .{ .ram = 4, .metal = 3 };
+    try testing.expectEqual(@as(u64, 4), room.afterUnload(gguf).available());
+    try testing.expectEqual(@as(u64, 3), room.afterUnload(ane).available());
+    try testing.expectEqual(@as(u64, 7), room.afterUnload(gguf).afterPrompts(3).available());
+
+    var buf: [2]*LoadedModel = undefined;
+    reg.mutex.lockUncancelable(testing.io);
+    defer reg.mutex.unlock(testing.io);
+    try testing.expectEqual(@as(usize, 0), reg.planRamEvictionsLocked("new", buf[0..1], room, 7));
+    try testing.expectEqual(LoadState.ready, ane.state);
+    try testing.expectEqual(LoadState.ready, gguf.state);
+    try testing.expectEqual(@as(usize, 1), reg.planRamEvictionsLocked("new", &buf, .{ .ram = 8, .metal = 3 }, 7));
+    try testing.expect(buf[0] == gguf);
+    reg.unmarkEvictingLocked(gguf);
+    try testing.expectEqual(@as(usize, 1), reg.planRamEvictionsLocked("new", &buf, .{ .ram = 4 }, 7));
+    try testing.expect(buf[0] == ane);
+    reg.unmarkEvictingLocked(ane);
+    try testing.expectEqual(@as(usize, 2), reg.planRamEvictionsLocked("new", &buf, room, 7));
 }
 
 test "RAM: nothing unloads when even every idle model cannot fit the load, and busy ones never" {
@@ -2645,9 +2727,9 @@ test "RAM: nothing unloads when even every idle model cannot fit the load, and b
     reg.mutex.lockUncancelable(io);
     defer reg.mutex.unlock(io);
     var buf: [16]*LoadedModel = undefined;
-    try testing.expectEqual(@as(usize, 0), reg.planRamEvictionsLocked(c.id, &buf, 20, 100));
+    try testing.expectEqual(@as(usize, 0), reg.planRamEvictionsLocked(c.id, &buf, .{ .ram = 20 }, 100));
     try testing.expectEqual(LoadState.ready, b.state);
-    try testing.expectEqual(@as(usize, 1), reg.planRamEvictionsLocked(c.id, &buf, 20, 25));
+    try testing.expectEqual(@as(usize, 1), reg.planRamEvictionsLocked(c.id, &buf, .{ .ram = 20 }, 25));
     try testing.expectEqualStrings("b", buf[0].id);
     try testing.expectEqual(LoadState.ready, a.state);
 }
@@ -3059,7 +3141,7 @@ test "keep_resident: no resident cap, idle sweep or RAM preflight unloads a pinn
     try testing.expect(!ModelRegistry.idleEvictable(pinned, far, 900_000));
     var buf: [16]*LoadedModel = undefined;
     // RAM: only b's 40 bytes are reachable, so a load needing 80 unloads nothing.
-    try testing.expectEqual(@as(usize, 0), reg.planRamEvictionsLocked(c.id, &buf, 0, 80));
+    try testing.expectEqual(@as(usize, 0), reg.planRamEvictionsLocked(c.id, &buf, .{ .ram = 0 }, 80));
     // Cap 1: c fits only by unloading the pinned model too, so the plan refuses and rolls back.
     try testing.expectEqual(@as(?usize, null), reg.planEvictionsLocked(c.id, &buf, 0));
     try testing.expectEqual(LoadState.ready, pinned.state);
@@ -3097,7 +3179,7 @@ test "keep_resident: pinning and unpinning a resident model applies without a re
         try testing.expectEqual(b, reg.pickLruEvictable(c.id, false).?);
         try testing.expectEqual(b, reg.pickIdleEvictable(far, 900_000).?);
         try testing.expect(!ModelRegistry.idleEvictable(a, far, 900_000));
-        try testing.expectEqual(@as(usize, 0), reg.planRamEvictionsLocked(c.id, &buf, 0, 80));
+        try testing.expectEqual(@as(usize, 0), reg.planRamEvictionsLocked(c.id, &buf, .{ .ram = 0 }, 80));
     }
 
     // Unpinned the same way: it is the oldest idle model again.
@@ -3110,7 +3192,7 @@ test "keep_resident: pinning and unpinning a resident model applies without a re
         try testing.expectEqual(a, reg.pickLruEvictable(c.id, false).?);
         try testing.expectEqual(a, reg.pickIdleEvictable(far, 900_000).?);
         try testing.expect(ModelRegistry.idleEvictable(a, far, 900_000));
-        const n = reg.planRamEvictionsLocked(c.id, &buf, 0, 80);
+        const n = reg.planRamEvictionsLocked(c.id, &buf, .{ .ram = 0 }, 80);
         for (buf[0..n]) |v| reg.markUnloadedLocked(v);
         try testing.expectEqual(@as(usize, 2), n);
     }

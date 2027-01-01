@@ -884,6 +884,11 @@ pub const Tokenizer = struct {
 
     // ── Byte-level BPE (GPT-2/Qwen3-style) ──
 
+    fn asciiDigits(word: []const u8) bool {
+        for (word) |b| if (!std.ascii.isDigit(b)) return false;
+        return word.len != 0;
+    }
+
     fn encodeByteLevel(self: *const Tokenizer, allocator: std.mem.Allocator, text: []const u8) ![]u32 {
         // Pre-tokenize using GPT-2 regex pattern (hand-coded state machine)
         var words = std.ArrayList([]const u8).empty;
@@ -910,6 +915,14 @@ pub const Tokenizer = struct {
         defer word_ids.deinit(allocator);
 
         for (words.items) |word| {
+            // Right-aligned groups can fill the repeat cache with distinct suffixes.
+            // ASCII digits survive byte expansion unchanged.
+            if (self.pretok_style == .tekken and self.ignore_merges and asciiDigits(word)) {
+                if (self.vocab.get(word)) |id| {
+                    try all_ids.append(allocator, id);
+                    continue;
+                }
+            }
             const got = try seen.getOrPut(allocator, word);
             if (got.found_existing) {
                 const s = got.value_ptr.*;

@@ -54,26 +54,29 @@ fn evictResident(sch: *Scheduler, victims: []const *LoadedModel) void {
 /// it, none when it already fits or when even all of them cannot (`planRamEvictionsLocked`). Runs
 /// past `--skip-mem-preflight` too: an idle model reloads, an overcommitted Mac kills the server.
 pub fn makeRoomInRam(sch: *Scheduler, keep_id: []const u8, weights: u64) void {
-    makeRoomBeside(sch, keep_id, loadRamRoom() orelse return, loadRequirementBytes(weights));
+    makeRoomBeside(sch, keep_id, loadRamRoom(sch.registry) orelse return, loadRequirementBytes(weights));
 }
 
-fn makeRoomBeside(sch: *Scheduler, keep_id: []const u8, room: u64, need: u64) void {
-    if (need <= room) return;
+fn makeRoomBeside(sch: *Scheduler, keep_id: []const u8, room: model_registry_mod.LoadRoom, need: u64) void {
+    if (need <= room.available()) return;
     var victims: [16]*LoadedModel = undefined;
     sch.registry.refreshKeepResident();
     publishHotCacheResidency(sch);
     sch.registry.mutex.lockUncancelable(sch.io);
-    const n = sch.registry.planRamEvictionsLocked(keep_id, &victims, room +| sch.registry.cacheLeavesLocked(), need);
+    const n = sch.registry.planRamEvictionsLocked(keep_id, &victims, room.afterPrompts(sch.registry.cacheLeavesLocked()), need);
     sch.registry.mutex.unlock(sch.io);
     // Counted, not read again: the pages of an unload reach the OS late.
     var free = room;
-    for (victims[0..n]) |v| free +|= v.bytes_resident +| if (v.prefix_cache) |hc| hc.residentBytes() else 0;
-    defer _ = cache_budget.yieldForLoad(sch, need -| free);
+    for (victims[0..n]) |v| {
+        free = free.afterUnload(v);
+        if (v.prefix_cache) |hc| free = free.afterPrompts(hc.residentBytes());
+    }
+    defer _ = cache_budget.yieldForLoad(sch, need -| free.available());
     if (n == 0) return;
-    log.info("[registry] {s} needs ~{d:.1} GB beside {d:.1} GB of free RAM: unloading {d} idle model(s)\n", .{
+    log.info("[registry] {s} needs ~{d:.1} GB beside {d:.1} GB available: unloading {d} idle model(s)\n", .{
         keep_id,
         @as(f64, @floatFromInt(need)) / 1_073_741_824.0,
-        @as(f64, @floatFromInt(room)) / 1_073_741_824.0,
+        @as(f64, @floatFromInt(room.available())) / 1_073_741_824.0,
         n,
     });
     evictResident(sch, victims[0..n]);
@@ -391,7 +394,7 @@ test "a load takes the room of the oldest prompts before it unloads or refuses: 
                 const new = try beginTestLoad(&t, c.short, if (c.fits) 0 else null);
                 if (c.fits) try testing.expect(makeRoomInCap(&t.sch, new));
             },
-            .ram => makeRoomBeside(&t.sch, "", MIB, (1 + c.short) * MIB),
+            .ram => makeRoomBeside(&t.sch, "", .{ .ram = MIB }, (1 + c.short) * MIB),
             .check => {
                 system.memoryOverrides().device_working_set = 1 << 50;
                 system.memoryOverrides().load_available = loadRequirementBytes(64 * MIB) - c.short * MIB;
