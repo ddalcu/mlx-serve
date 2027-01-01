@@ -52,6 +52,7 @@ struct ChatSession: Identifiable, Codable {
     var disabledTools: [String]
     /// Its sidebar group (nil = the root) and dragged position (`SidebarChatRows.Placement`).
     var groupId: UUID?
+    var canPickWorkspace: Bool { groupId == nil && !isExternalBridge }
     var sidebarPosition: Int?
 
     init(title: String = "New Chat") {
@@ -156,11 +157,14 @@ struct ChatSession: Identifiable, Codable {
     /// Sessions still on the OLD default follow a default change (the chat
     /// toolbar's folder tooltip stays in sync with Settings); a per-session
     /// pick — or an unset wd — is never overridden.
-    static func retargeted(_ sessions: [ChatSession], from old: String, to new: String) -> [ChatSession] {
+    static func retargeted(_ sessions: [ChatSession], from old: String, to new: String,
+                           projects: SidebarGroups = SidebarGroups()) -> [ChatSession] {
         guard old != new else { return sessions }
         return sessions.map { session in
             var session = session
-            if session.workingDirectory == old { session.workingDirectory = new }
+            if session.workingDirectory == old, projects.root(of: session.groupId) != old {
+                session.workingDirectory = new
+            }
             return session
         }
     }

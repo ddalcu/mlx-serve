@@ -199,7 +199,7 @@
 "Updated to the latest defaults.\nYour previous versions were saved to:\n%@" = "최신 기본값으로 업데이트했습니다.\n이전 버전 저장 위치:\n%@";
 "Enable microphone access for MLX-Serve in System Settings → Privacy & Security → Microphone, then try again." = "시스템 설정 → 개인정보 보호 및 보안 → 마이크에서 MLX-Serve의 마이크 접근을 허용한 뒤 다시 시도하세요.";
 "Cut out the subject" = "피사체 잘라내기";
-"Move to Group" = "그룹으로 이동";
+"Move to Project" = "프로젝트로 이동";
 "Search the workspace" = "작업 공간 검색";
 "thought-juggling" = "생각을 조합하는 중";
 "Select a model to check drafter compatibility." = "드래프트 모델 호환성을 확인하려면 모델을 선택하세요.";
@@ -300,9 +300,15 @@
 "Quit" = "종료";
 "All Settings" = "모든 설정";
 "Generating" = "생성 중";
-"New Group" = "새 그룹";
+"Create Project" = "프로젝트 생성";
+"Choose a folder for the project." = "프로젝트 폴더를 선택하세요.";
+"Set Project Folder" = "프로젝트 폴더 설정";
+"Set Project Folder…" = "프로젝트 폴더 설정…";
+"Change Project Folder…" = "프로젝트 폴더 변경…";
+"Collapsed" = "접힘";
+"Expanded" = "펼쳐짐";
 "Unloading — waits for any running request to finish" = "내리는 중 — 실행 중인 요청이 끝날 때까지 기다립니다";
-"New Group…" = "새 그룹…";
+"New Project…" = "새 프로젝트…";
 "Schedule" = "일정";
 "Tool Call" = "도구 호출";
 "Advanced options" = "고급 옵션";
@@ -594,7 +600,7 @@
 "No weights" = "가중치 없음";
 "No Runs Yet" = "아직 실행 기록 없음";
 "Requires the Qwen3-TTS voice model — download it from the Audio tile in the menu bar." = "Qwen3-TTS 음성 모델이 필요합니다. 메뉴 막대의 오디오 타일에서 다운로드하세요.";
-"Rename Group…" = "그룹 이름 변경…";
+"Rename Project…" = "프로젝트 이름 변경…";
 "optional — starts here" = "선택 사항 — 여기서 시작";
 "A much larger model that uses a trick called “mixture of experts” — for every word it only wakes up a small part of itself, so it answers faster than you'd expect for its size while giving noticeably better answers than the smaller Gemma models." = "“전문가 혼합(mixture of experts)”이라는 기법을 쓰는 훨씬 큰 모델 — 단어마다 자신의 작은 일부만 깨우므로 크기에 비해 빠르게 답하면서도 더 작은 Gemma 모델보다 눈에 띄게 좋은 답을 냅니다.";
 "(server has produced no output yet)" = "(서버 출력이 아직 없음)";
@@ -647,7 +653,7 @@
 "Reveal artifacts in Finder" = "Finder에서 결과물 보기";
 "Height" = "높이";
 "How many of the steps follow the source. 1 keeps it all the way; lower lets the caption take over for the last steps." = "몇 단계까지 원본을 따를지 정합니다. 1은 끝까지 유지하고, 낮추면 마지막 단계에서 캡션이 주도합니다.";
-"Rename Group" = "그룹 이름 변경";
+"Rename Project" = "프로젝트 이름 변경";
 "Enhanced" = "향상됨";
 "Cinematic character" = "시네마틱 캐릭터";
 "Show less" = "간략히 보기";
@@ -834,7 +840,7 @@
 "One of the most capable models this app can run — excellent at coding and at multi-step “agent” tasks like using tools and following a plan, and it reads images too. It also ships with a built-in speed trick that lets it draft and double-check several words at once, so it feels noticeably faster than a plain model this size." = "이 앱에서 실행할 수 있는 가장 뛰어난 모델 중 하나입니다 — 코딩은 물론 도구 사용과 계획 수행 같은 다단계 “에이전트” 작업에 탁월하며, 이미지도 읽을 수 있습니다. 또한 여러 단어를 한 번에 초안 작성하고 검증하는 내장 속도 향상 기법을 갖추고 있어, 같은 크기의 일반 모델보다 눈에 띄게 빠르게 느껴집니다.";
 "Choose a photo and press Generate." = "사진을 선택하고 생성을 누르세요.";
 "Best for creating images" = "이미지 생성에 최적";
-"Group Name" = "그룹 이름";
+"Project Name" = "프로젝트 이름";
 "Selected" = "선택됨";
 "This model is serving %@ of context; the ladder needs %@. Raise it in Settings ▸ Context." = "이 모델의 컨텍스트는 %@이지만 단계별 테스트에는 %@가 필요합니다. 설정 ▸ 컨텍스트에서 늘리세요.";
 "Cap on candidate tokens per step. 0 = follow the model's own recommendation from generation_config.json (Qwen 3.6: 20, Gemma 4: 64); explicit values override it server-wide after a restart." = "단계별 후보 토큰 수 상한. 0 = generation_config.json에 있는 모델 자체 권장값을 따릅니다(Qwen 3.6: 20, Gemma 4: 64). 값을 지정하면 다시 시작 후 서버 전체에서 이를 덮어씁니다.";
@@ -884,7 +890,7 @@
 "Lossy acceptance can loop on repetitive output: in our tests Typical looped 10% of runs, TokenV3 40%." = "손실 허용 방식은 반복 출력에 빠질 수 있습니다. 자체 테스트에서 Typical은 실행의 10%, TokenV3는 40%에서 반복이 발생했습니다.";
 "Downloading the update…" = "업데이트 다운로드 중…";
 "App default" = "앱 기본값";
-"Delete Group" = "그룹 삭제";
+"Delete Project" = "프로젝트 삭제";
 "Tight fit" = "여유 없음";
 "More Models" = "추가 모델";
 "Connect external tools via the Model Context Protocol" = "Model Context Protocol로 외부 도구 연결";
@@ -1083,6 +1089,7 @@
 "Selecting this agent loads its model; “Current” leaves whatever is running alone." = "이 에이전트를 선택하면 해당 모델을 로드합니다. “현재”를 선택하면 실행 중인 모델을 그대로 둡니다.";
 "Request timeout (s)" = "요청 시간 제한(초)";
 "Create Media" = "미디어 생성";
+"Currently Loaded" = "현재 로드된 모델";
 "On Your Network" = "내 네트워크에서";
 "Generation failed." = "생성하지 못했습니다.";
 "The sweet spot" = "최적의 균형";
@@ -1833,7 +1840,7 @@
 "Check for updates automatically" = "자동으로 업데이트 확인";
 "Include pre-releases" = "시험판 포함";
 "Also offer test builds published before a release. They get new models first and can have bugs." = "정식 출시 전에 공개된 테스트 빌드도 제안합니다. 새 모델을 먼저 지원하지만 버그가 있을 수 있습니다.";
-"Remove from Group" = "그룹에서 제거";
+"Remove from Project" = "프로젝트에서 제거";
 "Reveal in Finder" = "Finder에서 보기";
 "Save as .ply" = ".ply로 저장";
 "For viewers that support .ply files." = ".ply 파일을 지원하는 뷰어용입니다.";
@@ -1954,7 +1961,8 @@
 "~7.1 GB, needs 16 GB+ RAM — also the LTX-Video text encoder" = "~7.1 GB, 16 GB 이상 RAM 필요 — LTX-Video 텍스트 인코더로도 사용";
 "Instrumental (no vocals)" = "연주곡 (보컬 없음)";
 "URL" = "URL";
-"Or start a coding agent in a terminal." = "또는 터미널에서 코딩 에이전트를 시작합니다.";
+"New session or project" = "새 세션 또는 프로젝트";
+"New session in project" = "프로젝트에 새 세션 생성";
 "Share to Community" = "커뮤니티에 공유";
 "Drift check — run %lld of %lld" = "성능 변화 확인 — %lld / %lld회 실행";
 "Generation was cancelled." = "생성이 취소되었습니다.";

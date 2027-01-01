@@ -296,19 +296,48 @@ final class ShellHandlerTests: XCTestCase {
         XCTAssertEqual(ShellHandler.parseSandboxBackgroundPID("__CTN_BGPID=7"), 7)
         XCTAssertNil(ShellHandler.parseSandboxBackgroundPID("no marker here"))
         XCTAssertNil(ShellHandler.parseSandboxBackgroundPID("__CTN_BGPID=\n"), "empty pid → nil")
+        for invalid in ["0", "-1", "12x", "2147483648"] {
+            XCTAssertNil(ShellHandler.parseSandboxBackgroundPID("__CTN_BGPID=\(invalid)"))
+        }
+        XCTAssertNil(ShellHandler.parseSandboxBackgroundPID("[cwd: /work/__CTN_BGPID=5]\nOK"))
     }
 
-    /// The guest-backed registration seam: given the parsed guest pid it registers
+    @MainActor
+    func testFailedSandboxLaunchDoesNotRegisterOrClaimAProcess() async throws {
+        let registry = ProcessRegistry()
+        let box = ProcessHandleBox()
+        let failures = [
+            ShellMessages.completed(cwd: "/work", body: "cd: can't cd to /projects/gone", exitCode: 2),
+            ShellMessages.completed(cwd: "/work", body: "__CTN_BGPID=0", exitCode: 0),
+            ShellMessages.timedOutKilled(cwd: "/work", seconds: 5, body: "__CTN_BGPID=42")
+        ]
+        for reg in [Optional(registry), nil] {
+            let handler = ShellHandler(registry: reg, handleBox: box)
+            for output in failures {
+                do {
+                    _ = try await handler.registerSandboxBackground(
+                        command: "srv", launchOutput: output, logPath: "/tmp/x.log", cwd: "/work")
+                    XCTFail("Reported a successful launch for \(output)")
+                } catch ToolError.executionFailed(let message) {
+                    XCTAssertTrue(message.contains(output), message)
+                }
+                XCTAssertNil(box.handle)
+                XCTAssertTrue(registry.list(sessionId: nil).isEmpty)
+            }
+        }
+    }
+
+    /// The guest-backed registration seam: given the launcher output it registers
     /// a SANDBOX process, surfaces its handle on the handleBox (drives the card's
     /// running badge + kill X), and the message names the handle + log — no live
     /// VM required.
     @MainActor
-    func testRegisterSandboxBackgroundSetsHandleBoxAndRegisters() async {
+    func testRegisterSandboxBackgroundSetsHandleBoxAndRegisters() async throws {
         let reg = ProcessRegistry(); defer { reg.killAll() }
         let box = ProcessHandleBox()
         let handler = ShellHandler(registry: reg, handleBox: box, hostShellAllowed: true, sandboxEnabled: { false })
-        let msg = await handler.registerSandboxBackground(
-            command: "python3 -m http.server 8080", guestPID: 4242,
+        let msg = try await handler.registerSandboxBackground(
+            command: "python3 -m http.server 8080", launchOutput: "[cwd: /work]\n__CTN_BGPID=4242\n",
             logPath: "/tmp/mlx-bg-1.log", cwd: "/work")
         XCTAssertEqual(box.handle, "bg1", "the guest bg process must be surfaced on the handleBox")
         XCTAssertTrue(msg.contains("bg1"), msg)
@@ -322,11 +351,11 @@ final class ShellHandlerTests: XCTestCase {
 
     /// With no registry (older call sites / unit tests) the sandbox background
     /// path degrades to the log-only message — no handle, no crash.
-    func testRegisterSandboxBackgroundWithoutRegistryFallsBack() async {
+    func testRegisterSandboxBackgroundWithoutRegistryFallsBack() async throws {
         let box = ProcessHandleBox()
         let handler = ShellHandler(handleBox: box, hostShellAllowed: true, sandboxEnabled: { false })
-        let msg = await handler.registerSandboxBackground(
-            command: "srv", guestPID: 5, logPath: "/tmp/x.log", cwd: "/work")
+        let msg = try await handler.registerSandboxBackground(
+            command: "srv", launchOutput: "__CTN_BGPID=5", logPath: "/tmp/x.log", cwd: "/work")
         XCTAssertNil(box.handle)
         XCTAssertTrue(msg.contains("/tmp/x.log"), msg)
         XCTAssertFalse(msg.contains("readProcessOutput"), "no handle → no poll/kill guidance: \(msg)")

@@ -854,6 +854,11 @@ test "Metal load room: a resident Splash model shares the ceiling with MLX" {
     engine.kind = .ane;
     try testing.expectEqual(23 * GiB, availForLoad(reg, testing.io, 1));
     engine.kind = .sushi;
+    var active: u64 = 15 * GiB;
+    engine.table = &@import("../../../testing/fake_engine.zig").memory_only;
+    engine.handle = &active;
+    try testing.expectEqual(8 * GiB, availForLoad(reg, testing.io, 1));
+    active = 13 * GiB;
     try testing.expectEqual(10 * GiB, availForLoad(reg, testing.io, 1));
     engine.kind = .llama;
     try testing.expectEqual(10 * GiB, availForLoad(reg, testing.io, 1));

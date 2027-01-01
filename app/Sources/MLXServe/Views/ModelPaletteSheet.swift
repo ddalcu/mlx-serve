@@ -85,6 +85,8 @@ struct ModelPaletteSheet: View {
         }
         .onReceive(appState.$localModels.dropFirst()) { rebuildRows(local: $0) }
         .onReceive(server.$allModels.dropFirst()) { rebuildRows(served: $0) }
+        .onChange(of: server.status) { _, _ in rebuildRows() }
+        .onChange(of: appState.selectedModelPath) { _, _ in rebuildRows() }
     }
 
     // MARK: - Pieces
@@ -193,10 +195,15 @@ struct ModelPaletteSheet: View {
 
     /// A publisher passes what changed: it fires before its object holds the new value.
     private func rebuildRows(local: [LocalModel]? = nil, served: [ModelInfo]? = nil) {
+        let highlighted = ModelPalette.tag(at: selection, in: matches)
         let served = served ?? server.allModels
         // `rows` itself keeps only the LAN peers that advertise chat.
-        allRows = ModelPalette.rows(local: local ?? appState.localModels, lan: served, served: served)
+        allRows = ModelPalette.rows(local: local ?? appState.localModels, lan: served, served: served,
+                                    selectedPath: appState.selectedModelPath, serverStatus: server.status)
         rebuildMatches()
+        if let highlighted {
+            selection = ModelPalette.selection(in: matches, current: highlighted)
+        }
     }
 
     private func rebuildMatches() {
@@ -299,6 +306,14 @@ struct ModelPaletteRowView: View, Equatable {
                         }
                     }
                     Spacer(minLength: 0)
+                    if row.isLoaded {
+                        Circle()
+                            .fill(.green)
+                            .frame(width: 8, height: 8)
+                            .padding(.leading, 6)
+                            .accessibilityLabel(L10n.text(ModelPalette.loadedSection))
+                            .help(L10n.text(ModelPalette.loadedSection))
+                    }
                 }
                 .padding(.leading, 16)
                 .padding(.trailing, onOpenSettings == nil ? 16 : 8)

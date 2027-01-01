@@ -203,8 +203,7 @@ def slice_agent(tok, rng, traffic, sweb, n):
 
 
 def slice_code(tok, rng, sweb, n):
-    files = repo_files(["src/*.zig", "tests/*.py", "app/**/*.swift", "website/**/*.js",
-                        "scripts/*.sh"], limit=n)
+    files = repo_files(["src/*.zig", "tests/*.py", "app/**/*.swift", "scripts/*.sh"], limit=n)
     docs = []
     for i in range(n):
         if i % 2 == 0 and files:

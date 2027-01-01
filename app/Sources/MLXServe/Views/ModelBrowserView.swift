@@ -522,7 +522,7 @@ private struct RecommendedModelTableRow: View {
                 if let usable = usableModel {
                     let use = ModelUseState.resolve(
                         path: usable.path, selectedPath: appState.selectedModelPath,
-                        serverStatus: server.status, rows: server.allModels
+                        serverStatus: server.status, rows: server.allModels, local: appState.localModels
                     )
                     if use == .idle {
                         UseModelButton(path: usable.path, name: usable.name)
@@ -1685,7 +1685,7 @@ private struct ModelBrowserRow: View {
                     if let usable = usableModel {
                         let use = ModelUseState.resolve(
                             path: usable.path, selectedPath: appState.selectedModelPath,
-                            serverStatus: server.status, rows: server.allModels
+                            serverStatus: server.status, rows: server.allModels, local: appState.localModels
                         )
                         if use == .idle {
                             UseModelButton(path: usable.path, name: usable.name)
@@ -2110,7 +2110,7 @@ private struct LocalModelRow: View {
     private var useState: ModelUseState {
         ModelUseState.resolve(
             path: model.path, selectedPath: appState.selectedModelPath,
-            serverStatus: server.status, rows: server.allModels
+            serverStatus: server.status, rows: server.allModels, local: appState.localModels
         )
     }
 
