@@ -1769,7 +1769,7 @@ private struct ClusterSplitBar: View {
             Text(verbatim: cluster.mode == "tensor"
                  ? L10n.text("Every layer on both Macs, each with half of every expert")
                  : L10n.format("Layers 1–%lld here, %lld–%lld on the worker", Int64(cluster.here), Int64(cluster.here + 1), Int64(cluster.layers)))
-                .font(.app(.explainer)).foregroundStyle(.secondary)
+                .font(.app(.caption2)).foregroundStyle(.secondary)
         }
         .padding(.vertical, 4)
     }
