@@ -3036,11 +3036,8 @@ pub const HotPrefixCache = struct {
         var mirror_id: u64 = 0;
         if (binding.peer) |p| {
             if (tail_from != 0 or binding.variant != 0 or self.disk != null or info.size < @sizeOf(plugin_abi.AuxSnapshotInfo)) return .declined;
-            // The key of a state with pictures is compared where it is looked up, with that request's rows.
-            var key = prefix_key;
-            if (spansBelow(media, ids.len).len == 0 and !plugin_driver.auxPrefixKey(binding.xfm, ids, null, &key).isOk()) return .declined;
-            if (key != prefix_key or mlx.errorPending()) return .declined;
-            mirror_id = try tensor_prefix.store(p, binding.slot, ids.len, key, &aux_bytes) orelse {
+            if (mlx.errorPending()) return .declined;
+            mirror_id = try tensor_prefix.store(p, binding.slot, ids.len, prefix_key, &aux_bytes) orelse {
                 self.logModuleDecline(ids.len, aux_bytes, "a worker kept no copy; if it had no room, its log says so");
                 return .declined;
             };

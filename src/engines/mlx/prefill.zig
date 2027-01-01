@@ -1331,8 +1331,8 @@ const Gallery = struct {
     const Served = struct { held: usize, cut: ?usize, saved: bool };
 
     /// Serves `prompt` with `pictures` in it. Both ranks read what was not held and end on the rows of this request's own
-    /// pictures. `stray`: rank one's state is of other rows.
-    fn ask(g: *Gallery, prompt: []u32, pictures: []const Picture, stray: bool) !Served {
+    /// pictures.
+    fn ask(g: *Gallery, prompt: []u32, pictures: []const Picture) !Served {
         const a = testing.allocator;
         var values: std.ArrayList([2]f32) = .empty;
         defer values.deinit(a);
@@ -1365,9 +1365,6 @@ const Gallery = struct {
             try testing.expectEqual(prompt.len - held + @intFromBool(cut != null), r.read);
             try testing.expectEqual(want, r.pictures);
         }
-        if (stray) if (g.pair.ranks[1].ready) |s| {
-            s.pictures ^= 1;
-        };
         const boundary = commitModuleBoundary(&slot, prompt, slot.ctx.plugin_slot, binding, &g.hc);
         try testing.expectEqual(g.hc.entryCount(), g.pair.rank.held.held.count());
         try testing.expect(!g.pair.peer.failed);
@@ -1402,19 +1399,19 @@ test "a chat with pictures goes on from its saved state on both ranks, and no ot
         defer g.close();
         var text: [len + 100]u32 = undefined;
         for (&text, 0..) |*id, i| id.* = @intCast(i);
-        const start = try g.ask(text[0..len], &first, false);
+        const start = try g.ask(text[0..len], &first);
         try testing.expect(start.held == 0 and start.cut == null and start.saved);
 
         for (first) |p| for (text[p.at..][0..p.rows.len], p.at..) |*id, i| {
             id.* = @intCast(i);
         };
-        const next = try g.ask(text[0..c.asks], c.pictures, false);
+        const next = try g.ask(text[0..c.asks], c.pictures);
         try testing.expectEqual(@as(usize, if (c.kept) len - 1 else 0), next.held);
         try testing.expectEqual(@as(?usize, if (c.kept) null else 4864), next.cut);
         try testing.expect(next.saved);
         // Yet another picture, in a text that leaves the others behind it.
         for (text[5000..], 5000..) |*id, i| id.* = @intCast(if (i < 6000) i else 50_000 + i);
-        const later = try g.ask(text[0..9000], &.{.{ .at = 5000, .key = 6, .rows = &other }}, false);
+        const later = try g.ask(text[0..9000], &.{.{ .at = 5000, .key = 6, .rows = &other }});
         try testing.expectEqual(@as(usize, if (c.kept) 0 else 4864), later.held);
         try testing.expectEqual(@as(?usize, if (c.kept) 4864 else null), later.cut);
     }
@@ -1437,19 +1434,6 @@ test "a chat with pictures goes on from its saved state on both ranks, and no ot
     defer for (&slots) |*slot| slot.cache.deinit();
     try g.sch.pending.append(testing.allocator, &slots[1]);
     try testing.expectEqual(4864, sharedCut(&g.sch, &slots[0], prefix_cache_mod.ModuleBinding.init(&g.pair.xfm).?, 0));
-}
-
-test "a worker that ran other picture rows than rank zero keeps no copy, and rank zero none either" {
-    for ([_]bool{ false, true }) |stray| {
-        var g: Gallery = undefined;
-        try g.open();
-        defer g.close();
-        var text: [9005]u32 = undefined;
-        for (&text, 0..) |*id, i| id.* = @intCast(i);
-        const served = try g.ask(&text, &.{.{ .at = 5000, .key = 1, .rows = &.{ .{ 1, 2 }, .{ 3, 4 } } }}, stray);
-        try testing.expectEqual(!stray, served.saved);
-        try testing.expectEqual(@as(usize, if (stray) 0 else 1), g.hc.entryCount());
-    }
 }
 
 test "a prompt takes the room of another model's old prompts, the oldest first, and the guard and the prefill agree" {

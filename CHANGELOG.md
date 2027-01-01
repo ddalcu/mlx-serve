@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- **Chats with pictures are kept on several Macs**, so each turn reads only what is new. Another picture under the same text is always read again, and goes on from the text in front of it.
+- **NemoChonk keeps chats with pictures on `--dist tensor`**, so each turn reads only what is new. Another picture under the same text is always read again.
 
 ## v27.1.1 — Bigger models. Faster answers.
 

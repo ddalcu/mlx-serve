@@ -1262,12 +1262,13 @@ pub const AuxHooks = extern struct {
     /// Whether this loaded instance supports auxiliary caching, including its runtime configuration.
     enabled: *const fn (m: *anyopaque) callconv(.c) bool,
     /// Describes the snapshot's own boundary and identity; `ids` remains borrowed until its `free`.
-    /// A worker of a tensor group gets media rows with its steps only, so the identity is of the rows the state ran.
     describe: *const fn (m: *anyopaque, snap: Handle, out: *AuxSnapshotInfo) callconv(.c) Verdict,
     /// Computes identity for `ids` and only the media rows belonging to that prefix.
     prefix_key: *const fn (m: *anyopaque, ids: Span(u32), media_rows: Array, out: *u64) callconv(.c) Verdict,
     /// Activates `slot`; zero `restored_at` resets it, otherwise verifies its position. Arms that slot's capture
     /// at `prompt.len - 1` only when `capture` is true; media rows are borrowed for this call.
+    /// On a tensor group's workers `media_rows` is null, with pictures in `prompt` too: their rows come with the steps,
+    /// and the snapshot's identity covers the rows it ran.
     begin_prompt: *const fn (m: *anyopaque, slot: u32, prompt: Span(u32), media_rows: Array, restored_at: u64, capture: bool) callconv(.c) Verdict,
     /// Allocation-free validation of the complete header/inventory against the loaded instance. Reports the
     /// additional simultaneous load/construction/restore peak, including MLX copy scratch. Disk hooks may return
@@ -1577,7 +1578,7 @@ pub const DistOps = extern struct {
 /// Return logits or a hidden result that depends on the last collective so the host can evaluate it before the next
 /// step. This protocol covers plain text prefill and decode, and the draft rounds below. `resume_prompt` stays off.
 ///
-/// Tensor ranks can cache complete text prompts in RAM when every rank sets `Caps.owns_decode_state` and
+/// Tensor ranks can cache complete prompts in RAM when every rank sets `Caps.owns_decode_state` and
 /// `Caps.prefix_cache`, provides `release_slot` and enables `CacheHooks.aux`, with or without `Caps.tensor_batched`.
 /// Each rank keeps its snapshot at `prompt.len - 1` across slot releases. IDs and prefix keys must agree. Hooks run
 /// locally without collectives and name one slot, by the same number on every rank: the other live slots keep their
