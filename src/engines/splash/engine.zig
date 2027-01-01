@@ -16,7 +16,7 @@ pub const Settings = struct {
     drafter: ?[]const u8 = null,
     /// Model discovery directories searched for a family's DFlash2 draft beside `~/.mlx-serve/drafters/`.
     search_roots: []const []const u8 = &.{},
-    /// Optional `--kv-format` override (`"int8"`, `"bf16"`, `"nvfp4"`). Empty = Splash default (`int8`).
+    /// Optional `--kv-format` override (`"int8"`, `"bf16"`, `"nvfp4"`, `"q4_gs32_zpf16"`). Empty = Splash default (`int8`).
     kv_format: []const u8 = "",
     /// Optional `--activations` override (`"auto"` or `"bf16"`). Empty = Splash default (`auto`).
     activations: []const u8 = "",
@@ -49,7 +49,7 @@ pub const table: abi.Engine = .{
     .alive = alive,
 };
 
-/// Fast probe (no per-model subprocess): macOS M3+/26.4+ with staged `splash`, matching one of Splash's 8 families,
+/// Fast probe (no per-model subprocess): macOS M3+/26.4+ with staged `splash`, matching one of Splash's 9 families,
 /// supported quantization, and a DFlash2 draft on disk (in `~/.mlx-serve/drafters/`, model dirs, or HF cache).
 pub fn probe(model_dir: abi.Str, config_json: abi.Str, out: *abi.Verdict) callconv(.c) bool {
     const io = std.Io.Threaded.global_single_threaded.io();
@@ -116,6 +116,9 @@ fn parseSettings(json: []const u8) ?std.json.Parsed(Settings) {
 
 const LiveReq = struct {
     sink: abi.Sink,
+    progress: abi.ProgressSink = .{},
+    total: u64 = 0,
+    cached: u64 = 0,
     started: bool = false,
     stopped: bool = false,
     progress_reported: u32 = 0,
@@ -163,6 +166,11 @@ const State = struct {
     exit_ms: u32,
     eos: []u32 = &.{},
     startup_buf: [192]u8 = undefined,
+
+    /// A reader borrowing a live sink holds this through its callback. A pipe failure
+    /// detaches the requests under mu, then waits here before delivering finished.
+    /// Never acquire callbacks while holding mu. Submit and cancel only need mu.
+    callbacks: std.Io.Mutex = .init,
 
     /// Guards the fields up to `reaped`.
     mu: std.Io.Mutex = .init,
@@ -288,25 +296,28 @@ fn lose(st: *State, comptime why: []const u8) void {
 }
 
 fn failAllActive(st: *State, comptime why: []const u8) void {
-    var drained: std.ArrayList(struct { id: u64, sink: abi.Sink }) = .empty;
-    defer drained.deinit(gpa);
     st.mu.lockUncancelable(st.io);
     st.unhealthy = true;
-    var it = st.active.iterator();
-    while (it.next()) |e| {
-        e.value_ptr.freeSpanPixels();
-        drained.append(gpa, .{ .id = e.key_ptr.*, .sink = e.value_ptr.sink }) catch {};
-    }
-    st.active.clearRetainingCapacity();
+    var drained = st.active;
+    st.active = .empty;
     st.outbox_cond.broadcast(st.io);
     st.mu.unlock(st.io);
+    defer drained.deinit(gpa);
+
+    st.callbacks.lockUncancelable(st.io);
+    defer st.callbacks.unlock(st.io);
 
     const ev: abi.Event = .{
         .kind = .finished,
         .reason = .failed,
         .verdict = abi.Verdict.refuse(.failed, why),
     };
-    for (drained.items) |item| _ = item.sink.event(item.sink.ctx, item.id, &ev);
+    var it = drained.iterator();
+    while (it.next()) |e| {
+        e.value_ptr.freeSpanPixels();
+        const sink = e.value_ptr.sink;
+        _ = sink.event(sink.ctx, e.key_ptr.*, &ev);
+    }
 }
 
 /// Hands `frame` (owned, freed on failure) to the writer; caller holds `mu`.
@@ -372,9 +383,12 @@ fn readerLoop(st: *State) void {
         };
         switch (ev) {
             .start => |s| {
+                st.callbacks.lockUncancelable(st.io);
+                defer st.callbacks.unlock(st.io);
                 st.mu.lockUncancelable(st.io);
                 const sink_opt: ?abi.Sink = if (st.active.getPtr(s.request_id)) |r| blk: {
                     r.started = true;
+                    r.cached = s.matched_prompt_tokens;
                     break :blk r.sink;
                 } else null;
                 st.mu.unlock(st.io);
@@ -384,16 +398,30 @@ fn readerLoop(st: *State) void {
                 }
             },
             .prompt_progress => |pp| {
+                st.callbacks.lockUncancelable(st.io);
+                defer st.callbacks.unlock(st.io);
                 var delta: u32 = 0;
+                var progress_sink: ?abi.ProgressSink = null;
+                var update: abi.ProgressUpdate = .{};
                 st.mu.lockUncancelable(st.io);
                 if (st.active.getPtr(pp.request_id)) |r| {
                     if (pp.processed_tokens > r.progress_reported) {
                         delta = pp.processed_tokens - r.progress_reported;
                         r.progress_reported = pp.processed_tokens;
+                        if (r.progress.event != null) {
+                            progress_sink = r.progress;
+                            update = .{
+                                .processed = @intCast(pp.processed_tokens),
+                                .total = r.total,
+                                .cached = r.cached,
+                                .elapsed_micros = pp.elapsed_micros,
+                            };
+                        }
                     }
                 }
                 st.mu.unlock(st.io);
                 if (delta > 0) {
+                    if (progress_sink) |ps| ps.event.?(ps.ctx, &update);
                     if (st.host.progress) |pf| pf(st.host.ctx, .prefill_done, @intCast(delta));
                 }
             },
@@ -410,6 +438,8 @@ fn readerLoop(st: *State) void {
                 st.mu.unlock(st.io);
             },
             .tokens => |t| {
+                st.callbacks.lockUncancelable(st.io);
+                defer st.callbacks.unlock(st.io);
                 var sink_opt: ?abi.Sink = null;
                 var trim_res: EosTrim = .{ .emit = &.{}, .hit_eos = false };
                 st.mu.lockUncancelable(st.io);
@@ -666,7 +696,7 @@ fn openBinary(bin: []const u8, o: *const abi.Open, info: *abi.Info, out: *abi.Ve
 
     info.* = .{
         .name = abi.span(u8, "splash"),
-        .version = abi.span(u8, "1.9.2"),
+        .version = abi.span(u8, "1.9.3"),
         .caps = st.caps,
         .threading = .own_thread,
         .context_window = r.max_context,
@@ -787,7 +817,10 @@ fn submit(h: *anyopaque, id: u64, r: *const abi.Request, sink: abi.Sink) callcon
         for (span_pixels) |px| gpa.free(px);
         gpa.free(span_pixels);
     };
+    var own_prompt: []u32 = &.{};
+    defer gpa.free(own_prompt);
     if (media_items.len > 0) {
+        own_prompt = gpa.dupe(u32, prompt) catch return abi.Verdict.refuse(.failed, "OutOfMemory");
         spans = gpa.alloc(proto.ImageSpan, media_items.len) catch return abi.Verdict.refuse(.failed, "OutOfMemory");
         span_pixels = gpa.alloc([]u8, media_items.len) catch return abi.Verdict.refuse(.failed, "OutOfMemory");
         @memset(span_pixels, &.{});
@@ -796,6 +829,7 @@ fn submit(h: *anyopaque, id: u64, r: *const abi.Request, sink: abi.Sink) callcon
             const prep = families.prepareVisionImage(gpa, st.family, abi.items(u8, m.data), m.height, m.width) catch
                 return abi.Verdict.refuse(.failed, "Splash failed to prepare image pixels");
             span_pixels[idx] = prep.pixels;
+            if (prep.geom.row_ends) markRowEnds(own_prompt, m.at, prep.geom);
             spans[idx] = .{
                 .offset = m.at,
                 .tokens = prep.geom.tokens,
@@ -809,7 +843,12 @@ fn submit(h: *anyopaque, id: u64, r: *const abi.Request, sink: abi.Sink) callcon
         }
     }
 
-    var live: LiveReq = .{ .sink = sink, .span_pixels = span_pixels };
+    var live: LiveReq = .{
+        .sink = sink,
+        .span_pixels = span_pixels,
+        .progress = if (r.progressSink()) |ps| ps.* else .{},
+        .total = @intCast(prompt.len),
+    };
     const req_eos = abi.items(u32, r.eos);
     if (req_eos.len > 0) {
         for (req_eos) |tok| {
@@ -849,7 +888,7 @@ fn submit(h: *anyopaque, id: u64, r: *const abi.Request, sink: abi.Sink) callcon
         .absolute_deadline_unix_micros = now_us + budget_us,
         .remaining_deadline_micros = budget_us,
         .max_output_tokens = @max(r.max_tokens, 1),
-        .prompt_tokens = prompt,
+        .prompt_tokens = if (media_items.len > 0) own_prompt else prompt,
         .image_spans = spans,
         .temperature = temp,
         .top_p = top_p,
@@ -888,7 +927,19 @@ fn mediaRows(h: *anyopaque, m: *const abi.Media) callconv(.c) u32 {
     const st = stateOf(h);
     if (!st.caps.images or m.kind != .image) return 0;
     const g = families.visionGeometry(st.family, m.height, m.width) orelse return 0;
-    return g.tokens;
+    return g.tokens + @intFromBool(g.row_ends);
+}
+
+/// Mistral's `[IMG_BREAK]` and `[IMG_END]`, which close an image's rows and its last one.
+const IMG_BREAK: u32 = 12;
+const IMG_END: u32 = 13;
+
+/// Puts the row ends into the run of image tokens the host expanded from `mediaRows` at `at`.
+fn markRowEnds(prompt: []u32, at: u32, g: families.VisionGeom) void {
+    const row = g.grid_w / 2 + 1;
+    const run = prompt[at..][0 .. g.tokens + 1];
+    var end = row - 1;
+    while (end < run.len) : (end += row) run[end] = if (end + 1 == run.len) IMG_END else IMG_BREAK;
 }
 
 fn cancel(h: *anyopaque, id: u64) callconv(.c) void {
@@ -942,6 +993,17 @@ test "splash: mediaRows reports family-specific merged tokens when vision is act
     try testing.expectEqual(@as(u32, 0), mediaRows(&st, &m));
 }
 
+
+test "splash: a NemoChonk image's rows end in break tokens and its last one in the end token" {
+    var st: State = undefined;
+    st.family = .nemochonk_95b;
+    st.caps = .{ .images = true };
+    const m: abi.Media = .{ .kind = .image, .at = 1, .width = 84, .height = 56, .data = .{}, .hash = 0 };
+    try testing.expectEqual(@as(u32, 8), mediaRows(&st, &m));
+    var prompt = [_]u32{ 1, 10, 10, 10, 10, 10, 10, 10, 10, 2 };
+    markRowEnds(&prompt, 1, families.visionGeometry(.nemochonk_95b, 56, 84).?);
+    try testing.expectEqualSlices(u32, &.{ 1, 10, 10, 10, 12, 10, 10, 10, 13, 2 }, &prompt);
+}
 
 test "splash: trimAtEos strips trailing and mid-batch EOS tokens and respects ignore_eos" {
     const eos = [_]u32{ 248044, 248046 };
@@ -1072,6 +1134,81 @@ test "splash process: a request runs to its tokens and one terminator" {
     try testing.expectEqualSlices(u32, &.{ 11, 12 }, f.tokens.items);
 }
 
+test "splash process: native prompt progress reaches the request sink" {
+    var updates: std.ArrayList(abi.ProgressUpdate) = .empty;
+    defer updates.deinit(testing.allocator);
+    var f: Fake = undefined;
+    try f.init("{\"progress\":true,\"matched\":2,\"processed\":4,\"elapsed\":1234,\"tokens\":[11]}");
+    defer f.deinit();
+    try f.open_(0, 0, TEST_LIMITS);
+    const Sink = struct {
+        fn event(ctx: ?*anyopaque, update: *const abi.ProgressUpdate) callconv(.c) void {
+            const list: *std.ArrayList(abi.ProgressUpdate) = @ptrCast(@alignCast(ctx.?));
+            list.append(testing.allocator, update.*) catch {};
+        }
+    };
+    const prompt = [_]u32{ 1, 2, 3, 4, 5 };
+    const r: abi.Request = .{
+        .prompt = abi.span(u32, &prompt),
+        .max_tokens = 16,
+        .progress = .{ .ctx = &updates, .event = &Sink.event },
+    };
+    try testing.expect(submit(f.handle.?, 1, &r, .{ .ctx = &f, .event = Fake.event }).isOk());
+    try f.waitFinished(1);
+    try testing.expectEqual(@as(usize, 1), updates.items.len);
+    try testing.expectEqual(@as(u64, 4), updates.items[0].processed);
+    try testing.expectEqual(@as(u64, 5), updates.items[0].total);
+    try testing.expectEqual(@as(u64, 2), updates.items[0].cached);
+    try testing.expectEqual(@as(u64, 1234), updates.items[0].elapsed_micros);
+}
+
+test "splash process: transport failure waits for a borrowed progress sink before finished" {
+    const Held = struct {
+        entered: std.Io.Event = .unset,
+        release: std.Io.Event = .unset,
+
+        fn progress(ctx: ?*anyopaque, _: *const abi.ProgressUpdate) callconv(.c) void {
+            const held: *@This() = @ptrCast(@alignCast(ctx.?));
+            held.entered.set(testing.io);
+            held.release.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } }) catch {};
+        }
+
+        fn fail(st: *State) void {
+            failAllActive(st, "test transport failure");
+        }
+    };
+    var held: Held = .{};
+    var failure: ?std.Thread = null;
+    var f: Fake = undefined;
+    try f.init("{\"mode\":\"hold\",\"progress\":true,\"processed\":1}");
+    defer {
+        held.release.set(testing.io);
+        if (failure) |t| t.join();
+        f.deinit();
+    }
+    try f.open_(0, 0, TEST_LIMITS);
+    const h = f.handle.?;
+    const r: abi.Request = .{
+        .prompt = abi.span(u32, &.{ 1, 2, 3 }),
+        .max_tokens = 1,
+        .progress = .{ .ctx = &held, .event = &Held.progress },
+    };
+    try testing.expect(submit(h, 1, &r, .{ .ctx = &f, .event = Fake.event }).isOk());
+    try held.entered.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+    cancel(h, 1);
+    failure = try std.Thread.spawn(.{}, Held.fail, .{stateOf(h)});
+    for (0..1000) |_| {
+        if (!alive(h)) break;
+        try testing.io.sleep(.fromMilliseconds(5), .awake);
+    }
+    try testing.expect(!alive(h));
+    try testing.expectEqual(@as(usize, 0), f.finishedCount());
+    held.release.set(testing.io);
+    try f.waitFinished(1);
+    try testing.expectEqual(@as(usize, 1), f.finishedCount());
+    try testing.expectEqual(abi.Reason.failed, f.finished.items[0].reason);
+}
+
 test "splash process: the engine bills what Splash reports it holds, known once open" {
     var f: Fake = undefined;
     try f.init("{}");
@@ -1082,7 +1219,7 @@ test "splash process: the engine bills what Splash reports it holds, known once 
     try testing.expectEqual(@as(u64, 123456), m.active);
 }
 
-test "splash process: it gets the decided context, the memory budget and no secrets" {
+test "splash process: it gets the decided context, the memory budget, the request limit and no secrets" {
     const env = @import("../../env.zig");
     var saved = env.override(.HF_TOKEN, "hf_secret");
     defer saved.restore();
@@ -1094,12 +1231,32 @@ test "splash process: it gets the decided context, the memory budget and no secr
     try testing.expectEqualStrings("serve-native", s.argv[0]);
     try testing.expectEqualStrings("32768", s.argv[2]);
     try testing.expectEqualStrings("9000000000", s.argv[3]);
+    try testing.expectEqualStrings("--max-concurrent-requests", s.argv[4]);
+    try testing.expectEqualStrings("4", s.argv[5]);
     var home = false;
     for (s.env) |name| {
         try testing.expect(!std.mem.eql(u8, name, "HF_TOKEN"));
         if (std.mem.eql(u8, name, "HOME")) home = true;
     }
     try testing.expect(home);
+}
+
+test "splash process: it gets the KV format and activations a model's settings chose, none by default" {
+    for ([_]bool{ false, true }) |chosen| {
+        var f: Fake = undefined;
+        try f.init("{}");
+        defer f.deinit();
+        var o = try std.json.parseFromSliceLeaky(Settings, f.arena.allocator(), f.settings, .{});
+        if (chosen) {
+            o.kv_format = "bf16";
+            o.activations = "bf16";
+        }
+        f.settings = try std.json.Stringify.valueAlloc(f.arena.allocator(), o, .{});
+        try f.open_(0, 0, TEST_LIMITS);
+        const line = try std.mem.join(f.arena.allocator(), " ", (try f.seen()).argv);
+        try testing.expectEqual(chosen, std.mem.endsWith(u8, line, "--kv-format bf16 --activations bf16"));
+        try testing.expectEqual(chosen, std.mem.indexOf(u8, line, "--kv-format") != null);
+    }
 }
 
 test "splash process: kept state is salted by the request's salt, not its workload key" {

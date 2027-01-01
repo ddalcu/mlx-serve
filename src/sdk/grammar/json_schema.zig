@@ -2,7 +2,7 @@
 //!
 //! Supports the "common" subset:
 //!   * type (single string or array, incl. null/integer/number/string/boolean/object/array)
-//!   * properties / required / additionalProperties
+//!   * properties / required / additionalProperties, and minProperties / maxProperties for closed objects
 //!   * items (homogeneous array)
 //!   * anyOf / oneOf (treated identically for grammar purposes)
 //!   * enum / const (treated as a 1-element enum)
@@ -42,6 +42,7 @@ pub const Property = struct {
 
 pub const Node = struct {
     kind: Kind,
+    impossible: bool = false,
 
     // string
     str_min_len: ?u32 = null,
@@ -61,6 +62,9 @@ pub const Node = struct {
     // object
     obj_properties: []const Property = &.{}, // sorted alphabetically by name
     obj_additional: bool = false,
+    obj_min_properties: u32 = 0,
+    obj_max_properties: u32 = std.math.maxInt(u32),
+    obj_required_count: u32 = 0,
 
     // enum / const
     enum_values: []const EnumValue = &.{}, // sorted by `json`
@@ -102,6 +106,7 @@ pub fn parse(gpa: std.mem.Allocator, value: std.json.Value) ParseError!Schema {
     var ctx: Ctx = .{ .arena = schema.arena.allocator(), .root = value };
     // The root is the `#` ref, so a recursive ref back to it lands on this node.
     schema.root = try parseRef(&ctx, "#");
+    if (ctx.needs_viability_check) try excludeImpossibleBranches(gpa, ctx.arena, schema.root);
     return schema;
 }
 
@@ -109,12 +114,132 @@ const Ctx = struct {
     arena: std.mem.Allocator,
     root: std.json.Value,
     refs: std.StringHashMapUnmanaged(*Node) = .empty,
+    needs_viability_check: bool = false,
 };
+
+/// Only contradictions and recursive references need a viability check. Waiting until
+/// refs are resolved keeps a recursive placeholder from counting as an option.
+fn excludeImpossibleBranches(gpa: std.mem.Allocator, arena: std.mem.Allocator, root: *const Node) ParseError!void {
+    var nodes: std.ArrayList(*Node) = .empty;
+    defer nodes.deinit(gpa);
+    var visited: std.AutoHashMapUnmanaged(*const Node, void) = .empty;
+    defer visited.deinit(gpa);
+    try enqueueNode(gpa, &nodes, &visited, root);
+    var i: usize = 0;
+    while (i < nodes.items.len) : (i += 1) {
+        const node = nodes.items[i];
+        node.impossible = true;
+        switch (node.kind) {
+            .array => if (node.arr_items) |child| try enqueueNode(gpa, &nodes, &visited, child),
+            .object => for (node.obj_properties) |prop| try enqueueNode(gpa, &nodes, &visited, prop.schema),
+            .any_of => for (node.any_of_options) |option| try enqueueNode(gpa, &nodes, &visited, option),
+            else => {},
+        }
+    }
+
+    // A recursive branch earns viability when it can reach a finite value.
+    var changed = true;
+    while (changed) {
+        changed = false;
+        var j = nodes.items.len;
+        while (j > 0) {
+            j -= 1;
+            const node = nodes.items[j];
+            if (!node.impossible or !hasValue(node)) continue;
+            node.impossible = false;
+            changed = true;
+        }
+    }
+    if (root.impossible) return error.InvalidSchema;
+
+    for (nodes.items) |node| {
+        if (node.impossible) continue;
+        switch (node.kind) {
+            .array => if (node.arr_items) |child| {
+                if (child.impossible) node.arr_max_items = 0;
+            },
+            .object => {
+                if (node.obj_additional) continue;
+                var viable: u32 = 0;
+                for (node.obj_properties) |prop| viable += @intFromBool(!prop.schema.impossible);
+                node.obj_max_properties = @min(node.obj_max_properties, viable);
+            },
+            .any_of => {
+                var viable: usize = 0;
+                for (node.any_of_options) |option| viable += @intFromBool(!option.impossible);
+                if (viable == node.any_of_options.len) continue;
+                // Ref slots can share an options slice.
+                const options = try arena.alloc(*const Node, viable);
+                var j: usize = 0;
+                for (node.any_of_options) |option| {
+                    if (option.impossible) continue;
+                    options[j] = option;
+                    j += 1;
+                }
+                node.any_of_options = options;
+            },
+            else => {},
+        }
+    }
+    // A single surviving branch needs no union fallback. Viable single-option
+    // chains cannot cycle: they had to reach a finite value above.
+    for (nodes.items) |node| {
+        if (node.impossible or node.kind != .any_of or node.any_of_options.len != 1) continue;
+        var target = node.any_of_options[0];
+        while (target.kind == .any_of and target.any_of_options.len == 1) target = target.any_of_options[0];
+        node.* = target.*;
+    }
+}
+
+fn enqueueNode(
+    gpa: std.mem.Allocator,
+    nodes: *std.ArrayList(*Node),
+    visited: *std.AutoHashMapUnmanaged(*const Node, void),
+    node: *const Node,
+) std.mem.Allocator.Error!void {
+    const entry = try visited.getOrPut(gpa, node);
+    if (!entry.found_existing) try nodes.append(gpa, @constCast(node));
+}
+
+fn hasValue(node: *const Node) bool {
+    switch (node.kind) {
+        .enum_ => return node.enum_values.len != 0,
+        .string => return !contradictoryBounds(node.str_min_len, node.str_max_len),
+        .array => {
+            const min = node.arr_min_items orelse 0;
+            if (contradictoryBounds(node.arr_min_items, node.arr_max_items)) return false;
+            return min == 0 or (node.arr_items == null or !node.arr_items.?.impossible);
+        },
+        .object => {
+            if (node.obj_min_properties > node.obj_max_properties or
+                node.obj_required_count > node.obj_max_properties) return false;
+            var viable: usize = 0;
+            var viable_required: usize = 0;
+            for (node.obj_properties) |prop| {
+                if (!prop.schema.impossible) {
+                    viable += 1;
+                    viable_required += @intFromBool(prop.required);
+                } else if (prop.required) return false;
+            }
+            return viable_required == node.obj_required_count and
+                (node.obj_additional or viable >= node.obj_min_properties);
+        },
+        .any_of => {
+            for (node.any_of_options) |option| if (!option.impossible) return true;
+            return false;
+        },
+        else => return true,
+    }
+}
 
 /// The slot is memoised before its target parses, so a recursive ref points
 /// back at it; the grammar only follows a child when it descends into it.
 fn parseRef(ctx: *Ctx, ref: []const u8) ParseError!*const Node {
-    if (ctx.refs.get(ref)) |slot| return slot;
+    if (ctx.refs.get(ref)) |slot| {
+        // A reference to an unfinished slot may have no finite expansion.
+        if (slot.impossible) ctx.needs_viability_check = true;
+        return slot;
+    }
     var target = resolvePointer(ctx.root, ref) orelse return anyLeaf(ctx.arena);
     var hops: u8 = 0;
     while (target == .object) : (hops += 1) {
@@ -124,7 +249,7 @@ fn parseRef(ctx: *Ctx, ref: []const u8) ParseError!*const Node {
         target = resolvePointer(ctx.root, next.string) orelse return anyLeaf(ctx.arena);
     }
     const slot = try ctx.arena.create(Node);
-    slot.* = .{ .kind = .any };
+    slot.* = .{ .kind = .any, .impossible = true };
     try ctx.refs.put(ctx.arena, ref, slot);
     slot.* = (try parseNode(ctx, target)).*;
     return slot;
@@ -188,6 +313,7 @@ fn parseNode(ctx: *Ctx, value: std.json.Value) ParseError!*const Node {
     }
     if (obj.get("enum")) |v| {
         if (v != .array) return error.InvalidSchema;
+        if (v.array.items.len == 0) ctx.needs_viability_check = true;
         const node = try arena.create(Node);
         node.* = .{
             .kind = .enum_,
@@ -203,10 +329,13 @@ fn parseNode(ctx: *Ctx, value: std.json.Value) ParseError!*const Node {
     };
 
     if (type_val == .array) {
+        if (type_val.array.items.len == 0) return error.InvalidSchema;
         var options = try arena.alloc(*const Node, type_val.array.items.len);
         for (type_val.array.items, 0..) |t, i| {
             if (t != .string) return error.InvalidSchema;
-            // Synthesize a single-type schema by cloning `obj` minus the `type` array.
+            for (type_val.array.items[0..i]) |prev| {
+                if (std.mem.eql(u8, prev.string, t.string)) return error.InvalidSchema;
+            }
             options[i] = try parseSingleType(ctx, obj, t.string);
         }
         const node = try arena.create(Node);
@@ -273,48 +402,66 @@ fn parseSingleType(ctx: *Ctx, obj: std.json.ObjectMap, t: []const u8) ParseError
             .arr_max_items = readU32(obj, "maxItems"),
         };
     } else if (std.mem.eql(u8, t, "object")) {
-        const props = if (obj.get("properties")) |pv|
-            try parseProperties(ctx, pv, obj.get("required"))
-        else
-            &[_]Property{};
+        const properties = obj.get("properties");
         // additionalProperties defaults to `false` (OpenAI strict semantics). A bare
         // `{"type":"object"}` is the exception: closed, it could only ever be `{}`.
-        var additional = obj.get("properties") == null;
+        var additional = properties == null;
         if (obj.get("additionalProperties")) |ap| {
             // `additionalProperties: <schema>` would constrain extra keys; we don't
             // model that yet, so treat any non-bool form as "allow any extra".
             additional = ap != .bool or ap.bool;
         }
+        var required: std.StringHashMapUnmanaged(void) = .empty;
+        if (properties != null or !additional) {
+            if (obj.get("required")) |r| {
+                if (r != .array) return error.InvalidSchema;
+                for (r.array.items) |item| {
+                    if (item != .string) return error.InvalidSchema;
+                    try required.put(arena, item.string, {});
+                }
+            }
+        }
+        const props = if (properties) |pv| try parseProperties(ctx, pv, required) else &[_]Property{};
+        var declared_required: u32 = 0;
+        for (props) |prop| declared_required += @intFromBool(prop.required);
+        // A closed branch cannot supply a required name outside its properties.
+        const required_count: u32 = if (additional) declared_required else @intCast(required.count());
+        const min = if (additional) 0 else (try propertyBound(obj, "minProperties")) orelse 0;
+        const max = if (additional) std.math.maxInt(u32) else (try propertyBound(obj, "maxProperties")) orelse std.math.maxInt(u32);
+        if (min > max or min > props.len or required_count > max or
+            required_count != declared_required) ctx.needs_viability_check = true;
         node.* = .{
             .kind = .object,
             .obj_properties = props,
             .obj_additional = additional,
+            .obj_min_properties = min,
+            .obj_max_properties = max,
+            .obj_required_count = required_count,
         };
     } else {
         return error.UnsupportedConstruct;
     }
 
+    ctx.needs_viability_check = ctx.needs_viability_check or switch (node.kind) {
+        .string => contradictoryBounds(node.str_min_len, node.str_max_len),
+        .array => contradictoryBounds(node.arr_min_items, node.arr_max_items),
+        else => false,
+    };
     return node;
+}
+
+fn contradictoryBounds(min: ?u32, max: ?u32) bool {
+    return (min orelse 0) > (max orelse std.math.maxInt(u32));
 }
 
 fn parseProperties(
     ctx: *Ctx,
     properties: std.json.Value,
-    required: ?std.json.Value,
+    required: std.StringHashMapUnmanaged(void),
 ) ParseError![]Property {
     const arena = ctx.arena;
     if (properties != .object) return error.InvalidSchema;
     const map = properties.object;
-
-    // Build required set
-    var req_set: std.StringHashMapUnmanaged(void) = .empty;
-    if (required) |r| {
-        if (r != .array) return error.InvalidSchema;
-        for (r.array.items) |item| {
-            if (item != .string) return error.InvalidSchema;
-            try req_set.put(arena, item.string, {});
-        }
-    }
 
     var props = try arena.alloc(Property, map.count());
     var i: usize = 0;
@@ -325,7 +472,7 @@ fn parseProperties(
         props[i] = .{
             .name = name_owned,
             .schema = child,
-            .required = req_set.contains(name_owned),
+            .required = required.contains(name_owned),
         };
     }
     // Sort alphabetically — keeps prefix-matching deterministic regardless of
@@ -424,6 +571,13 @@ fn writeJsonString(arena: std.mem.Allocator, buf: *std.ArrayListUnmanaged(u8), s
     try buf.append(arena, '"');
 }
 
+fn propertyBound(obj: std.json.ObjectMap, key: []const u8) ParseError!?u32 {
+    const bound = readF64(obj, key) orelse return if (obj.contains(key)) error.InvalidSchema else null;
+    if (bound < 0 or @trunc(bound) != bound) return error.InvalidSchema;
+    // Above the key-count limit a minimum is impossible and a maximum imposes no restriction.
+    return @intFromFloat(@min(bound, std.math.maxInt(u32)));
+}
+
 fn readU32(obj: std.json.ObjectMap, key: []const u8) ?u32 {
     const v = obj.get(key) orelse return null;
     return switch (v) {
@@ -488,7 +642,17 @@ test "anyOf becomes any_of node" {
     try testing.expectEqual(Kind.null_, s.root.any_of_options[1].kind);
 }
 
+test "type names must be unique even when their JSON values overlap" {
+    try testing.expectError(error.InvalidSchema, parseStr(testing.allocator, "{\"type\":[\"object\",\"null\",\"object\"]}"));
+    try testing.expectError(error.UnsupportedConstruct, parseStr(testing.allocator, "{\"type\":[\"null\",\"unknown\"]}"));
+    var s = try parseStr(testing.allocator, "{\"type\":[\"number\",\"integer\"]}");
+    defer s.deinit();
+    try testing.expectEqual(Kind.number, s.root.any_of_options[0].kind);
+    try testing.expectEqual(Kind.integer, s.root.any_of_options[1].kind);
+}
+
 test "type as array compiles to any_of" {
+    try testing.expectError(error.InvalidSchema, parseStr(testing.allocator, "{\"type\":[]}"));
     var s = try parseStr(testing.allocator,
         \\{"type":["string","null"]}
     );
@@ -629,7 +793,6 @@ test "$ref resolves through $defs and definitions; a recursive ref points back a
     try testing.expectEqual(Kind.integer, props[1].schema.kind);
     try testing.expectEqual(Kind.any, props[2].schema.kind);
     try testing.expectEqual(s.root, props[3].schema);
-
 }
 
 test "a $ref pointer reads ~0 and ~1 and keeps any other ~ literally" {

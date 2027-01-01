@@ -33,6 +33,74 @@ final class MCPFailFastTests: XCTestCase {
         unsetenv("MCP_CONFIG_PATH")
     }
 
+    func testProjectSwitchRoutesRelativeWritesAndRejectsStaleTurns() async throws {
+        try XCTSkipUnless(BuildFeatures.current.hostShell, "needs host stdio")
+        let base = URL(fileURLWithPath: sandboxPath).deletingLastPathComponent().resolvingSymlinksInPath()
+        let a = base.appendingPathComponent("A"), b = base.appendingPathComponent("B")
+        for folder in [a, b] {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        }
+        // Tiny local stdio fixture. Only accept the two test directories.
+        let script = #"""
+        [ . -ef "$1/A" ] || [ . -ef "$1/B" ] || { echo "unexpected folder $(pwd -P) under $1" >&2; exit 1; }
+        while IFS= read -r line; do
+            id=$(printf '%s\n' "$line" | /usr/bin/sed -E 's/.*"id"[ ]*:[ ]*("[^"]*"|[0-9]+).*/\1/')
+            case "$line" in
+              *'"initialize"'*) result='{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"test","version":"1"}}' ;;
+              *list*) result='{"tools":[{"name":"mark","inputSchema":{"type":"object"}}]}' ;;
+              *call*) echo mark >> marks; result='{"content":[{"type":"text","text":"ok"}]}' ;;
+              *) continue ;;
+            esac
+            printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$result"
+        done
+        """#
+        let manager = MCPManager()
+        var config = MCPConfig()
+        config.mcpServers["local"] = MCPServerEntry(
+            command: "/bin/sh", args: ["-c", script, "test", base.path], env: nil, disabled: false)
+        try manager.saveConfig(config)
+        let first = manager.router(for: a.path)
+        await manager.startEnabled(in: .init(directory: a.path, isProject: true))
+        let original = try XCTUnwrap(manager.sessions["local"], "\(manager.startErrors)")
+        await manager.startEnabled(in: .init(directory: a.path, isProject: true))
+        XCTAssertTrue(manager.sessions["local"] === original)
+        let outA = await first.executeToolCall(name: "local__mark", arguments: [:], rawArguments: "{}")
+        XCTAssertEqual(outA, "ok")
+        await manager.startEnabled(in: .init(directory: b.path, isProject: true))
+        XCTAssertFalse(manager.sessions["local"] === original)
+        let stale = await first.executeToolCall(name: "local__mark", arguments: [:], rawArguments: "{}")
+        XCTAssertTrue(stale.contains("working folder changed"), stale)
+        let outB = await manager.router(for: b.path).executeToolCall(
+            name: "local__mark", arguments: [:], rawArguments: "{}")
+        XCTAssertEqual(outB, "ok")
+
+        // Reconciliation can suspend during startup. Overlapping requests must leave
+        // one live child in the last requested workspace, even with the same server ID.
+        var requested: [String] = []
+        let switchToA = Task { @MainActor in
+            requested.append(a.path)
+            await manager.startEnabled(in: .init(directory: a.path, isProject: true))
+        }
+        let switchToB = Task { @MainActor in
+            requested.append(b.path)
+            await manager.startEnabled(in: .init(directory: b.path, isProject: true))
+        }
+        await switchToA.value
+        await switchToB.value
+        let current = try XCTUnwrap(manager.sessions["local"])
+        XCTAssertEqual(current.launchDirectory, requested.last)
+
+        // A pinned server stays in its folder across a chat switch.
+        config.mcpServers["local"]?.cwd = current.launchDirectory
+        try manager.saveConfig(config)
+        await manager.startEnabled(in: .init(directory: requested.first, isProject: true))
+        XCTAssertTrue(manager.sessions["local"] === current)
+        await manager.stopAll()
+        for folder in [a, b] {
+            XCTAssertEqual(try String(contentsOf: folder.appendingPathComponent("marks"), encoding: .utf8), "mark\n")
+        }
+    }
+
     func testStartEnabledFailsFastWhenServerDiesDuringInit() async throws {
         try XCTSkipUnless(BuildFeatures.current.hostShell, "spawns a host script; the App Store build routes MCP into the guest")
         // Hermetic stand-in for docker-mcp's daemon-down behavior: print the failure to stderr and

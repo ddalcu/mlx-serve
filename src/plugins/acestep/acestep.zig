@@ -717,7 +717,7 @@ fn qwenEmbedLookup(w: *const Weights, ids: []const i32, s: S) !mlx.mlx_array {
 
 /// Full causal forward → post-final-norm hidden states [1,T,1024] bf16
 /// (= HF last_hidden_state; the reference passes no attention mask).
-fn qwenForward(w: *const Weights, cfg: QwenCfg, allocator: std.mem.Allocator, ids: []const i32, s: S) !mlx.mlx_array {
+fn qwenForward(w: *const Weights, cfg: QwenCfg, allocator: std.mem.Allocator, ids: []const i32, progress: ?sse.Progress, s: S) !mlx.mlx_array {
     var arena_inst = std.heap.ArenaAllocator.init(allocator);
     defer arena_inst.deinit();
     const a = arena_inst.allocator();
@@ -787,6 +787,13 @@ fn qwenForward(w: *const Weights, cfg: QwenCfg, allocator: std.mem.Allocator, id
         _ = mlx.mlx_array_free(h1);
 
         _ = mlx.mlx_array_eval(h); // bound the lazy graph
+        // Cold encoder weights can stall chat. Yield at the existing syncs.
+        if (progress) |p| {
+            if (li + 1 < cfg.layers and p.boundary()) {
+                _ = mlx.mlx_array_free(h);
+                return error.Cancelled;
+            }
+        }
         _ = arena_inst.reset(.retain_capacity);
     }
 
@@ -846,7 +853,7 @@ fn encoderLayer(e: *const Engine, a: std.mem.Allocator, w: *const Weights, prefi
 /// the FINAL-NORMED sequence. B>1 = independent windows: RoPE positions and
 /// the band mask restart per batch row, which is exactly what the pooler's
 /// `(b t) p c` regrouping wants.
-fn encoderStack(e: *const Engine, allocator: std.mem.Allocator, w: *const Weights, base: []const u8, input: mlx.mlx_array, n_layers: u32, s: S) !mlx.mlx_array {
+fn encoderStack(e: *const Engine, allocator: std.mem.Allocator, w: *const Weights, base: []const u8, input: mlx.mlx_array, n_layers: u32, progress: ?sse.Progress, s: S) !mlx.mlx_array {
     var arena_inst = std.heap.ArenaAllocator.init(allocator);
     defer arena_inst.deinit();
     const a = arena_inst.allocator();
@@ -866,6 +873,12 @@ fn encoderStack(e: *const Engine, allocator: std.mem.Allocator, w: *const Weight
         _ = mlx.mlx_array_free(h);
         h = nh;
         _ = mlx.mlx_array_eval(h);
+        if (progress) |p| {
+            if (li + 1 < n_layers and p.boundary()) {
+                _ = mlx.mlx_array_free(h);
+                return error.Cancelled;
+            }
+        }
         _ = arena_inst.reset(.retain_capacity);
     }
     const norm_key = try std.fmt.allocPrint(a, "{s}.norm.weight", .{base});
@@ -877,7 +890,7 @@ fn encoderStack(e: *const Engine, allocator: std.mem.Allocator, w: *const Weight
 
 /// Full conditioning build: text hidden [1,Tt,1024] + lyric embeds [1,Tl,1024]
 /// + timbre latents [1,Ttb,64] → packed encoder states [1, Tl+1+Tt, 2048] bf16.
-fn buildConditioning(e: *const Engine, allocator: std.mem.Allocator, text_hidden: mlx.mlx_array, lyric_embeds: mlx.mlx_array, timbre_latents: mlx.mlx_array, s: S) !mlx.mlx_array {
+fn buildConditioning(e: *const Engine, allocator: std.mem.Allocator, text_hidden: mlx.mlx_array, lyric_embeds: mlx.mlx_array, timbre_latents: mlx.mlx_array, progress: ?sse.Progress, s: S) !mlx.mlx_array {
     var arena_inst = std.heap.ArenaAllocator.init(allocator);
     defer arena_inst.deinit();
     const a = arena_inst.allocator();
@@ -889,7 +902,7 @@ fn buildConditioning(e: *const Engine, allocator: std.mem.Allocator, text_hidden
     // Lyrics: embed_tokens Linear → 8-layer stack.
     const lyr_in = try lin(&e.w, a, lyric_embeds, "encoder.lyric_encoder.embed_tokens", s);
     defer _ = mlx.mlx_array_free(lyr_in);
-    const lyr = try encoderStack(e, allocator, &e.w, "encoder.lyric_encoder", lyr_in, e.cfg.lyric_layers, s);
+    const lyr = try encoderStack(e, allocator, &e.w, "encoder.lyric_encoder", lyr_in, e.cfg.lyric_layers, progress, s);
     defer _ = mlx.mlx_array_free(lyr);
 
     // Timbre: embed → prepend CLS → 4-layer stack → CLS output.
@@ -898,7 +911,7 @@ fn buildConditioning(e: *const Engine, allocator: std.mem.Allocator, text_hidden
     const cls = try getW(&e.w, "encoder.timbre_encoder.special_token");
     const tim_seq = try concat2(cls, tim_in, 1, s);
     defer _ = mlx.mlx_array_free(tim_seq);
-    const tim_out = try encoderStack(e, allocator, &e.w, "encoder.timbre_encoder", tim_seq, e.cfg.timbre_layers, s);
+    const tim_out = try encoderStack(e, allocator, &e.w, "encoder.timbre_encoder", tim_seq, e.cfg.timbre_layers, progress, s);
     defer _ = mlx.mlx_array_free(tim_out);
     const enc_h: c_int = @intCast(e.cfg.enc_hidden);
     const tim_cls = try sliceA(tim_out, &[_]c_int{ 0, 0, 0 }, &[_]c_int{ 1, 1, enc_h }, &[_]c_int{ 1, 1, 1 }, s);
@@ -1441,7 +1454,7 @@ fn ditLayerFast(
 /// Full DiT forward: xt [1,T,64] f32 + context [1,T,128] f32 → velocity
 /// [1,T,64] f32. `cross` carries the per-generation cross K/V; `t_r − t = 0`
 /// at inference so time_embed_r always sees 0.0 (its MLP output is nonzero).
-fn ditForward(e: *const Engine, allocator: std.mem.Allocator, xt_f32: mlx.mlx_array, t_val: f32, ctx_f32: mlx.mlx_array, cross: *const CrossKv, s: S) !mlx.mlx_array {
+fn ditForward(e: *const Engine, allocator: std.mem.Allocator, xt_f32: mlx.mlx_array, t_val: f32, ctx_f32: mlx.mlx_array, cross: *const CrossKv, progress: ?sse.Progress, s: S) !mlx.mlx_array {
     var arena_inst = std.heap.ArenaAllocator.init(allocator);
     defer arena_inst.deinit();
     const a = arena_inst.allocator();
@@ -1525,6 +1538,15 @@ fn ditForward(e: *const Engine, allocator: std.mem.Allocator, xt_f32: mlx.mlx_ar
                 _ = mlx.mlx_eval(v);
             } else {
                 _ = mlx.mlx_array_eval(h);
+            }
+            // The first pass can fault in several GiB of decoder weights. Give
+            // chat a turn at the existing syncs within a step, without emitting
+            // extra progress events. The step loop handles the final group.
+            if (progress) |p| {
+                if (li + 1 < cfg.layers and p.boundary()) {
+                    _ = mlx.mlx_array_free(h);
+                    return error.Cancelled;
+                }
             }
         }
         _ = arena_inst.reset(.retain_capacity);
@@ -2146,7 +2168,7 @@ fn audioTokenize(self: *Engine, allocator: std.mem.Allocator, latents: mlx.mlx_a
     try mlx.check(mlx.mlx_broadcast_to(&cls_b, cls, &[_]c_int{ t5, 1, enc_h }, 3, s));
     const seq = try concat2(cls_b, emb, 1, s);
     defer _ = mlx.mlx_array_free(seq);
-    const pooled = try encoderStack(self, allocator, fw, "tokenizer.attention_pooler", seq, cfg.pooler_layers, s);
+    const pooled = try encoderStack(self, allocator, fw, "tokenizer.attention_pooler", seq, cfg.pooler_layers, null, s);
     defer _ = mlx.mlx_array_free(pooled);
     const cls_out = try sliceA(pooled, &[_]c_int{ 0, 0, 0 }, &[_]c_int{ t5, 1, enc_h }, &[_]c_int{ 1, 1, 1 }, s);
     defer _ = mlx.mlx_array_free(cls_out);
@@ -2190,7 +2212,7 @@ fn audioDetokenize(self: *Engine, allocator: std.mem.Allocator, hints: mlx.mlx_a
     defer _ = mlx.mlx_array_free(special);
     const x = try addA(emb3, special, s); // broadcast → [t5,5,2048]
     defer _ = mlx.mlx_array_free(x);
-    const out = try encoderStack(self, allocator, fw, "detokenizer", x, cfg.pooler_layers, s);
+    const out = try encoderStack(self, allocator, fw, "detokenizer", x, cfg.pooler_layers, null, s);
     defer _ = mlx.mlx_array_free(out);
     const po = try lin(fw, a, out, "detokenizer.proj_out", s); // [t5,5,64]
     defer _ = mlx.mlx_array_free(po);
@@ -2615,12 +2637,12 @@ pub const Engine = struct {
     }
 
     /// Text prompt → Qwen3-Embedding hidden states for one instruction.
-    fn encodeTextPrompt(self: *Engine, allocator: std.mem.Allocator, te: *const Weights, instruction: []const u8, req: MusicRequest, metas: []const u8, s: S) !mlx.mlx_array {
+    fn encodeTextPrompt(self: *Engine, allocator: std.mem.Allocator, te: *const Weights, instruction: []const u8, req: MusicRequest, metas: []const u8, progress: ?sse.Progress, s: S) !mlx.mlx_array {
         const prompt = try formatPrompt(allocator, instruction, req.caption, metas);
         defer allocator.free(prompt);
         const text_ids = try self.tokenize(allocator, prompt, MAX_PROMPT_TOKENS);
         defer allocator.free(text_ids);
-        return qwenForward(te, self.te_cfg, allocator, text_ids, s);
+        return qwenForward(te, self.te_cfg, allocator, text_ids, progress, s);
     }
 
     /// prompt/lyrics (+ source clip for cover/complete) → 48 kHz stereo PCM16
@@ -2764,6 +2786,8 @@ pub const Engine = struct {
 
         // ── text encoder (full forward) + lyric embeds (table lookup) ──
         const te = try self.ensureTextEncoder();
+        // A client can leave before the normal low-memory handoff to diffusion.
+        errdefer if (self.low_mem and self.te_w != null) self.releaseTextEncoder();
         // Per-stage clock: whole-request wall hides which stage a change moved
         // (a low-mem box reloads the 1.1 GB text encoder EVERY request, and a
         // slow VAE decode is 39% of wall on an M4 base — both dilute a
@@ -2777,7 +2801,7 @@ pub const Engine = struct {
                 return @intCast(@divTrunc(ns, 1_000_000));
             }
         }.f;
-        const text_hidden = try self.encodeTextPrompt(allocator, te, instruction, req, metas, s);
+        const text_hidden = try self.encodeTextPrompt(allocator, te, instruction, req, metas, progress, s);
         defer _ = mlx.mlx_array_free(text_hidden);
         const lyric_embeds = try qwenEmbedLookup(te, lyric_ids, s);
         defer _ = mlx.mlx_array_free(lyric_embeds);
@@ -2785,7 +2809,7 @@ pub const Engine = struct {
         // condition set (its instruction, silence context) — encode it NOW,
         // while the text encoder is resident.
         const two_sets = req.task == .cover and req.cover_strength < 1.0;
-        const text_hidden2: ?mlx.mlx_array = if (two_sets) try self.encodeTextPrompt(allocator, te, TEXT2MUSIC_INSTRUCTION, req, metas, s) else null;
+        const text_hidden2: ?mlx.mlx_array = if (two_sets) try self.encodeTextPrompt(allocator, te, TEXT2MUSIC_INSTRUCTION, req, metas, progress, s) else null;
         defer if (text_hidden2) |x| {
             _ = mlx.mlx_array_free(x);
         };
@@ -2800,13 +2824,13 @@ pub const Engine = struct {
         else
             try self.silenceSlice(self.cfg.timbre_fix_frame, s);
         defer _ = mlx.mlx_array_free(timbre);
-        const cond2048 = try buildConditioning(self, allocator, text_hidden, lyric_embeds, timbre, s);
+        const cond2048 = try buildConditioning(self, allocator, text_hidden, lyric_embeds, timbre, progress, s);
         defer _ = mlx.mlx_array_free(cond2048);
         // mlx is lazy: without this the conditioning graph computes inside the
         // denoise loop and lands in the WRONG stage.
         _ = mlx.mlx_array_eval(cond2048);
         const cond_ms = stageMs(self.io, &stage_t0);
-        const cond2048_2: ?mlx.mlx_array = if (text_hidden2) |th2| try buildConditioning(self, allocator, th2, lyric_embeds, timbre, s) else null;
+        const cond2048_2: ?mlx.mlx_array = if (text_hidden2) |th2| try buildConditioning(self, allocator, th2, lyric_embeds, timbre, progress, s) else null;
         defer if (cond2048_2) |x| {
             _ = mlx.mlx_array_free(x);
         };
@@ -2906,7 +2930,7 @@ pub const Engine = struct {
                 log.info("[acestep] cover: switching to text2music conditioning at step {d}/{d}\n", .{ step - start_step, remaining });
             }
             const t_curr = sched[step];
-            const vt = try ditForward(self, allocator, xt, t_curr, cur_ctx, cur_cross, s);
+            const vt = try ditForward(self, allocator, xt, t_curr, cur_ctx, cur_cross, progress, s);
             defer _ = mlx.mlx_array_free(vt);
 
             const step_size = if (step == NUM_STEPS - 1) t_curr else t_curr - sched[step + 1];
@@ -3247,7 +3271,7 @@ test "acestep oracle: text encoder hidden states match reference" {
     defer a.free(ref);
     var e = try testEngine(io, a);
     defer e.deinit();
-    const hidden = try qwenForward(&e.te_w.?, e.te_cfg, a, ids, e.s);
+    const hidden = try qwenForward(&e.te_w.?, e.te_cfg, a, ids, null, e.s);
     defer _ = mlx.mlx_array_free(hidden);
     const corr = try arrayCosine(hidden, ref, e.s);
     std.debug.print("[acestep-text] corr={d:.6}\n", .{corr});
@@ -3288,7 +3312,7 @@ test "acestep oracle: condition encoder matches reference" {
     defer _ = mlx.mlx_array_free(le_bf);
     const timbre = try e.silenceSlice(e.cfg.timbre_fix_frame, s);
     defer _ = mlx.mlx_array_free(timbre);
-    const cond = try buildConditioning(e, a, th_bf, le_bf, timbre, s);
+    const cond = try buildConditioning(e, a, th_bf, le_bf, timbre, null, s);
     defer _ = mlx.mlx_array_free(cond);
     const corr = try arrayCosine(cond, ref, s);
     std.debug.print("[acestep-cond] corr={d:.6}\n", .{corr});
@@ -3338,7 +3362,7 @@ test "acestep oracle: condition encoder with reference audio matches reference" 
     try mlx.check(mlx.mlx_transpose_axes(&audio_nlc, audio_cf, &[_]c_int{ 0, 2, 1 }, 3, s));
     const timbre = try e.refTimbreLatents(a, audio_nlc, s);
     defer _ = mlx.mlx_array_free(timbre);
-    const cond = try buildConditioning(e, a, th_bf, le_bf, timbre, s);
+    const cond = try buildConditioning(e, a, th_bf, le_bf, timbre, null, s);
     defer _ = mlx.mlx_array_free(cond);
     const corr = try arrayCosine(cond, ref, s);
     // The timbre token is ONE row of the pack (index lyric_len), so the
@@ -3399,7 +3423,7 @@ test "acestep oracle: DiT velocity matches reference" {
     const ctx = try concat2(src_f, ones_a, 2, s);
     defer _ = mlx.mlx_array_free(ctx);
 
-    const v1 = try ditForward(e, a, noise, 1.0, ctx, &cross, s);
+    const v1 = try ditForward(e, a, noise, 1.0, ctx, &cross, null, s);
     defer _ = mlx.mlx_array_free(v1);
     const corr = try arrayCosine(v1, ref, s);
     std.debug.print("[acestep-dit] corr={d:.6}\n", .{corr});
@@ -3455,7 +3479,7 @@ test "acestep oracle: e2e denoise matches reference" {
     timestepSchedule(&sched, SHIFT);
     for (0..NUM_STEPS) |step| {
         const t_curr = sched[step];
-        const vt = try ditForward(e, a, xt, t_curr, ctx, &cross, s);
+        const vt = try ditForward(e, a, xt, t_curr, ctx, &cross, null, s);
         defer _ = mlx.mlx_array_free(vt);
         const step_size = if (step == NUM_STEPS - 1) t_curr else t_curr - sched[step + 1];
         const dv = try mulScalar(vt, step_size, s);
@@ -3754,7 +3778,7 @@ test "acestep oracle: cover DiT velocity matches reference" {
     defer _ = mlx.mlx_array_free(det);
     const ctx = try e.contextLatents(det, s);
     defer _ = mlx.mlx_array_free(ctx);
-    const v1 = try ditForward(e, a, noise, 1.0, ctx, &cross, s);
+    const v1 = try ditForward(e, a, noise, 1.0, ctx, &cross, null, s);
     defer _ = mlx.mlx_array_free(v1);
     const corr = try arrayCosine(v1, ref, s);
     std.debug.print("[acestep-cover-dit] corr={d:.6}\n", .{corr});
@@ -3802,7 +3826,7 @@ test "acestep oracle: cover e2e denoise matches reference" {
     defer _ = mlx.mlx_array_free(le_bf);
     const timbre = try e.silenceSlice(e.cfg.timbre_fix_frame, s);
     defer _ = mlx.mlx_array_free(timbre);
-    const cond = try buildConditioning(e, a, th_bf, le_bf, timbre, s);
+    const cond = try buildConditioning(e, a, th_bf, le_bf, timbre, null, s);
     defer _ = mlx.mlx_array_free(cond);
     var cross = try e.conditionSet(a, cond, s);
     defer cross.deinit(a);
@@ -3824,7 +3848,7 @@ test "acestep oracle: cover e2e denoise matches reference" {
     timestepSchedule(&sched, SHIFT);
     for (0..NUM_STEPS) |step| {
         const t_curr = sched[step];
-        const vt = try ditForward(e, a, xt, t_curr, ctx, &cross, s);
+        const vt = try ditForward(e, a, xt, t_curr, ctx, &cross, null, s);
         defer _ = mlx.mlx_array_free(vt);
         const step_size = if (step == NUM_STEPS - 1) t_curr else t_curr - sched[step + 1];
         const dv = try mulScalar(vt, step_size, s);
@@ -3878,7 +3902,7 @@ fn aceProbe(io: std.Io, a: std.mem.Allocator, model_dir: []const u8, resident: *
     defer _ = mlx.mlx_array_free(xt);
     const ctx = try w8a8.randn(&.{ 1, 300, 128 }, 2, .float32, s);
     defer _ = mlx.mlx_array_free(ctx);
-    const v = try ditForward(e, a, xt, 0.5, ctx, &cross, s);
+    const v = try ditForward(e, a, xt, 0.5, ctx, &cross, null, s);
     defer _ = mlx.mlx_array_free(v);
     var out = mlx.mlx_array_new();
     try mlx.check(mlx.mlx_astype(&out, v, .float32, s));

@@ -42,6 +42,8 @@ final class ModelUseStateTests: XCTestCase {
                        "the app's pick is the quant the folder's row loaded")
         XCTAssertEqual(ModelUseState.resolve(path: q8, selectedPath: q8, serverStatus: .running, rows: loaded), .inUse)
         let evicted = [row("Qwen/Qwen2.5-0.5B-Instruct-GGUF", loaded: false)]
+        let exact = row("qwen2.5-0.5b-instruct-q8_0", loaded: true)
+        XCTAssertEqual(ModelUseState.resolve(path: q8, selectedPath: a, serverStatus: .running, rows: evicted + [exact]), .inUse)
         XCTAssertEqual(ModelUseState.resolve(path: q8, selectedPath: q8, serverStatus: .running, rows: evicted), .idle)
     }
 

@@ -257,6 +257,7 @@ fn run(p: *Plugin, req: *const abi.Request, progress: *const abi.Progress) !Verd
     const prog = job.progressOf(progress);
     var frames = generate(e, pipeline, vae_choice, enc, &first, &last, &track, pos_ids, neg_ids, num_frames, height, width, steps, stage2_steps, seed, guiders, prog) catch |err| return switch (err) {
         error.Cancelled => job.client_left,
+        error.DiffVaeGpuReset => job.failure(err, "The GPU reset again during LTX diffusion decoding. Retry the video or turn off the diffusion decoder."),
         error.KeyframeCanvasTooShort => bad("keyframes need at least 9 frames (one latent frame cannot hold an anchor and still generate)"),
         else => job.failure(err, "generation failed"),
     };

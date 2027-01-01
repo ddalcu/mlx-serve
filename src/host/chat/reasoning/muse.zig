@@ -163,6 +163,13 @@ pub fn splitMuseChannels(text: []const u8) ?ThinkSplit {
     };
 }
 
+/// True only for one complete private segment. A later segment may contain a real call.
+pub fn closesPrivatePlan(buf: []const u8) bool {
+    if (!std.mem.endsWith(u8, buf, MUSE_EOM_TAG) or std.mem.indexOfPos(u8, buf, 1, MUSE_START_TAG) != null) return false;
+    const split = splitMuseChannels(buf) orelse return false;
+    return split.reasoning_content != null and split.content.len == 0;
+}
+
 /// Muse-Glimmer streaming verdict, decided from the channel markers alone.
 /// null = not muse traffic (fall through to the generic think gate). The
 /// recipient header between <|start|> and <|message|> is ORDINARY text, so an
@@ -205,6 +212,8 @@ pub fn museHeaderRoute(header: []const u8) MuseRoute {
     else
         "";
     if (std.mem.eql(u8, recipient, "self")) return .self;
+    // Muse 1.5 streams commentary before a call. Keep the finished split's preference for a later user answer.
+    if (std.mem.eql(u8, recipient, "commentary")) return .visible;
     return if (recipient.len == 0 or std.mem.eql(u8, recipient, "user")) .visible else .tool;
 }
 
@@ -239,14 +248,7 @@ pub fn museBareHeaderHoldsForTools(buf: []const u8) bool {
 
 fn museSegmentHoldsForTools(seg: []const u8) bool {
     if (std.mem.indexOf(u8, seg, MUSE_MSG_TAG)) |msg_rel| {
-        const header = seg[0..msg_rel];
-        const recipient: []const u8 = if (std.mem.indexOf(u8, header, "to=")) |t|
-            std.mem.trim(u8, header[t + 3 ..], " \n")
-        else
-            "";
-        if (recipient.len == 0) return false;
-        if (std.mem.eql(u8, recipient, "self") or std.mem.eql(u8, recipient, "user")) return false;
-        return true;
+        return museHeaderRoute(seg[0..msg_rel]) == .tool;
     }
     // Unresolved: hold only while the bytes still fit `assistant to=<r>`.
     var rest = std.mem.trimStart(u8, seg, " \n");

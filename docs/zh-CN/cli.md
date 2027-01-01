@@ -77,7 +77,7 @@ mlx-serve --model /path/to/model --prompt "What is 2+2?"
 | `--llama-kv-quant {off,q8,q4}` | 关闭 | GGUF 的 KV cache 量化（llama.cpp 路径） |
 | `--llama-cache-entries N` | `4` | llama.cpp 的多会话 LRU（预热多文档 Agent） |
 | `--tokenize-cache-entries N` | `4` | chat template + 分词缓存大小 |
-| `--max-concurrent N` | `1` | 连续批处理解码的并行度 |
+| `--max-concurrent N` | `1` | 连续批处理解码的并行度；在 Splash 上，显式指定时为同时运行的请求数（1 到 64），其余排队 |
 | `--prefix-cache-entries N` | 自动 | 共享前缀 KV cache 的条目上限 |
 | `--prefix-cache-mem N{KB,MB,GB}` | `2 GB` | 共享前缀 KV cache 的内存上限 |
 | `--prefix-cache-disk N{MB,GB}` | 关闭 | SSD 层级：前缀能跨重启存活（11K Token 的重启 TTFT 从 5.9 s 降到 0.7 s） |

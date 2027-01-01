@@ -2207,13 +2207,9 @@ class DownloadManager: ObservableObject {
         let modelType = meta.modelType
 
         let size = directorySize(resolved)
-        // Drafter config dirs aren't loadable as a target — they pair with a
-        // base Gemma 4 model via the `--drafter` flag. Tagging them lets the
-        // Model Browser group them separately and the model picker filter
-        // them out. `gemma4_unified_assistant` is the newer "unified"
-        // architecture (spans dense + MoE targets) shipped with the 12B
-        // drafter — same UI treatment as `gemma4_assistant`.
-        let kind: ModelKind = drafterModelTypes.contains(modelType) ? .drafter : .base
+        // Keep sidecars in the library as drafters, even when they declare a chat architecture.
+        let dflash = marked == nil && !meta.isStq && meta.hasDflashContract
+        let kind: ModelKind = dflash || drafterModelTypes.contains(modelType) ? .drafter : .base
         return [LocalModel(
             id: "\(source.rawValue):\(idKey)",
             name: displayName,
@@ -2343,6 +2339,7 @@ class DownloadManager: ObservableObject {
         var supportsQwen4Prefill = false
         var isStq = false
         var declaresEmbeddings = false
+        var hasDflashContract = false
     }
 
     /// The server's own rule for an embedding pack, readable while it is stopped: the config, the pooling sidecar, then
@@ -2372,6 +2369,7 @@ class DownloadManager: ObservableObject {
               let cfg = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return meta }
         meta.supportsQwen4Prefill = Qwen4Prefill.supports(cfg)
         meta.isStq = isSushiPack(atPath: configPath)
+        meta.hasDflashContract = DrafterGems.hasDflashContract(cfg)
         let bidirectional = "use_bidirectional_attention"
         meta.declaresEmbeddings = cfg["pooling_mode"] is String
             || [(cfg["text_config"] as? [String: Any])?[bidirectional], cfg[bidirectional]].compactMap { $0 as? NSNumber }

@@ -94,4 +94,83 @@ final class SidebarGroupsTests: XCTestCase {
         g.toggleCollapsed(a)
         XCTAssertFalse(g.groups.contains { $0.collapsed })
     }
+
+    func testWorkspacePickerOnlyEditsStandaloneChats() {
+        var chat = ChatSession()
+        XCTAssertTrue(chat.canPickWorkspace)
+        chat.groupId = UUID()
+        XCTAssertFalse(chat.canPickWorkspace)
+        chat.groupId = nil
+        XCTAssertTrue(chat.canPickWorkspace)
+        chat.isExternalBridge = true
+        XCTAssertFalse(chat.canPickWorkspace)
+    }
+
+    func testMovingAndChangingProjectFoldersSyncsExistingChats() throws {
+        var groups = SidebarGroups()
+        let id = try XCTUnwrap(groups.create("One", root: "/one"))
+        let other = try XCTUnwrap(groups.create("Two", root: "/two"))
+        var chat = ChatSession()
+        chat.groupId = id
+        XCTAssertTrue(groups.syncWorkspace(of: &chat))
+        XCTAssertEqual(chat.workingDirectory, "/one")
+        XCTAssertFalse(groups.syncWorkspace(of: &chat))
+        groups.setRoot(id, to: "/changed")
+        XCTAssertTrue(groups.syncWorkspace(of: &chat))
+        XCTAssertEqual(chat.workingDirectory, "/changed")
+        chat.groupId = other
+        XCTAssertTrue(groups.syncWorkspace(of: &chat))
+        XCTAssertEqual(chat.workingDirectory, "/two")
+        chat.groupId = nil
+        XCTAssertFalse(groups.syncWorkspace(of: &chat))
+        XCTAssertEqual(chat.workingDirectory, "/two")
+    }
+
+    func testEachNewProjectChatStartsInItsRootWithToolsOn() throws {
+        var groups = SidebarGroups()
+        let folder = URL(fileURLWithPath: "/Users/me/My Code", isDirectory: true)
+        let id = try XCTUnwrap(groups.createProject(at: folder))
+        XCTAssertEqual(groups.ordered.first?.name, "My Code")
+        groups.rename(id, to: "Work")
+        func newChat() -> ChatSession {
+            var chat = ChatSession()
+            NewChatToggles.seed(&chat, last: .init(tools: false, thinking: true, reasoningEffort: .high, mcp: false),
+                                globalMCP: false, toolsOnlyWhenAsked: true)
+            groups.configureNewChat(&chat, in: id)
+            return chat
+        }
+        let first = newChat()
+        XCTAssertEqual(first.groupId, id)
+        XCTAssertEqual(first.mode, .agent)
+        XCTAssertTrue(first.enableThinking)
+        XCTAssertFalse(first.useMCP)
+        let changed = ChatSession.retargeted([first], from: folder.path, to: "/new-default", projects: groups)
+        XCTAssertEqual(changed.first?.workingDirectory, folder.path)
+        groups.setRoot(id, to: "/Users/me/Other")
+        let next = newChat()
+        XCTAssertEqual(next.workingDirectory, "/Users/me/Other")
+        XCTAssertEqual(next.mode, .agent)
+        XCTAssertEqual(first.workingDirectory, folder.path)
+    }
+
+    func testProjectTerminalsSkipPickerAndSessionsStillAskForCodingAgents() throws {
+        var groups = SidebarGroups()
+        let folder = URL(fileURLWithPath: "/Users/me/Code", isDirectory: true)
+        let id = try XCTUnwrap(groups.createProject(at: folder))
+        var asked: [String] = []
+        func pick(_ name: String) -> String? { asked.append(name); return nil }
+        for name in ["pi", "Grok", nil] {
+            XCTAssertEqual(groups.terminalWorkspace(in: id, askingFor: name, pick: pick), folder.path)
+        }
+        XCTAssertEqual(groups.terminalWorkspace(in: nil, askingFor: nil, pick: pick), ChatSession.defaultWorkingDirectory)
+        XCTAssertEqual(asked, [])
+        XCTAssertNil(groups.terminalWorkspace(in: nil, askingFor: "pi", pick: pick))
+        XCTAssertEqual(asked, ["pi"])
+    }
+
+    func testOnlyProjectRowsStartPastTheFolderIcon() {
+        XCTAssertEqual(ChatMetrics.sidebarLabelInset(in: nil), ChatMetrics.sidebarRowInset)
+        XCTAssertGreaterThan(ChatMetrics.sidebarLabelInset(in: UUID()),
+                             ChatMetrics.sidebarRowInset + ChatMetrics.projectIconWidth)
+    }
 }
