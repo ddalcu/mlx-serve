@@ -577,6 +577,10 @@ final class TaskScheduler: ObservableObject {
             appState.mcpManager.defaultCwd = dir
             await appState.mcpManager.startEnabled()
         }
+        // Stopped while the model or MCP was starting: the command must not run.
+        if hasTask(task.id), finishCancelledRunIfNeeded(
+            run, task: task, sessionId: sessionId,
+            messages: appState.chatSessions.first { $0.id == sessionId }?.messages ?? []) { return }
         if approved, hasTask(task.id) {
             let call = Task {
                 var wd: String? = dir

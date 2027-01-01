@@ -243,6 +243,25 @@ extension ToolsToggleLiveTests {
         XCTAssertEqual(status(appState, task), .cancelled)
     }
 
+    func testStoppingARunWhileItsModelLoadsNeverRunsTheApprovedCall() async throws {
+        let made = try outsideFolder() + "/made.txt"
+        let appState = app(port: try startServer(script: [
+            ["tool": "shell", "args": ["command": "touch '\(made)'"]], ["content": "done"],
+        ]))
+        let task = addTask(appState, autonomy: .workspace, modelPath: "/models/pinned")
+        appState.taskScheduler.runNow(task)
+        try await waitUntil(30, "the approval pause") { status(appState, task) == .needsApproval }
+        let run = try XCTUnwrap(appState.taskScheduler.runs(for: task.id).first).id
+        appState.server.currentModelPath = "/models/other"
+        appState.taskScheduler.resume(runId: run, approved: true)
+        try await Task.sleep(nanoseconds: 500_000_000)   // the fake takes 2 s to load
+        XCTAssertEqual(status(appState, task), .running)
+        appState.taskScheduler.cancelRun(taskId: task.id, runId: run)
+        try await waitUntil(20, "the run to be cancelled") { status(appState, task) == .cancelled }
+        XCTAssertFalse(exists(made), "the approved call ran")
+        XCTAssertEqual(requestCount(), 1)
+    }
+
     func testApprovingTwiceRunsTheCallOnce() async throws {
         let outside = try outsideFolder()
         let appState = app(port: try startServer(script: [
