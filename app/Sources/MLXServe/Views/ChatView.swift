@@ -2099,6 +2099,11 @@ struct ChatDetailView: View {
     /// True while the input method holds an unconfirmed composition in the
     /// composer — the binding stays blind to it, so this reports it.
     @State private var composerHasMarkedText = false
+    @State private var composer = ComposerHandle()
+    /// The chat whose draft the composer holds; nil while it is off screen.
+    @State private var draftChat: UUID?
+    /// The chat the microphone was started in.
+    @State private var recordingChat: UUID?
     /// Where ↑/↓ have walked back to in this chat's own history. Per-tab state
     /// like everything else here — `ChatDetailView` is REUSED across tabs, so a
     /// walk left running would resume in someone else's conversation. Stale
@@ -3018,7 +3023,7 @@ struct ChatDetailView: View {
                         let name = url.lastPathComponent
                         if let text = Self.extractPDFText(from: url) {
                             DispatchQueue.main.async {
-                                pendingDocs.append(PendingTextDoc(name: name, text: text, kind: .pdf))
+                                attach(ComposerDraft(docs: [PendingTextDoc(name: name, text: text, kind: .pdf)]), to: sessionId)
                             }
                         } else {
                             DispatchQueue.main.async { showPDFError(name) }
@@ -3032,7 +3037,7 @@ struct ChatDetailView: View {
                         let pcm = AudioPreprocessor.preprocess(url: url)
                         DispatchQueue.main.async {
                             if let pcm, pcm.count >= 4 {
-                                pendingAudio.append(ChatAudio(name: name, pcm: pcm))
+                                attach(ComposerDraft(audio: [ChatAudio(name: name, pcm: pcm)]), to: sessionId)
                             } else {
                                 showAudioError(name)
                             }
@@ -3082,14 +3087,14 @@ struct ChatDetailView: View {
                         if let bytes, let image = NSImage(data: bytes) {
                             let name = AttachmentStore.droppedName(url: url, suggested: suggested)
                             DispatchQueue.main.async {
-                                pendingImages.append(PendingImage(image: image, original: bytes, filename: name))
+                                attach(ComposerDraft(images: [PendingImage(image: image, original: bytes, filename: name)]), to: sessionId)
                             }
                             return
                         }
                         provider.loadObject(ofClass: NSImage.self) { image, _ in
                             guard let image = image as? NSImage else { return }
                             DispatchQueue.main.async {
-                                pendingImages.append(PendingImage(image: image))
+                                attach(ComposerDraft(images: [PendingImage(image: image)]), to: sessionId)
                             }
                         }
                     }
@@ -3126,11 +3131,18 @@ struct ChatDetailView: View {
             inputFocused = true
             syncTogglesFromSession()
             restoreAttachedFolderIfNeeded()
+            restoreDraft()
             recoverSteeringNoteIfIdle()
             applyScroll(.transcriptShown)
             watchPaste()
         }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
+            stashDraft()
+        }
         .onDisappear {
+            stashDraft()
+            // A closed window keeps this view alive; what it holds is stale from here on.
+            draftChat = nil
             // Generation lives on the app-level engine now — closing the chat
             // window must NOT cancel an in-flight turn (the voice assistant may
             // be driving it with no window open). Only tear down this view's
@@ -3194,6 +3206,14 @@ struct ChatDetailView: View {
             guard !isExternalBridgeSession,
                   let idx = appState.chatSessions.firstIndex(where: { $0.id == sessionId }) else { return }
             appState.chatSessions[idx].useMCP = newValue
+        }
+        // Ahead of the handlers below, which put a steering note into the field:
+        // it must land on the incoming chat's draft, not the outgoing one's.
+        .onChange(of: sessionId) { _, _ in
+            pendingIntentPrompt = nil
+            guard draftChat != nil else { return }   // closed: `onAppear` loads it
+            stashDraft()
+            restoreDraft()
         }
         .onChange(of: composerState) { _, state in
             if state == .idle {
@@ -3281,6 +3301,7 @@ struct ChatDetailView: View {
                           measuredHeight: $composerHeight,
                           isIdle: composerState == .idle,
                           canSteer: true,
+                          handle: composer,
                           onMarkedTextChanged: { composerHasMarkedText = $0 },
                           onSend: { sendMessage() },
                           // Escape stops the reply being written. Handled here
@@ -3560,7 +3581,7 @@ struct ChatDetailView: View {
             for url in panel.urls {
                 if url.pathExtension.lowercased() == "pdf" {
                     if let text = Self.extractPDFText(from: url) {
-                        pendingDocs.append(PendingTextDoc(name: url.lastPathComponent, text: text, kind: .pdf))
+                        attach(ComposerDraft(docs: [PendingTextDoc(name: url.lastPathComponent, text: text, kind: .pdf)]), to: sessionId)
                     } else {
                         showPDFError(url.lastPathComponent)
                     }
@@ -3572,8 +3593,8 @@ struct ChatDetailView: View {
                     addVideoAttachment(url)
                 } else if let bytes = try? Data(contentsOf: url),
                           let image = NSImage(data: bytes) {
-                    pendingImages.append(PendingImage(image: image, original: bytes,
-                                                      filename: url.lastPathComponent))
+                    attach(ComposerDraft(images: [PendingImage(image: image, original: bytes,
+                                                               filename: url.lastPathComponent)]), to: sessionId)
                 }
             }
         }
@@ -3587,7 +3608,7 @@ struct ChatDetailView: View {
             let pcm = AudioPreprocessor.preprocess(url: url)
             DispatchQueue.main.async {
                 if let pcm, pcm.count >= 4 {
-                    pendingAudio.append(ChatAudio(name: name, pcm: pcm))
+                    attach(ComposerDraft(audio: [ChatAudio(name: name, pcm: pcm)]), to: sessionId)
                 } else {
                     showAudioError(name)
                 }
@@ -3612,7 +3633,7 @@ struct ChatDetailView: View {
             if removeAfter { try? FileManager.default.removeItem(at: url) }
             await MainActor.run {
                 if let frames, !frames.isEmpty {
-                    pendingVideos.append(ChatVideo(name: name, frames: frames))
+                    attach(ComposerDraft(videos: [ChatVideo(name: name, frames: frames)]), to: sessionId)
                 } else {
                     showVideoError(name)
                 }
@@ -3663,7 +3684,7 @@ struct ChatDetailView: View {
             if let pcm = recorder.stop(), pcm.count >= 4 {
                 // The chips print the duration themselves; a name carrying it too read
                 // "Recording · 4s · 3.8s" and would land in the filename.
-                pendingAudio.append(ChatAudio(name: "Recording", pcm: pcm))
+                attach(ComposerDraft(audio: [ChatAudio(name: "Recording", pcm: pcm)]), to: recordingChat ?? sessionId)
             }
             return
         }
@@ -3671,6 +3692,7 @@ struct ChatDetailView: View {
             let granted = await AudioRecorder.requestPermission()
             guard granted else { showMicPermissionError(); return }
             do {
+                recordingChat = sessionId
                 try recorder.start()
             } catch {
                 showAudioError("the microphone")
@@ -3715,7 +3737,7 @@ struct ChatDetailView: View {
     private func addTextAttachment(_ url: URL) {
         let name = url.lastPathComponent
         if let text = TextAttachment.read(url) {
-            pendingDocs.append(PendingTextDoc(name: name, text: text, kind: .text))
+            attach(ComposerDraft(docs: [PendingTextDoc(name: name, text: text, kind: .text)]), to: sessionId)
             return
         }
         let alert = NSAlert()
@@ -4003,6 +4025,46 @@ struct ChatDetailView: View {
         proceedSend()
     }
 
+    // MARK: - Drafts
+
+    private func stashDraft() {
+        guard let id = draftChat else { return }
+        // Ahead of the guard: a composition left live would commit into the next draft.
+        let text = composer.commitComposition() ?? inputText
+        inputText = text
+        // A chat that was just deleted takes its draft with it.
+        guard appState.chatSessions.contains(where: { $0.id == id }) else { return }
+        appState.composerDrafts.stash(ComposerDraft(text: text, images: pendingImages, docs: pendingDocs,
+                                                    videos: pendingVideos, audio: pendingAudio), for: id)
+    }
+
+    private func restoreDraft() {
+        draftChat = sessionId
+        // Bindings, not `self`: this outlives the view, and holding its recorder would leave the microphone on.
+        appState.composerDrafts.onScreen = { [draftChat = $draftChat, images = $pendingImages, docs = $pendingDocs,
+                                              videos = $pendingVideos, audio = $pendingAudio] items, chat in
+            guard chat == draftChat.wrappedValue else { return false }
+            images.wrappedValue += items.images
+            docs.wrappedValue += items.docs
+            videos.wrappedValue += items.videos
+            audio.wrappedValue += items.audio
+            return true
+        }
+        let draft = appState.composerDrafts.draft(for: sessionId)
+        inputText = draft.text
+        composer.swapDraft(to: draft.text)
+        pendingImages = draft.images
+        pendingDocs = draft.docs
+        pendingVideos = draft.videos
+        pendingAudio = draft.audio
+    }
+
+    /// For anything that finishes loading later: the chat on screen may have changed by then.
+    private func attach(_ items: ComposerDraft, to chat: UUID) {
+        guard appState.chatSessions.contains(where: { $0.id == chat }) else { return }
+        appState.composerDrafts.attach(items, to: chat)
+    }
+
     // MARK: - Steering notes
 
     private var steeringNote: String? { chatEngine.steering.note(for: sessionId) }
@@ -4012,6 +4074,7 @@ struct ChatDetailView: View {
         guard !text.isEmpty else { return }
         chatEngine.setSteeringNote(text, for: sessionId)
         inputText = ""
+        stashDraft()
         composerWalk = .idle
     }
 
@@ -4025,6 +4088,8 @@ struct ChatDetailView: View {
     }
 
     private func restoreSteeringNote() {
+        // Off screen it waits in the engine: coming back reloads the draft over this field.
+        guard draftChat == sessionId else { return }
         guard let draft = chatEngine.restoreSteeringNote(
             for: sessionId, into: inputText, hasMarkedText: composerHasMarkedText) else { return }
         inputText = draft
@@ -4086,6 +4151,7 @@ struct ChatDetailView: View {
                            reasoningEffort: reasoningEffort, mcp: mcpMode).record()
         }
         inputText = ""
+        appState.composerDrafts.forget([sessionId])
         if !pdfText.isEmpty {
             text = text.isEmpty ? pdfText : pdfText + "\n\n" + text
         }
@@ -6981,6 +7047,28 @@ enum ComposerKey {
     }
 }
 
+/// A direct line to the composer's field, for what its text binding cannot carry.
+final class ComposerHandle {
+    fileprivate weak var coordinator: GrowingTextEditor.Coordinator?
+
+    /// Ends a live composition, keeping what it spells. Nil when there is none.
+    func commitComposition() -> String? {
+        guard let tv = coordinator?.textView, tv.hasMarkedText() else { return nil }
+        tv.unmarkText()
+        tv.inputContext?.discardMarkedText()
+        return tv.string
+    }
+
+    /// Puts another draft in the field. The undo history belongs to the one leaving.
+    func swapDraft(to text: String) {
+        guard let coordinator, let tv = coordinator.textView else { return }
+        tv.string = text
+        tv.setSelectedRange(NSRange(location: (text as NSString).length, length: 0))
+        coordinator.undoManager.removeAllActions()
+        coordinator.recomputeHeight()
+    }
+}
+
 /// Editable, auto-growing, scrollable text input backed by NSTextView in an
 /// NSScrollView. SwiftUI's `TextField(axis: .vertical)` re-lays out the whole
 /// string on every edit (janky on a big paste) and exposes no scroller (the
@@ -6995,6 +7083,7 @@ struct GrowingTextEditor: NSViewRepresentable {
     var maxLines: Int = 15
     var isIdle: Bool
     var canSteer: Bool = false
+    var handle: ComposerHandle?
     /// Fires when the input method starts or stops holding marked text in
     /// the field. `text` never carries an unconfirmed string and
     /// `textDidChange` waits for the commit, so the binding is blind here.
@@ -7053,6 +7142,7 @@ struct GrowingTextEditor: NSViewRepresentable {
 
         scroll.documentView = tv
         context.coordinator.textView = tv
+        handle?.coordinator = context.coordinator
         DispatchQueue.main.async { context.coordinator.recomputeHeight() }
         return scroll
     }
@@ -7100,7 +7190,11 @@ struct GrowingTextEditor: NSViewRepresentable {
         /// tell "focus me" from "you are still notionally focused" — see the
         /// note there.
         var appliedFocus = false
+        /// The field's own, so clearing it leaves the window's history alone.
+        let undoManager = UndoManager()
         init(_ parent: GrowingTextEditor) { self.parent = parent }
+
+        func undoManager(for view: NSTextView) -> UndoManager? { undoManager }
 
         func textDidChange(_ notification: Notification) {
             guard let tv = textView else { return }

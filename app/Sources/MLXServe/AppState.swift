@@ -131,6 +131,7 @@ class AppState: ObservableObject {
     /// Sidebar selection (multi-select). Bind the sidebar List to this set so
     /// macOS-style multi-selection (Cmd/Shift click, drag) works naturally.
     @Published var sidebarSelection: Set<UUID> = []
+    let composerDrafts = ComposerDrafts()
     /// Chats waiting on the delete confirmation. It lives out here rather than
     /// in the sidebar because the File menu's ⌘⌫ has to reach it too, and two
     /// confirmations for one decision is how they start disagreeing; the
@@ -1316,6 +1317,7 @@ class AppState: ObservableObject {
             SecurityScopedBookmark.clear(name: SecurityScopedBookmark.workingFolderName(id))
             SecurityScopedBookmark.clear(name: SecurityScopedBookmark.attachedFolderName(id))
         }
+        composerDrafts.forget(ids)
         chatSessions.removeAll { ids.contains($0.id) }
         // Stop the in-flight turns that belonged to these sessions — otherwise
         // they ghost-run invisibly with no Stop control anywhere, and no server
