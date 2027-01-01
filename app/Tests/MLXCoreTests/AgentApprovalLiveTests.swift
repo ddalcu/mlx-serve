@@ -243,6 +243,22 @@ extension ToolsToggleLiveTests {
         XCTAssertEqual(status(appState, task), .cancelled)
     }
 
+    func testStoppingAFreshRunWhileItsModelLoadsNeverStartsIt() async throws {
+        let appState = app(port: try startServer(script: [["content": "done"]]))
+        appState.server.currentModelPath = "/models/other"
+        let task = addTask(appState, modelPath: "/models/pinned")
+        appState.taskScheduler.runNow(task)
+        try await waitUntil(20, "the run") { appState.taskScheduler.runs(for: task.id).first != nil }
+        let run = try XCTUnwrap(appState.taskScheduler.runs(for: task.id).first).id
+        try await Task.sleep(nanoseconds: 500_000_000)   // the fake takes 2 s to load
+        XCTAssertEqual(status(appState, task), .running)
+        appState.taskScheduler.cancelRun(taskId: task.id, runId: run)
+        try await waitUntil(20, "the run to be cancelled") { status(appState, task) == .cancelled }
+        try await Task.sleep(nanoseconds: 2_500_000_000)   // past the load
+        XCTAssertEqual(requestCount(), 0, "the cancelled run reached the model")
+        XCTAssertNil(appState.taskScheduler.activeRun)
+    }
+
     func testStoppingARunWhileItsModelLoadsNeverRunsTheApprovedCall() async throws {
         let made = try outsideFolder() + "/made.txt"
         let appState = app(port: try startServer(script: [
@@ -331,6 +347,28 @@ extension ToolsToggleLiveTests {
         appState.taskScheduler.deleteTask(task.id)
         try await waitUntil(10, "the command to die") { !isRunning(pid) }
         try await assertGone(appState, task, after: 1)
+    }
+
+    func testDeletingARunningTaskLeavesItsSandboxedCommandAlone() async throws {
+        let appState = app(port: try startServer(script: [["content": "done", "delay": 3]]))
+        defer { appState.processRegistry.killAll() }
+        let task = addTask(appState)
+        appState.taskScheduler.runNow(task)
+        try await waitUntil(20, "the run's session") {
+            requestCount() == 1 && appState.chatSessions.contains { $0.title == "Task: \(task.title)" }
+        }
+        let sessionId = try XCTUnwrap(appState.chatSessions.first { $0.title == "Task: \(task.title)" }).id
+        let host = appState.processRegistry.start(command: "sleep 30", workingDirectory: nil, sessionId: sessionId)
+        let guest = appState.processRegistry.registerSandboxed(
+            command: "python3 -m http.server", guestPID: 4242,
+            logPath: NSTemporaryDirectory() + "mlx-bg-\(UUID().uuidString).log", sessionId: sessionId)
+        appState.taskScheduler.deleteTask(task.id)
+        try await waitUntil(20, "the deleted run's session") {
+            !appState.chatSessions.contains { $0.id == sessionId }
+        }
+        XCTAssertFalse(appState.processRegistry.isAlive(handle: host.handle))
+        XCTAssertTrue(appState.processRegistry.isAlive(handle: guest.handle),
+                      "discard killed a sandboxed process it does not own")
     }
 
     func testDeletingATaskStopsAFinishedRunsBackgroundCommand() async throws {

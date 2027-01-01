@@ -96,11 +96,8 @@ final class TaskScheduler: ObservableObject {
             approvedCall?.cancel()
             runEngine.stop()
         }
-        // Host only: after a sandbox restart an old guest pid can name another process.
         for session in runSessions.removeValue(forKey: id) ?? [] {
-            for process in appState.processRegistry.list(sessionId: session) where !process.isSandboxed {
-                appState.processRegistry.kill(handle: process.handle)
-            }
+            killHostProcesses(sessionId: session)
         }
         saveCatalog()
         armTimer()
@@ -410,6 +407,13 @@ final class TaskScheduler: ObservableObject {
         let resolved = resolvedSettings(for: task, runId: run.id)
         let ready = await ensureServerReady(modelPath: resolved.modelPath)
         guard hasTask(task.id) else { return }
+        if cancelledRunIds.remove(run.id) != nil {
+            run.status = .cancelled
+            run.finishedAt = Date()
+            run.summary = "Cancelled by user."
+            finalize(run, taskId: task.id)
+            return
+        }
         guard ready else {
             run.status = .failed
             run.finishedAt = Date()
@@ -608,8 +612,15 @@ final class TaskScheduler: ObservableObject {
         await driveRun(run: run, task: task, sessionId: sessionId, resolved: resolved, userText: nil)
     }
 
+    /// Host only: after a sandbox restart an old guest pid can name another process.
+    private func killHostProcesses(sessionId: UUID) {
+        for process in appState.processRegistry.list(sessionId: sessionId) where !process.isSandboxed {
+            appState.processRegistry.kill(handle: process.handle)
+        }
+    }
+
     private func discardDeletedSession(_ id: UUID) {
-        appState.processRegistry.killSession(id)
+        killHostProcesses(sessionId: id)
         appState.chatSessions.removeAll { $0.id == id }
     }
 
