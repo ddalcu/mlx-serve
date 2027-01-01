@@ -98,13 +98,45 @@ final class DownloadFailureNoteTests: XCTestCase {
     }
 
     func testPluginModelDismissesItsFailure() throws {
-        let partial = try writePartial("acme/plugin-pack")
-        fail("acme/plugin-pack")
+        let repo = "acme/plugin-pack"
+        let partial = try writePartial(repo)
+        let dir = (partial as NSString).deletingLastPathComponent
+        try Data("{}".utf8).write(to: URL(fileURLWithPath: (dir as NSString).appendingPathComponent("config.json")))
+        let isOnDisk = ServerManager.resolveModelDir(repo: repo, modelsRoot: root) != nil
+        XCTAssertTrue(isOnDisk)
+        fail(repo)
+        let view = PluginPackStatus(repo: repo, isOnDisk: isOnDisk, onFinish: {})
 
-        try dismiss(in: PluginPackStatus(repo: "acme/plugin-pack", isOnDisk: false, onFinish: {}))
+        var shown = try texts(in: view)
+        XCTAssertFalse(shown.contains("On this Mac"), "\(shown)")
+        XCTAssertTrue(shown.contains("Download"), "\(shown)")
+        try dismiss(in: view)
 
-        XCTAssertNil(manager.downloads["acme/plugin-pack"])
+        XCTAssertNil(manager.downloads[repo])
         XCTAssertTrue(FileManager.default.fileExists(atPath: partial))
+        shown = try texts(in: view)
+        XCTAssertFalse(shown.contains("On this Mac"), "\(shown)")
+        XCTAssertTrue(shown.contains("Download"), "\(shown)")
+
+        manager.downloads[repo] = .init(progress: 0.5, status: .downloading)
+        shown = try texts(in: view)
+        XCTAssertFalse(shown.contains("On this Mac"), "\(shown)")
+        XCTAssertTrue(shown.contains("50%"), "\(shown)")
+
+        manager.downloads[repo] = .init(status: .paused)
+        shown = try texts(in: view)
+        XCTAssertFalse(shown.contains("On this Mac"), "\(shown)")
+        XCTAssertTrue(shown.contains("Download"), "\(shown)")
+
+        let weights = (dir as NSString).appendingPathComponent("model.safetensors")
+        try FileManager.default.moveItem(atPath: partial, toPath: weights)
+        fail(repo)
+        shown = try texts(in: view)
+        XCTAssertFalse(shown.contains("On this Mac"), "\(shown)")
+
+        manager.downloads[repo] = .init(status: .completed)
+        shown = try texts(in: view)
+        XCTAssertTrue(shown.contains("On this Mac"), "\(shown)")
     }
 
     func testWelcomeRowDismissesItsFailure() throws {

@@ -481,25 +481,35 @@ struct PluginPackStatus: View {
     let isOnDisk: Bool
     let onFinish: () -> Void
     @EnvironmentObject var downloads: DownloadManager
+    @State private var hasPartialDownload: Bool?
 
     var body: some View {
-        if isOnDisk {
-            Label { Text("On this Mac").font(.app(.value)) } icon: { Image(systemName: "checkmark.circle.fill").foregroundStyle(.green) }
-        } else if let d = downloads.downloads[repo], d.status == .downloading {
-            HStack(spacing: 8) {
-                ProgressView(value: d.progress).frame(width: 90)
-                Text("\(Int(d.progress * 100))%").font(.app(.value).monospacedDigit()).foregroundStyle(.secondary)
-            }
-        } else {
-            VStack(alignment: .trailing, spacing: 2) {
-                Button { downloads.start(repoId: repo) { onFinish() } } label: {
-                    Label { Text("Download").font(.app(.value)) } icon: { Image(systemName: "arrow.down.circle") }
+        let state = downloads.downloads[repo]
+        Group {
+            if isOnDisk,
+               state?.status != .failed,
+               state?.status != .downloading,
+               state?.status != .paused,
+               hasPartialDownload == false {
+                Label { Text("On this Mac").font(.app(.value)) } icon: { Image(systemName: "checkmark.circle.fill").foregroundStyle(.green) }
+            } else if let d = state, d.status == .downloading {
+                HStack(spacing: 8) {
+                    ProgressView(value: d.progress).frame(width: 90)
+                    Text("\(Int(d.progress * 100))%").font(.app(.value).monospacedDigit()).foregroundStyle(.secondary)
                 }
-                if let error = downloads.downloads[repo]?.error {
-                    DownloadFailureNote(repoId: repo, error: error)
+            } else {
+                VStack(alignment: .trailing, spacing: 2) {
+                    Button { downloads.start(repoId: repo) { onFinish() } } label: {
+                        Label { Text("Download").font(.app(.value)) } icon: { Image(systemName: "arrow.down.circle") }
+                    }
+                    if let error = state?.error {
+                        DownloadFailureNote(repoId: repo, error: error)
+                    }
                 }
             }
         }
+        .task(id: repo) { hasPartialDownload = downloads.hasPartialDownload(repo) }
+        .onChange(of: state?.status) { _, _ in hasPartialDownload = downloads.hasPartialDownload(repo) }
     }
 }
 
