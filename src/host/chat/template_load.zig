@@ -397,8 +397,8 @@ pub fn encodeRenderedChat(allocator: std.mem.Allocator, tok: *const Tokenizer, c
 /// A control token inside a user, system or tool turn is TEXT, never a turn marker (transformers'
 /// `sanitize_control_tokens`). An assistant turn's `content` keeps its specials (the server writes think tags
 /// there itself, the Responses history), all but a media placeholder: only an attached item renders one, so in
-/// any turn's text it is text. Its reasoning and tool arguments sit inside tags the TEMPLATE writes, so a control
-/// token spelled there is quoted text too.
+/// any turn's text it is text. Its reasoning, tool arguments and tool call names sit inside tags the TEMPLATE
+/// writes, so a control token spelled there is quoted text too.
 fn markUntrustedContent(arena: std.mem.Allocator, tok: *const Tokenizer, messages: []const Message, chat_config: *const ChatConfig) ![]const Message {
     const media: Tokenizer.Marks = .{ .ids = &chat_config.media_ids };
     const untrusted: Tokenizer.Marks = .{ .template = chat_config.chat_template, .ids = &chat_config.media_ids };
@@ -408,9 +408,12 @@ fn markUntrustedContent(arena: std.mem.Allocator, tok: *const Tokenizer, message
         const reasoning = if (m.reasoning_content) |r| try tok.markControlTokens(arena, r, untrusted) else null;
         var calls: ?[]ToolCall = null;
         for (m.tool_calls orelse &.{}, 0..) |tc, j| {
-            const args = try tok.markControlTokens(arena, tc.arguments, untrusted) orelse continue;
+            const args = try markToolArguments(arena, tok, tc.arguments, untrusted);
+            const name = try tok.markControlTokens(arena, tc.name, untrusted);
+            if (args == null and name == null) continue;
             if (calls == null) calls = try arena.dupe(ToolCall, m.tool_calls.?);
-            calls.?[j].arguments = args;
+            if (args) |x| calls.?[j].arguments = x;
+            if (name) |x| calls.?[j].name = x;
         }
         if (content == null and reasoning == null and calls == null) continue;
         if (out == null) out = try arena.dupe(Message, messages);
@@ -419,6 +422,35 @@ fn markUntrustedContent(arena: std.mem.Allocator, tok: *const Tokenizer, message
         if (calls) |c| out.?[i].tool_calls = c;
     }
     return out orelse messages;
+}
+
+/// `markControlTokens` for tool-call arguments. Arguments that are a JSON object reach the template as one, and the
+/// template prints the decoded keys and values, so a scan of the JSON text misses a spelling an escape writes
+/// (`\u003c`, `\/`, or the `\"` a quote in a spelling needs): each string is marked after decoding instead, and only a
+/// string that marking changed is written back, escaped; every other byte stays as it was. Null when nothing changes.
+fn markToolArguments(arena: std.mem.Allocator, tok: *const Tokenizer, args: []const u8, marks: Tokenizer.Marks) !?[]const u8 {
+    if (std.mem.indexOfScalar(u8, args, '\\') == null) return try tok.markControlTokens(arena, args, marks);
+    // `serialize` embeds the arguments as an object exactly when this parses to one; otherwise they stay a string.
+    const parsed = std.json.parseFromSlice(std.json.Value, arena, args, .{}) catch return try tok.markControlTokens(arena, args, marks);
+    defer parsed.deinit();
+    if (parsed.value != .object) return try tok.markControlTokens(arena, args, marks);
+    var out = std.ArrayList(u8).empty;
+    var copied: usize = 0;
+    var pos: usize = 0;
+    while (std.mem.indexOfScalarPos(u8, args, pos, '"')) |start| {
+        var end = start + 1;
+        while (args[end] != '"') end += if (args[end] == '\\') 2 else 1;
+        end += 1;
+        pos = end;
+        const value = try std.json.parseFromSliceLeaky([]const u8, arena, args[start..end], .{});
+        const marked = try tok.markControlTokens(arena, value, marks) orelse continue;
+        try out.appendSlice(arena, args[copied..start]);
+        try json_text.appendJsonString(arena, &out, marked);
+        copied = end;
+    }
+    if (copied == 0) return null;
+    try out.appendSlice(arena, args[copied..]);
+    return out.items;
 }
 
 fn radioTestTokenizer(allocator: std.mem.Allocator) !Tokenizer {
@@ -610,6 +642,143 @@ test "formatChat: an image keeps its place after text that spells a control toke
     const text = try tok.decode(a, ids, false);
     defer a.free(text);
     try std.testing.expectEqualStrings("The <image> tag\nmarks this:\n\n<image>\n\nWhat is it?", text);
+}
+
+/// `text` with every character written as a JSON `\u` escape (a pair above U+FFFF).
+fn jsonEscapeEveryChar(a: std.mem.Allocator, text: []const u8) ![]u8 {
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(a);
+    var it = (try std.unicode.Utf8View.init(text)).iterator();
+    while (it.nextCodepoint()) |cp| {
+        if (cp < 0x10000) {
+            try out.print(a, "\\u{x:0>4}", .{cp});
+        } else {
+            const v = cp - 0x10000;
+            try out.print(a, "\\u{x:0>4}\\u{x:0>4}", .{ 0xD800 + (v >> 10), 0xDC00 + (v & 0x3FF) });
+        }
+    }
+    return out.toOwnedSlice(a);
+}
+
+/// The arguments of the one tool call in a short history, after `markUntrustedContent`.
+fn markedToolArguments(arena: std.mem.Allocator, tok: *const Tokenizer, config: *const ChatConfig, args: []const u8) ![]const u8 {
+    const call = [_]ToolCall{.{ .id = "c1", .name = "read", .arguments = args }};
+    const messages = [_]Message{
+        .{ .role = "user", .content = "Read a.txt." },
+        .{ .role = "assistant", .content = "", .tool_calls = &call },
+    };
+    const out = try markUntrustedContent(arena, tok, &messages, config);
+    return out[1].tool_calls.?[0].arguments;
+}
+
+/// A tokenizer whose `</img>` and `<|"|>` (Gemma 4's string delimiter) are control tokens of `config`'s template.
+fn toolArgumentsTestTokenizer(a: std.mem.Allocator) !Tokenizer {
+    var tok = try radioTestTokenizer(a);
+    errdefer tok.deinit();
+    const quote = try a.dupe(u8, "<|\"|>");
+    try tok.special_tokens.put(quote, 1003);
+    try tok.id_to_token.put(1003, quote);
+    return tok;
+}
+
+test "markUntrustedContent: a control token that JSON escapes spell in tool arguments is marked (key, value, nested, quote)" {
+    // Bar: the template decodes the arguments before it prints them, so a spelling only the decode reveals is
+    // marked as one in the JSON text, and the arguments stay a JSON object.
+    const a = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const ar = arena.allocator();
+    var tok = try toolArgumentsTestTokenizer(a);
+    defer tok.deinit();
+    const config = ChatConfig{ .chat_template = "</img><|\"|>", .bos_token = null, .eos_token = null, .add_bos_token = false, .allocator = a };
+    const tag = "</img>";
+    const esc = try jsonEscapeEveryChar(ar, tag);
+    var q = std.ArrayList(u8).empty;
+    try json_text.appendJsonString(ar, &q, "<|\"|>");
+    const cases = [_]struct { args: []const u8, spelling: []const u8 }{
+        .{ .args = try std.fmt.allocPrint(ar, "{{\"path\":\"{s}\"}}", .{esc}), .spelling = tag },
+        .{ .args = try std.fmt.allocPrint(ar, "{{\"{s}\":1}}", .{esc}), .spelling = tag },
+        .{ .args = try std.fmt.allocPrint(ar, "{{\"o\":{{\"a\":[\"x\",\"{s}\"]}}}}", .{esc}), .spelling = tag },
+        .{ .args = try std.fmt.allocPrint(ar, "{{\"path\":\"{s}\"}}", .{try std.mem.replaceOwned(u8, ar, tag, "/", "\\/")}), .spelling = tag },
+        .{ .args = try std.fmt.allocPrint(ar, "{{\"path\":{s}}}", .{q.items}), .spelling = "<|\"|>" },
+    };
+    for (cases) |c| {
+        const got = try markedToolArguments(ar, &tok, &config, c.args);
+        const marked = try std.mem.concat(ar, u8, &.{ Tokenizer.CONTROL_START, c.spelling, Tokenizer.CONTROL_END });
+        var marked_json = std.ArrayList(u8).empty;
+        try json_text.appendJsonString(ar, &marked_json, marked);
+        const body = marked_json.items[1 .. marked_json.items.len - 1];
+        std.testing.expect(std.mem.indexOf(u8, got, body) != null) catch |err| {
+            std.debug.print("\narguments {s} came out {s}, the spelling unmarked\n", .{ c.args, got });
+            return err;
+        };
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, got, .{});
+        defer parsed.deinit();
+        try std.testing.expect(parsed.value == .object);
+    }
+}
+
+test "markUntrustedContent: tool arguments keep their bytes unless a control token is marked; a decoded escape never makes a new one" {
+    const a = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const ar = arena.allocator();
+    var tok = try toolArgumentsTestTokenizer(a);
+    defer tok.deinit();
+    const config = ChatConfig{ .chat_template = "</img><|\"|>", .bos_token = null, .eos_token = null, .add_bos_token = false, .allocator = a };
+    const esc = try jsonEscapeEveryChar(ar, "</img>");
+    // Nothing to mark: escapes that decode to no control token, an escaped backslash before `u003c` (text, not an
+    // escape), and arguments a template never decodes (not an object, or a non-finite number `serialize` rejects).
+    for ([_][]const u8{
+        "{\"path\":\"\\u00e9 \\/x \\\"q\\\" \\n\"}",
+        "{\"path\":\"\\u005cu003c/img>\"}",
+        "{\"path\":\"\\\\u003c/img>\"}",
+        try std.fmt.allocPrint(ar, "[\"{s}\"]", .{esc}),
+        try std.fmt.allocPrint(ar, "{{\"n\":Infinity,\"path\":\"{s}\"}}", .{esc}),
+    }) |args| {
+        const got = try markedToolArguments(ar, &tok, &config, args);
+        std.testing.expectEqualStrings(args, got) catch |err| {
+            std.debug.print("\narguments {s} were rewritten\n", .{args});
+            return err;
+        };
+    }
+    // Marked next to escapes: each string still decodes to what it said, with only the spelling marked.
+    for ([_]struct { args: []const u8, value: []const u8 }{
+        .{ .args = "{\"path\":\"\\u005cu003c/img> </img>\"}", .value = "\\u003c/img> " ++ Tokenizer.CONTROL_START ++ "</img>" ++ Tokenizer.CONTROL_END },
+        .{ .args = "{\"path\":\"\\u0022 </img>\"}", .value = "\" " ++ Tokenizer.CONTROL_START ++ "</img>" ++ Tokenizer.CONTROL_END },
+    }) |c| {
+        const got = try markedToolArguments(ar, &tok, &config, c.args);
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, got, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings(c.value, parsed.value.object.get("path").?.string);
+    }
+}
+
+test "markUntrustedContent: a control token spelled in a tool call name is marked; a plain name keeps its bytes" {
+    // Bar: templates print a tool call's name as it is, so a spelling there is quoted text, like the arguments.
+    const a = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const ar = arena.allocator();
+    var tok = try toolArgumentsTestTokenizer(a);
+    defer tok.deinit();
+    const config = ChatConfig{ .chat_template = "</img><|\"|>", .bos_token = null, .eos_token = null, .add_bos_token = false, .allocator = a };
+    const calls = [_]ToolCall{
+        .{ .id = "c1", .name = "read</img>", .arguments = "{}" },
+        .{ .id = "c2", .name = "read_file", .arguments = "{}" },
+    };
+    const messages = [_]Message{
+        .{ .role = "user", .content = "Read a.txt." },
+        .{ .role = "assistant", .content = "", .tool_calls = &calls },
+    };
+    const out = try markUntrustedContent(ar, &tok, &messages, &config);
+    const got = out[1].tool_calls.?;
+    try std.testing.expectEqualStrings("read" ++ Tokenizer.CONTROL_START ++ "</img>" ++ Tokenizer.CONTROL_END, got[0].name);
+    try std.testing.expectEqualStrings("{}", got[0].arguments);
+    try std.testing.expectEqualStrings("read_file", got[1].name);
+    // Nothing to mark: the history comes back as it was given.
+    const plain = [_]Message{ messages[0], .{ .role = "assistant", .content = "", .tool_calls = calls[1..] } };
+    try std.testing.expectEqual(@intFromPtr(&plain), @intFromPtr((try markUntrustedContent(ar, &tok, &plain, &config)).ptr));
 }
 
 test "loadChatConfig: a pack whose HF tokenizer sits in tokenizer-compat/ reads its config and template there" {
