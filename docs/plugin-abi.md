@@ -560,6 +560,8 @@ Valid during `load` only: the model keeps none of its pointers.
 | `stream_kind` | `StreamKind` | `.gpu` | The kind of `stream` (`StreamKind`): the host states it from the stream it hands this load, so a load never guesses its device from the process. Read through `streamKind`. |
 | `dist` | `?*const DistOps` | `null` | Tensor-parallel collectives for a `ModelTable.dist` plugin loaded on a `--dist tensor` group; null otherwise. Read through `distOps()` so older hosts that predate this field read null. |
 | `memory_bound` | `bool` | `false` | The pack as it lies on disk leaves the served context bound by memory, under what the model is configured for: a load that can trade speed for resident bytes should. Read through `memoryBound()`. |
+| `head_ctx` | `?*anyopaque` | `null` | The host can decline an optional head file before the plugin reads its weights. Relative to the pack root. |
+| `admit_head` | `?*const fn (ctx: ?*anyopaque, rel: Str) callconv(.c) bool` | `null` |  |
 
 ### `StreamKind` (enum(u8))
 
@@ -2013,6 +2015,27 @@ What the host shows while it waits on an engine, reported as deltas from any of 
 | `keep` | `bool` | `true` | false: do not retain this request's state (the host sets it after a tool-call reply) |
 | `cold` | `bool` | `false` | true: read no kept state (the exactness contracts' cold reference) |
 
+### `ProgressUpdate` (extern struct)
+
+Absolute counts including cached tokens. The update is borrowed for one callback.
+
+| Field | Type | Default | |
+|---|---|---|---|
+| `size` | `u32` | `@sizeOf(ProgressUpdate)` |  |
+| `processed` | `u64` | `0` |  |
+| `total` | `u64` | `0` |  |
+| `cached` | `u64` | `0` |  |
+| `elapsed_micros` | `u64` | `0` |  |
+
+### `ProgressSink` (extern struct)
+
+An accepted request's progress callbacks must return before its finished event. A refusal emits no callbacks. The host owns ctx until finished, including during cancellation.
+
+| Field | Type | Default | |
+|---|---|---|---|
+| `ctx` | `?*anyopaque` | `null` |  |
+| `event` | `?*const fn (ctx: ?*anyopaque, update: *const ProgressUpdate) callconv(.c) void` | `null` |  |
+
 ### `Request` (extern struct)
 
 Valid only during `submit`: the engine copies what it keeps.
@@ -2035,6 +2058,7 @@ Valid only during `submit`: the engine copies what it keeps.
 | `no_drafts` | `bool` | `false` | no speculative round of any kind: the plain reference of the exactness contracts |
 | `prompt_logprobs` | `bool` | `false` | Caps.prompt_logprobs |
 | `salt` | `u64` | `0` | kept state is never shared across salts (X-Cache-Group, adapter, GLP, ablation) |
+| `progress` | `ProgressSink` | `.{}` | Optional per-request prefill progress; absent on older request layouts. |
 
 ### `Logprob` (extern struct)
 

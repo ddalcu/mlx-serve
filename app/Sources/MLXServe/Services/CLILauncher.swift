@@ -252,6 +252,11 @@ final class CLILauncher: ObservableObject {
         return dir
     }
 
+    /// A saved project may have moved. Never start the CLI in the shell's fallback directory.
+    nonisolated static func workspaceCommand(_ path: String) -> String {
+        "cd \(CLIInstaller.shellQuote(path)) || exit 1"
+    }
+
     /// Write a shell script that sets the right env vars / config for the given
     /// CLI and return the command an embedded terminal spawns to run it: a
     /// login+interactive zsh (rc files are where PATH lives — the same shell
@@ -261,7 +266,7 @@ final class CLILauncher: ObservableObject {
     static func launchCommand(_ cli: LauncherCLI, baseURL: String, servedModelId: String,
                               budget: AgentBudget.Budget, entries: [AgentModelEntry],
                               workingDirectory: String?, resume: Bool = false) -> (executable: String, args: [String]) {
-        let cdLine = workingDirectory.map { "cd '\($0)'" } ?? ""
+        let cdLine = workingDirectory.map(workspaceCommand) ?? ""
         var script = cli.scriptBody(baseURL, servedModelId, cdLine, budget, entries)
         // Config files before launch: the budget travels with them —
         // neither CLI reads `/v1/models` on its own, so the numbers baked

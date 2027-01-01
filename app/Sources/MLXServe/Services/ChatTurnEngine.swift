@@ -1007,7 +1007,9 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
         }
 
         let api = APIClient()
-        let workDir = config.workingDirectory
+        // Project membership takes precedence over an agent's own working folder.
+        let group = appState.chatSessions.first { $0.id == sessionId }?.groupId
+        let workDir = appState.sidebarGroups.root(of: group) ?? config.workingDirectory
         // Under the App Sandbox a user-picked working folder outside the
         // container is unreachable after a relaunch until its security-scoped
         // bookmark is resolved. This is the single seam every agent turn passes
@@ -1026,7 +1028,7 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
             if config.mcpMode {
                 // Inherit the chat's working directory so filesystem/shell MCP servers anchor at the
                 // same dir the agent's built-in tools use. Per-entry `cwd` in mcp.json still wins.
-                self.mcpManager.defaultCwd = config.workingDirectory
+                self.mcpManager.defaultCwd = workDir
                 await self.mcpManager.startEnabled()
                 // Stopped while servers started: end the turn without a word.
                 if Task.isCancelled {

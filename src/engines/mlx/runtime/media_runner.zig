@@ -280,7 +280,7 @@ fn runGenRequestsIn(sch: *Scheduler, reqs: []*GenRequest, decode_only: bool) voi
     const gen_mem_limit = genMemoryLimit(mlx.cudaAvailable(), sch.gen_reserve_bytes);
     var mem_limit: pool.Limit = .{};
     if (gen_mem_limit) |est| {
-        releaseSetsFor(sch, req.model, est, preflight.loadAvail(sch.io));
+        releaseSetsFor(sch, req.model, est, preflight.loadAvail(sch.registry));
         const room = jobRoom(sch, req.model, est, pool.Limit.now());
         mem_limit = .setWithin(@intCast(room.limit()), @intCast(room.cap()));
     }

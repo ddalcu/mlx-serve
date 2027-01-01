@@ -21,11 +21,48 @@ final class ModelPaletteTests: XCTestCase {
         var info = ModelInfo(name: id, quantBits: 4, layers: 1, hiddenSize: 1,
                              vocabSize: 1, contextLength: 4096, modelMaxTokens: 4096)
         info.lanPeer = peer
+        info.loaded = false
         info.capabilities = ["chat"]
         return info
     }
 
     // MARK: - What it offers
+
+    func testLoadedChatModelsLeadUntilUnloaded() {
+        let body = #"{"data":[{"id":"cold","loaded":false},{"id":"org/hot","loaded":true,"capabilities":["chat","vision"]},{"id":"media","loaded":true,"capabilities":["image"]}]}"#
+        let served = APIClient.parseModelsBody(Data(body.utf8)).models
+        let library = [local("cold"), local("media"), local("org/hot", path: "/snapshot", source: .lmStudio)]
+        var peer = lan("remote@studio", peer: "studio")
+        peer.loaded = true
+        let rows = ModelPalette.rows(local: library, lan: [peer], served: served)
+        XCTAssertEqual(rows.map(\.tag), ["/snapshot", "lan:remote@studio", "/models/cold", "/models/media"])
+        XCTAssertEqual(rows.map(\.section), ["Currently Loaded", "Currently Loaded",
+                                            LocalModelSource.mlxServe.sectionTitle, LocalModelSource.mlxServe.sectionTitle])
+        XCTAssertEqual(rows.map(\.isLoaded), [true, true, false, false])
+        let stopped = ModelPalette.rows(local: library, lan: [])
+        XCTAssertEqual(stopped.map(\.tag), library.map(\.path))
+        XCTAssertFalse(stopped.contains(where: \.isLoaded))
+    }
+
+    func testGGUFStemIdentifiesOnlyTheLoadedQuant() {
+        let body = #"{"data":[{"id":"Next-IQ3_S-00001-of-00002","loaded":true}]}"#
+        let served = APIClient.parseModelsBody(Data(body.utf8)).models
+        let cold = local("org/Next", path: "/models/org/Next/Next-Q4.gguf")
+        let hot = local("org/Next", path: "/models/org/Next/IQ3_S/Next-IQ3_S-00001-of-00002.gguf")
+        let rows = ModelPalette.rows(local: [cold, hot], lan: [], served: served)
+        XCTAssertEqual(rows.filter(\.isLoaded).map(\.tag), [hot.path])
+        let repo = APIClient.parseModelInfo(["id": "org/Next", "loaded": true])
+        let shared = ModelPalette.rows(local: [cold, hot], lan: [], served: [repo], selectedPath: hot.path)
+        XCTAssertEqual(shared.filter(\.isLoaded).map(\.tag), [hot.path])
+    }
+
+    func testProviderAvailabilityDoesNotImplyResidency() {
+        var provider = lan("shared", peer: "cloud")
+        provider.provider = "cloud"
+        provider.loaded = true
+        let rows = ModelPalette.rows(local: [local("shared")], lan: [provider], served: [provider])
+        XCTAssertEqual(rows.map(\.section), [LocalModelSource.mlxServe.sectionTitle, ModelPalette.providersSection])
+    }
 
     /// Same filter as the composer's pill (`isChatPickable`): a drafter, a
     /// media checkpoint or an embeddings encoder in this list is a row that
