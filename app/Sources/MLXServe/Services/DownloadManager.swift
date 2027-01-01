@@ -1552,12 +1552,30 @@ class DownloadManager: ObservableObject {
         roots.contains { componentReady(comp, modelsRoot: $0) }
     }
 
+    /// The complete copy a pack is LOADED from, in the first root that has one.
+    /// `ServerManager.resolveModelDir` takes the first root holding the repo at all, so an
+    /// unfinished folder there shadows the complete copy `componentReady` already reported
+    /// in a later root, and the load is handed a husk readiness said was ready.
+    nonisolated static func readyComponentDir(_ comp: MediaComponent, roots: [String]) -> String? {
+        for root in roots {
+            guard let dir = existingModelDir(rootDir: root, repoId: comp.repo),
+                  componentReady(comp, dir: dir) else { continue }
+            return dir
+        }
+        return nil
+    }
+
     /// A component is ready when its model dir resolves, ALL `readyMarkers`
     /// exist (file or dir), AND at least one `.safetensors` is present — so a
     /// config-only partial download isn't mistaken for ready. `nonisolated` +
     /// static so it's unit-testable against a temp dir.
     nonisolated static func componentReady(_ comp: MediaComponent, modelsRoot: String) -> Bool {
         guard let dir = existingModelDir(rootDir: modelsRoot, repoId: comp.repo) else { return false }
+        return componentReady(comp, dir: dir)
+    }
+
+    /// The marker check, against a folder already resolved.
+    nonisolated static func componentReady(_ comp: MediaComponent, dir: String) -> Bool {
         let fm = FileManager.default
         for marker in comp.readyMarkers {
             if fm.fileExists(atPath: (dir as NSString).appendingPathComponent(marker)) { continue }

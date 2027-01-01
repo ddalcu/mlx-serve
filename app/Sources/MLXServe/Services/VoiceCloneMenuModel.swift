@@ -135,6 +135,17 @@ enum VoiceCloneMenuModel {
         }
     }
 
+    /// The folder a voice pack is LOADED from: the complete copy `bundleOnDisk` calls ready, in the
+    /// first root that has one. `ServerManager.resolveModelDir` takes the first root holding the
+    /// repo, so a config-only folder there would shadow that copy and the load would be handed a
+    /// husk — the notice gone, the Mac's voice speaking anyway.
+    nonisolated static func packDir(_ preset: AudioModelPreset,
+                                    roots: [String] = ModelRoots.readRoots()) -> String? {
+        guard let comp = preset.bundle.components.first else { return nil }
+        return DownloadManager.readyComponentDir(comp, roots: roots)
+            ?? ServerManager.resolveModelDir(repo: preset.repo, roots: roots)
+    }
+
     /// Which cloning model the voice path will ACTUALLY load: the Audio pane's
     /// configured preset when it's on disk, else any other cloning-capable one
     /// that is. nil when none are downloaded.

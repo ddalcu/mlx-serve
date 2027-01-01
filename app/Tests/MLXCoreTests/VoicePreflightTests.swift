@@ -64,6 +64,37 @@ final class VoicePreflightTests: XCTestCase {
         XCTAssertFalse(try ready("voice_design"))
     }
 
+    /// A finished Kokoro in a later root and a config-only folder of it in the first: the notice is
+    /// rightly gone, so the synthesizer must load the finished copy — resolving the first folder
+    /// that has the repo handed it the husk, and every sentence fell back to the Mac's voice.
+    func testTheVoiceNoticeAndTheSynthesizerNameTheSameCompleteFolder() throws {
+        let fm = FileManager.default
+        let base = fm.temporaryDirectory.appendingPathComponent("VoicePack-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: base) }
+        let preset = AudioModelPreset.kokoro82M
+        func pack(_ root: URL) -> URL {
+            root.appendingPathComponent(preset.repo)
+        }
+        let first = base.appendingPathComponent("first")
+        let second = base.appendingPathComponent("second")
+        let husk = pack(first)
+        let complete = pack(second)
+        try fm.createDirectory(at: husk, withIntermediateDirectories: true)
+        try fm.createDirectory(at: complete.appendingPathComponent("g2p"), withIntermediateDirectories: true)
+        let cfg = Data(#"{"model_type":"kokoro"}"#.utf8)
+        for dir in [husk, complete] { try cfg.write(to: dir.appendingPathComponent("config.json")) }
+        for marker in ["model.safetensors", "voices.safetensors"] {
+            try Data([0]).write(to: complete.appendingPathComponent(marker))
+        }
+        let roots = [first.path, second.path]
+
+        let ready = DownloadManager.componentReady(preset.bundle.components[0], roots: roots)
+        XCTAssertTrue(ready, "the complete copy in the second root is what the download bar reports")
+        XCTAssertNil(VoicePreflight.missingVoice(.kokoro(voice: "af_heart"), cloneModel: preset) { _ in ready })
+        XCTAssertEqual(VoiceCloneMenuModel.packDir(preset, roots: roots), complete.path,
+                       "the notice is gone, so playback must load the complete copy too")
+    }
+
     func testTheCloneDownloadOfferedIsNeverAPackAlreadyOnThisMac() {
         let onDisk = AudioModelPreset.qwen3TTS06B8bit.asCustom(id: "local/custom-voice")
         func offered(_ model: AudioModelPreset) -> MediaBundle? {
