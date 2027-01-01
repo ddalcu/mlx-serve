@@ -118,6 +118,20 @@ final class TaskSchedulerHelpersTests: XCTestCase {
         XCTAssertEqual(TaskScheduler.outcome(of: [goal, looped]).status, .completed)
     }
 
+    func testRunEndingOnABlankReplyFails() {
+        for content in ["", "  \n", "<pad><pad>"] {
+            let outcome = TaskScheduler.outcome(of: [goal, ChatMessage(role: .assistant, content: content)])
+            XCTAssertEqual(outcome.status, .failed, content)
+            XCTAssertEqual(outcome.summary, "Run ended before the model answered.", content)
+        }
+    }
+
+    func testRunEndingOnGeneratedMediaCompletes() {
+        var picture = ChatMessage(role: .assistant, content: "")
+        picture.media = [ChatMediaRef(kind: .image, path: "/tmp/a.png", prompt: "a cat")]
+        XCTAssertEqual(TaskScheduler.outcome(of: [goal, toolResult("[image generated]"), picture]).status, .completed)
+    }
+
     func testRunEndingOnAToolResultFails() {
         let outcome = TaskScheduler.outcome(of: [goal, toolResult("file contents")])
         XCTAssertEqual(outcome.status, .failed)

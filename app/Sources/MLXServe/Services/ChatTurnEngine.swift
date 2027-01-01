@@ -1461,24 +1461,15 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
                     lastContent.contains("<tool_call|>") ||
                     lastContent.contains("<tool name=") ||
                     lastContent.contains("<function=")
-                if looksLikeGhostToolCall {
-                    if retry.allowGhostRetry() {
-                        if let sIdx = appState.chatSessions.firstIndex(where: { $0.id == sessionId }),
-                           !appState.chatSessions[sIdx].messages.isEmpty {
-                            let mIdx = appState.chatSessions[sIdx].messages.count - 1
-                            appState.chatSessions[sIdx].messages[mIdx].failedRetry = true
-                        }
-                        let nudge = ChatMessage(role: .user, content: "[System: your last response contained a malformed tool-call tag. If you meant to call a tool, call it with proper JSON. If the task is complete, respond with a short plain-text summary of what you did — no tool tags, no JSON — just a sentence or two for the user.]")
-                        appState.appendMessage(to: sessionId, message: nudge)
-                        continue
-                    }
-                    // No visible row: a real answer can quote these tags.
-                    if Self.holdsCallShapedToolTag(lastContent),
-                       let sIdx = appState.chatSessions.firstIndex(where: { $0.id == sessionId }),
+                if looksLikeGhostToolCall && retry.allowGhostRetry() {
+                    if let sIdx = appState.chatSessions.firstIndex(where: { $0.id == sessionId }),
                        !appState.chatSessions[sIdx].messages.isEmpty {
                         let mIdx = appState.chatSessions[sIdx].messages.count - 1
-                        appState.chatSessions[sIdx].messages[mIdx].unparsedToolCall = true
+                        appState.chatSessions[sIdx].messages[mIdx].failedRetry = true
                     }
+                    let nudge = ChatMessage(role: .user, content: "[System: your last response contained a malformed tool-call tag. If you meant to call a tool, call it with proper JSON. If the task is complete, respond with a short plain-text summary of what you did — no tool tags, no JSON — just a sentence or two for the user.]")
+                    appState.appendMessage(to: sessionId, message: nudge)
+                    continue
                 }
                 // Terminal exit: a final answer with no more tool calls. If it
                 // was cut off by the cap, surface the truncation notice exactly
@@ -1978,33 +1969,6 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
             || openNoClose("<tool_call>", "</tool_call>")
             || openNoClose("<tool_calls>", "</tool_calls>")
             || openNoClose("<|tool_call>", "<tool_call|>")
-    }
-
-    /// Whether a tool tag is shaped like a call rather than named by a sentence,
-    /// after `namedInSentence` and the `<function=` rule in the server's
-    /// markup_trim.zig. Stricter here: a tag in code is a quote, and an unknown
-    /// shape is not a call.
-    nonisolated static func holdsCallShapedToolTag(_ text: String) -> Bool {
-        func holds(_ tag: String, _ isCall: (Substring) -> Bool) -> Bool {
-            var from = text.startIndex
-            while let found = text.range(of: tag, range: from..<text.endIndex) {
-                let inCode = text[..<found.lowerBound].filter { $0 == "`" }.count % 2 == 1
-                if !inCode, isCall(text[found.upperBound...]) { return true }
-                from = found.upperBound
-            }
-            return false
-        }
-        for tag in ["<tool_call>", "<tool_calls>", "<|tool_call>"] where holds(tag, { after in
-            let rest = after.drop { $0 == " " || $0 == "\t" }
-            guard let first = rest.first else { return true }
-            if first.isNewline || "{[<".contains(first) { return true }
-            return rest.startIndex == after.startIndex && (first.isASCII && first.isLetter || first == "_")
-        }) {
-            return true
-        }
-        if ["<tool_call ", "<tool_calls "].contains(where: { holds($0) { $0.hasPrefix("name=") } }) { return true }
-        return (text.contains("<parameter=") || text.contains("</function>"))
-            && holds("<function=") { $0.first != ">" }
     }
 
     /// `tools` is the agent's resolved allow-list (empty = the loop's own tools

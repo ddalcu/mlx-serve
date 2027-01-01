@@ -478,15 +478,17 @@ final class TaskScheduler: ObservableObject {
         if let message = last.errorNotice?.message ?? last.serverError {
             return (.failed, String(message.prefix(280)))
         }
-        if last.unparsedToolCall == true {
-            return (.failed, L10n.text("The model ended on a tool call that could not be run."))
-        }
         if last.truncationNotice?.cause == .repetitionLoop {
             return (.failed, L10n.text("Stopped because the model kept repeating itself."))
         }
         if last.toolCallId != nil { return (.failed, L10n.text("Run ended before the model answered.")) }
         if last.role == .assistant, ChatTurnEngine.giveUpTexts.contains(last.content) {
             return (.failed, String(last.content.prefix(280)))
+        }
+        if last.role == .assistant, last.media?.isEmpty != false,
+           last.content.replacingOccurrences(of: "<pad>", with: "")
+               .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return (.failed, L10n.text("Run ended before the model answered."))
         }
         return (.completed, lastAssistantText(messages))
     }

@@ -104,47 +104,14 @@ final class StreamErrorFrameTests: XCTestCase {
         }
     }
 
-    func testABrokenToolCallAfterItsRetryFailsTheTaskAndAddsNoRow() async throws {
+    func testAPlainTurnThatOnlyThoughtFailsTheTask() async throws {
         _ = NSApplication.shared
-        let markup = "<tool_call>broken"
-        let listener = try await Self.serve(Self.frame(content: markup) + "\n\ndata: [DONE]\n\n")
+        let thinking = "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"hmm\"},\"finish_reason\":\"length\"}]}"
+        let listener = try await Self.serve(thinking + "\n\ndata: [DONE]\n\n")
         defer { listener.cancel() }
-        let messages = try await turn(listener, tools: true)
-        XCTAssertEqual(messages.filter { $0.role == .assistant }.map(\.content), [markup, markup])
-        XCTAssertEqual(messages.last?.content, markup)
+        let messages = try await turn(listener, tools: false)
+        XCTAssertEqual(messages.map(\.content), ["go", ""])
         XCTAssertEqual(TaskScheduler.outcome(of: messages).status, .failed)
-    }
-
-    func testAnAnswerThatOnlyNamesAToolTagCompletes() async throws {
-        _ = NSApplication.shared
-        for answer in ["Each call is wrapped in `<tool_call>` tags.",
-                       "It opens with **<tool_call>** and closes after the arguments.",
-                       "The raw <tool_call> tag leaks sometimes.",
-                       "A call opens with <tool_call>.",
-                       "Example:\n```\n<tool_call>\n{\"name\": \"shell\"}\n</tool_call>\n```",
-                       "Write <function=NAME> first, then the arguments."] {
-            let messages = try await turn(replying: answer)
-            XCTAssertEqual(messages.last?.content, answer)
-            XCTAssertEqual(TaskScheduler.outcome(of: messages).status, .completed, answer)
-        }
-    }
-
-    func testACallShapedTagStillFails() async throws {
-        _ = NSApplication.shared
-        for reply in ["<tool_call>\n{\"name\": \"shell\", \"arguments\":",
-                      "Let me look.\n<|tool_call>call:shell{command:",
-                      "<function=shell>\n<parameter=command>\nls"  + "\n</function>"] {
-            let messages = try await turn(replying: reply)
-            XCTAssertEqual(TaskScheduler.outcome(of: messages).status, .failed, reply)
-        }
-    }
-
-    /// An agent turn whose every reply is `text`.
-    private func turn(replying text: String) async throws -> [ChatMessage] {
-        let chunk = try JSONSerialization.data(withJSONObject: ["choices": [["delta": ["content": text]]]])
-        let listener = try await Self.serve("data: " + String(decoding: chunk, as: UTF8.self) + "\n\ndata: [DONE]\n\n")
-        defer { listener.cancel() }
-        return try await turn(listener, tools: true)
     }
 
     /// One turn against the stub, returned as a saved transcript would read back.

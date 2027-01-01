@@ -3126,5 +3126,4 @@
 "DeepSeek's newest frontier model exactly as released, with nothing squeezed: the best answers this app can give. About 290 GB stays in memory and the download is 512 GB, so it wants a Mac with 512 GB of memory and a fast internal SSD." = "DeepSeek 最新的前沿模型，按发布原样提供，未做任何压缩：这是本应用能给出的最佳回答。约 290 GB 常驻内存，下载 512 GB，需要 512 GB 内存和高速内置 SSD 的 Mac。";
 "Stopped because the model kept repeating itself." = "模型不断重复内容，已停止。";
 "Run ended before the model answered." = "模型回答之前，运行就结束了。";
-"The model ended on a tool call that could not be run." = "模型最后给出的工具调用无法执行。";
 "The connection closed before the reply finished." = "回复尚未完成，连接已关闭。";
