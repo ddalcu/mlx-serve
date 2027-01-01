@@ -1039,7 +1039,7 @@ class APIClient {
         }
 
         // Fallback: emit tool calls if stream ended without finish_reason
-        if !loopCut && hasToolCalls && !pendingToolCalls.isEmpty && !emittedToolCalls {
+        if !loopCut && !brokeOff && hasToolCalls && !pendingToolCalls.isEmpty && !emittedToolCalls {
             Self.appendToolLog("FALLBACK_EMIT: no finish_reason, pending=\(pendingToolCalls.count)")
             var calls: [ToolCall] = []
             for (_, tc) in pendingToolCalls.sorted(by: { $0.key < $1.key }) {
@@ -1057,7 +1057,7 @@ class APIClient {
         // Last-resort: server emitted no tool_calls deltas at all but the
         // assistant content contains <tool_call>...</tool_call> blocks (older
         // server binary / unrecognized format). Recover them from content.
-        if !loopCut && !emittedToolCalls && contentAccumulator.contains("<tool_call>") {
+        if !loopCut && !brokeOff && !emittedToolCalls && contentAccumulator.contains("<tool_call>") {
             let recovered = Self.extractToolCallsFromContent(contentAccumulator)
             if !recovered.isEmpty {
                 Self.appendToolLog("CONTENT_SCAN_RECOVER: count=\(recovered.count)")

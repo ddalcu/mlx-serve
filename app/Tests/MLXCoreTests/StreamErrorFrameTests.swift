@@ -30,19 +30,20 @@ final class StreamErrorFrameTests: XCTestCase {
         XCTAssertTrue(done)
     }
 
-    private func parse(_ lines: [String]) async throws -> (text: String, errors: Int) {
+    private func parse(_ lines: [String]) async throws -> (text: String, errors: Int, calls: Int) {
         let input = AsyncStream<String> { continuation in
             for line in lines { continuation.yield(line) }
             continuation.finish()
         }
         let output = AsyncThrowingStream<SSEEvent, Error>.makeStream()
         try await APIClient.consumeChatLines(input, continuation: output.continuation)
-        var text = "", errors = 0
+        var text = "", errors = 0, calls = 0
         for try await event in output.stream {
             if case .content(let delta) = event { text += delta }
             if case .serverError = event { errors += 1 }
+            if case .toolCalls = event { calls += 1 }
         }
-        return (text, errors)
+        return (text, errors, calls)
     }
 
     func testAStreamThatJustStopsIsMarkedWithoutAddingText() async throws {
@@ -66,6 +67,16 @@ final class StreamErrorFrameTests: XCTestCase {
             let cut = try await parse([Self.frame(content: "half"), end, "data: [DONE]"])
             XCTAssertEqual(cut.text, "half", reason)
             XCTAssertEqual(cut.errors, 1, reason)
+        }
+    }
+
+    func testAToolDeltaFollowedByAnAbortIsAnErrorWithNoCalls() async throws {
+        let call = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"a\",\"function\":{\"name\":\"shell\",\"arguments\":\"{}\"}}]}}]}"
+        for reason in ["abort", "error"] {
+            let end = "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"\(reason)\"}]}"
+            let parsed = try await parse([call, end, "data: [DONE]"])
+            XCTAssertEqual(parsed.errors, 1, reason)
+            XCTAssertEqual(parsed.calls, 0, reason)
         }
     }
 
@@ -144,7 +155,9 @@ final class StreamErrorFrameTests: XCTestCase {
 
     /// Answers chat requests with `events`; anything else is a 404.
     private static func serve(_ events: String) async throws -> NWListener {
-        let listener = try NWListener(using: .tcp, on: .any)
+        let params = NWParameters.tcp
+        params.requiredLocalEndpoint = NWEndpoint.hostPort(host: "127.0.0.1", port: .any)
+        let listener = try NWListener(using: params)
         listener.newConnectionHandler = { connection in
             connection.start(queue: .global())
             connection.receive(minimumIncompleteLength: 1, maximumLength: 1 << 20) { data, _, _, _ in
@@ -155,9 +168,19 @@ final class StreamErrorFrameTests: XCTestCase {
                                 completion: .contentProcessed { _ in connection.cancel() })
             }
         }
-        await withCheckedContinuation { (ready: CheckedContinuation<Void, Never>) in
+        try await withCheckedThrowingContinuation { (ready: CheckedContinuation<Void, Error>) in
             listener.stateUpdateHandler = { [weak listener] state in
-                if case .ready = state { listener?.stateUpdateHandler = nil; ready.resume() }
+                switch state {
+                case .ready:
+                    listener?.stateUpdateHandler = nil
+                    ready.resume()
+                case .failed(let error):
+                    listener?.stateUpdateHandler = nil
+                    listener?.cancel()
+                    ready.resume(throwing: error)
+                default:
+                    break
+                }
             }
             listener.start(queue: .global())
         }
