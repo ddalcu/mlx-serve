@@ -88,12 +88,62 @@ final class VoiceOverLabelTests: XCTestCase {
 
     func testOnlyTheChatOnScreenIsAnnounced() {
         let reply = ChatMessage(role: .assistant, content: "Done.")
-        XCTAssertEqual(ChatTurnEngine.turnAnnouncement(last: reply, onScreen: true, voiceActive: false), "Reply ready")
-        XCTAssertNil(ChatTurnEngine.turnAnnouncement(last: reply, onScreen: false, voiceActive: false))
-        XCTAssertNil(ChatTurnEngine.turnAnnouncement(last: reply, onScreen: true, voiceActive: true))
+        XCTAssertEqual(ChatTurnEngine.turnAnnouncement(last: reply, onScreen: true, voiceReads: false), "Reply ready")
+        XCTAssertNil(ChatTurnEngine.turnAnnouncement(last: reply, onScreen: false, voiceReads: false))
+        XCTAssertNil(ChatTurnEngine.turnAnnouncement(last: reply, onScreen: true, voiceReads: true))
+        let id = UUID()
+        XCTAssertTrue(ChatTurnEngine.isOnScreen(id, active: id, page: .conversation))
+        XCTAssertFalse(ChatTurnEngine.isOnScreen(id, active: UUID(), page: .conversation))
+        XCTAssertFalse(ChatTurnEngine.isOnScreen(id, active: id, page: .models(.discover)))
+    }
+
+    func testAFailureIsAnnouncedEvenWhileVoiceSpeaks() {
         var failed = ChatMessage(role: .assistant, content: "")
         failed.errorNotice = ChatErrorNotice.from(URLError(.timedOut))
-        XCTAssertTrue(ChatTurnEngine.turnAnnouncement(last: failed, onScreen: true, voiceActive: false)?
+        XCTAssertTrue(ChatTurnEngine.turnAnnouncement(last: failed, onScreen: true, voiceReads: true)?
             .contains(failed.errorNotice!.headline) == true)
+    }
+
+    func testAGiveUpIsAnnouncedInItsOwnWords() {
+        let gaveUp = ChatMessage.gaveUp("(Agent stopped after 150 tool call rounds)")
+        XCTAssertEqual(ChatTurnEngine.turnAnnouncement(last: gaveUp, onScreen: true, voiceReads: false),
+                       "(Agent stopped after 150 tool call rounds)")
+        XCTAssertNil(ChatTurnEngine.turnAnnouncement(last: gaveUp, onScreen: true, voiceReads: true))
+    }
+
+    func testAMessageIsSpokenWithoutItsMarkdown() {
+        let reply = ChatMessage(role: .assistant, content: "## Done\n\nSee **this** [page](https://example.com).")
+        XCTAssertEqual(MessageBubble.spokenLabel(reply), "Assistant: Done\nSee this page.")
+    }
+
+    private func parameterRow(_ field: GenerationField, _ value: GenerationDefaults.Value) throws -> [NSObject] {
+        try elements(GenerationParameterRow(field: field, mode: .enabled, value: value, hasInheritedValue: false,
+                                            inheritance: "Inherit", allowsForce: true,
+                                            setMode: { _ in }, setValue: { _ in }).frame(width: 560))
+    }
+
+    func testAParameterPickerTakesItsRowsTitle() throws {
+        for field in [GenerationField.thinking, .effort] {
+            let tree = try parameterRow(field, field.defaultValue)
+            let picker = try XCTUnwrap(tree.first { role($0) == "AXPopUpButton" }, "\(tree.map(role))")
+            XCTAssertEqual(label(picker), field.title)
+        }
+    }
+
+    func testASliderReadsTheNumberItStandsFor() throws {
+        let tree = try parameterRow(.maxTokens, .number(4096))
+        let slider = try XCTUnwrap(tree.first { role($0) == "AXSlider" }, "\(tree.map(role))")
+        XCTAssertEqual(read(slider, "accessibilityValueDescription") as? String
+                       ?? (read(slider, "accessibilityValue") as? NSObject)?.description, "4096")
+    }
+
+    func testALockedPlaylistRowIsNotAButton() throws {
+        for locked in [false, true] {
+            let tree = try elements(MlxAmpPlaylist(width: 550, height: 250, paths: ["/nowhere/Song.wav"], current: nil,
+                                                   locked: locked, onPlay: { _ in }, onStop: {}))
+            let row = try XCTUnwrap(tree.first { label($0).contains("Song") || (read($0, "accessibilityValue") as? String)?.contains("Song") == true },
+                                    "\(tree.map { (role($0), label($0)) })")
+            XCTAssertEqual(role(row) == "AXButton", !locked, role(row))
+        }
     }
 }

@@ -4571,7 +4571,8 @@ struct MessageBubble: View {
     /// Who said it, and what once it is finished: a streaming reply would be re-read per token.
     static func spokenLabel(_ message: ChatMessage) -> String {
         let who = L10n.text(message.role == .user ? "You" : "Assistant")
-        return message.isStreaming || message.content.isEmpty ? who : "\(who): \(message.content)"
+        let text = message.isStreaming ? "" : SpeechSanitizer.spokenText(from: message.content)
+        return text.isEmpty ? who : "\(who): \(text)"
     }
 
     private var isThinkingNow: Bool {

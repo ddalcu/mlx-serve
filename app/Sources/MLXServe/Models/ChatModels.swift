@@ -383,6 +383,14 @@ struct ChatMessage: Identifiable, Codable, Equatable {
     var activeRevision: Int = 0
     var isLegacyFailure: Bool { role == .assistant && content.contains("couldn't generate a response") }
 
+    /// Marks the agent loop's give-up replies, so the turn's end announces their words. Not saved.
+    var isGiveUp = false
+    static func gaveUp(_ text: String) -> ChatMessage {
+        var message = ChatMessage(role: .assistant, content: text)
+        message.isGiveUp = true
+        return message
+    }
+
     enum Role: String, Codable {
         case system, user, assistant
     }

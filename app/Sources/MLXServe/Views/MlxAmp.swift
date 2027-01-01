@@ -793,11 +793,16 @@ struct MlxAmpPlaylist: View {
     private func row(_ path: String, number: Int) -> some View {
         let playing = current == path
         let scale = MlxAmpStyle.scale
+        let title = Text(verbatim: "\(number). \(URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent)")
+            .lineLimit(1).truncationMode(.middle)
         return HStack(spacing: 4 * scale) {
-            Text(verbatim: "\(number). \(URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent)")
-                .lineLimit(1).truncationMode(.middle).help(path)
-                .accessibilityAddTraits(playing ? [.isButton, .isSelected] : .isButton)
-                .accessibilityAction { guard !locked else { return }; playing ? onStop() : onPlay(path) }
+            if locked {
+                title.help(path).accessibilityAddTraits(playing ? .isSelected : [])
+            } else {
+                title.help(path)
+                    .accessibilityAddTraits(playing ? [.isButton, .isSelected] : .isButton)
+                    .accessibilityAction { playing ? onStop() : onPlay(path) }
+            }
             Spacer(minLength: 2 * scale)
             Text(verbatim: AudioClipPlayer.info(path).map { AudioClipPlayer.clock($0.seconds) } ?? "")
             Button { AudioExport.exportAndReveal(path) } label: { Image(systemName: "arrow.down.doc") }

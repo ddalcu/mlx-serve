@@ -207,8 +207,12 @@ struct ModelPaletteSheet: View {
     // MARK: - Actions
 
     private func moveSelection(_ delta: Int) -> KeyPress.Result {
-        select(ModelPalette.move(ModelPalette.clamped(selection, count: matches.count),
-                                 by: delta, count: matches.count))
+        let index = ModelPalette.move(ModelPalette.clamped(selection, count: matches.count),
+                                      by: delta, count: matches.count)
+        select(index)
+        if let index, matches.indices.contains(index) {
+            AccessibilityNotification.Announcement(L10n.text(matches[index].title)).post()
+        }
         return .handled
     }
 
@@ -216,9 +220,6 @@ struct ModelPaletteSheet: View {
     private func select(_ index: Int?) {
         selection = index
         revealed = ModelPalette.tag(at: index, in: matches)
-        if let index, matches.indices.contains(index) {
-            AccessibilityNotification.Announcement(L10n.text(matches[index].title)).post()
-        }
     }
 
     private func pickSelected() {

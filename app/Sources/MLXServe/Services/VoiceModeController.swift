@@ -822,6 +822,11 @@ final class VoiceModeController: ObservableObject {
         recognizer.start()
     }
 
+    /// Whether the reply in flight for this chat is one voice mode speaks.
+    func willRead(_ sessionId: UUID) -> Bool {
+        (state == .thinking || state == .speaking) && boundSessionId == sessionId
+    }
+
     private func send(_ event: VoiceTurnEvent) {
         state = VoiceTurnMachine.reduce(state, on: event)
         updateLoadingTone()
