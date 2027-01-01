@@ -122,6 +122,36 @@ final class ComposerDraftsTests: XCTestCase {
         XCTAssertEqual(next.draft(for: b).text, "other")
     }
 
+    /// An access error hides the store at init; the first save must not treat
+    /// it as empty, and must merge the drafts already on disk once it can read them.
+    func testAStoreHiddenByAnAccessErrorIsMergedBeforeTheNextSave() throws {
+        let dir = try tempDir()
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+            try? FileManager.default.removeItem(at: dir)
+        }
+        let url = dir.appendingPathComponent("composer-drafts.json")
+        let (a, b) = (UUID(), UUID())
+        let drafts = ComposerDrafts(url: url)
+        drafts.stash(ComposerDraft(text: "first"), for: a)
+        XCTAssertNil(drafts.lastError)
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o400], ofItemAtPath: dir.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path) }
+
+        let reopened = ComposerDrafts(url: url)
+        XCTAssertNotNil(reopened.lastError, "the access error is surfaced")
+        reopened.stash(ComposerDraft(text: "second"), for: b)
+        XCTAssertNotNil(reopened.lastError, "no save may land while the store is unread")
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+        reopened.stash(ComposerDraft(text: "second"), for: b)
+        XCTAssertNil(reopened.lastError)
+        let next = ComposerDrafts(url: url)
+        XCTAssertEqual(next.draft(for: a).text, "first", "the earlier draft was overwritten")
+        XCTAssertEqual(next.draft(for: b).text, "second")
+    }
+
     private func tempDir() throws -> URL {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("drafts-\(UUID().uuidString)", isDirectory: true)

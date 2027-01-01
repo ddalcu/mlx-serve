@@ -22,6 +22,9 @@ final class ComposerDrafts {
     private(set) var unreadableURL: URL?
     /// An unreadable store still sits at `url`: no save may overwrite it yet.
     private var rescuePending = false
+    /// A read failed before the store could be loaded: drafts typed since wait
+    /// in memory until the store on disk is read back and merged.
+    private var needsRecovery = false
     /// The last read or write failure; nil once a save lands.
     private(set) var lastError: Error?
     /// The composer on screen: true when it took the attachments itself.
@@ -29,15 +32,42 @@ final class ComposerDrafts {
 
     init(url: URL = URL(fileURLWithPath: ChatStore.inAppFolder("composer-drafts.json"))) {
         self.url = url
-        guard FileManager.default.fileExists(atPath: url.path) else { return }
+        let data: Data
         do {
-            let data = try Data(contentsOf: url)
-            let texts = try JSONDecoder().decode([UUID: String].self, from: data)
-            savedTexts = texts
-            drafts = texts.mapValues { ComposerDraft(text: $0) }
+            data = try Data(contentsOf: url)
+        } catch where Self.isMissing(error) {
+            return
         } catch {
-            // A save rewrites the whole file: an unreadable one must leave the
-            // path first, or the next draft destroys every other chat's text.
+            lastError = error
+            NSLog("[drafts] %@", "could not read composer drafts: \(error)")
+            needsRecovery = true
+            return
+        }
+        decode(data)
+    }
+
+    /// Only a file that is not there is an empty store; any other read failure
+    /// leaves the existing drafts on disk, so nothing may write over them yet.
+    private static func isMissing(_ error: Error) -> Bool {
+        let ns = error as NSError
+        return (ns.domain == NSCocoaErrorDomain && ns.code == CocoaError.Code.fileReadNoSuchFile.rawValue)
+            || (ns.domain == NSPOSIXErrorDomain && ns.code == Int(ENOENT))
+    }
+
+    /// A save rewrites the whole file: a store that will not decode must leave
+    /// the path first, or the next draft destroys every other chat's text.
+    private func decode(_ data: Data, merging: Bool = false) {
+        do {
+            let texts = try JSONDecoder().decode([UUID: String].self, from: data)
+            if merging {
+                for (id, text) in texts where drafts[id] == nil {
+                    drafts[id] = ComposerDraft(text: text)
+                }
+            } else {
+                drafts = texts.mapValues { ComposerDraft(text: $0) }
+            }
+            savedTexts = texts
+        } catch {
             lastError = error
             NSLog("[drafts] %@", "could not read composer drafts: \(error)")
             quarantineUnreadable()
@@ -94,7 +124,25 @@ final class ComposerDrafts {
         return formatter
     }()
 
+    /// Reads back a store an earlier read blocked, under the drafts typed since.
+    /// False means the store is still out of reach and no save may land.
+    private func recoverStoreIfNeeded() -> Bool {
+        guard needsRecovery else { return true }
+        do {
+            decode(try Data(contentsOf: url), merging: true)
+        } catch where Self.isMissing(error) {
+        } catch {
+            lastError = error
+            NSLog("[drafts] %@", "could not read composer drafts: \(error)")
+            return false
+        }
+        guard !rescuePending else { return false }
+        needsRecovery = false
+        return true
+    }
+
     private func save() {
+        guard recoverStoreIfNeeded() else { return }
         let texts = drafts.filter { !$0.value.isBlank }.mapValues(\.text)
         guard texts != savedTexts else { return }
         if rescuePending {
