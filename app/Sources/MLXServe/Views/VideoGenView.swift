@@ -110,6 +110,8 @@ struct VideoGenView: View {
     /// Hydration guard — see ImageGenView for the full rationale.
     @State private var hydrating: Bool = false
     @State private var unresolvedId: String?
+    /// The saved values the stand-in model could not hold, and what it showed instead.
+    @State private var heldForLateModel: (saved: VideoGenSettings, turbo: Bool, windows: Int, frames: Int)?
     @State private var didHydrate: Bool = false
     /// True while a drag carrying a file hovers the first-frame section —
     /// drives that section's dashed-border highlight (see `MediaDropTarget`).
@@ -156,7 +158,9 @@ struct VideoGenView: View {
         }
         .onChange(of: appState.mediaRowsKey(busy: service.isRunning)) { _, _ in
             adoptUsePick()
+            let waiting = unresolvedId != nil
             appState.reselect($unresolvedId, $model, $hydrating, busy: service.isRunning, VideoGenSettings.load().resolvedModel)
+            if waiting, unresolvedId == nil { restoreHeldFields() }
         }
         .onDisappear { appState.mediaPick = nil }
         // ONE observation of the whole blob (the Music pane's mechanism):
@@ -2537,6 +2541,18 @@ struct VideoGenView: View {
         persist()
     }
 
+    /// Puts back what the late model supports, except what the user changed while waiting.
+    private func restoreHeldFields() {
+        guard let held = heldForLateModel else { return }
+        heldForLateModel = nil
+        if turbo == held.turbo { turbo = held.saved.turbo && model.supportsTurbo }
+        if chainWindows == held.windows, model.supportsChainedWindows { chainWindows = min(6, max(1, held.saved.chainWindows)) }
+        if numFrames == held.frames { numFrames = held.saved.numFrames }
+        if turboEngaged { bestQuality = false }
+        clampFramesToRAM()
+        persist()
+    }
+
     private func hydrate() {
         let s = VideoGenSettings.load()
         model = s.resolvedModel(models: appState.mediaRows())
@@ -2585,6 +2601,7 @@ struct VideoGenView: View {
         // A LoRA file may have moved since last session — drop stale entries.
         loras.removeAll { !FileManager.default.fileExists(atPath: $0.path) }
         clampFramesToRAM()
+        heldForLateModel = unresolvedId == nil ? nil : (s, turbo, chainWindows, numFrames)
 
         // The draft. Files come back only if they are still there. Anchors and
         // references are restored whatever the model, as they survive a

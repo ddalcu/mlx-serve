@@ -198,11 +198,17 @@ final class UseMediaModelTests: XCTestCase {
 
         var video = VideoGenSettings()
         video.modelId = "me/late-video"
+        video.turbo = true
+        video.steps = 4
+        video.chainWindows = 2
         video.save()
         openThenArrive(VideoGenView().environmentObject(app.videoGen), app, "me/late-video",
                        fallback: VideoModelPreset.ltx23Q4.name,
                        saved: { VideoGenSettings.load().modelId }, edit: typeIntoTheDraft,
                        arrive: { app.server.allModels = [row("me/late-video", "minimax_h3")] })
+        XCTAssertTrue(VideoGenSettings.load().turbo)
+        XCTAssertEqual(VideoGenSettings.load().steps, 4)
+        XCTAssertEqual(VideoGenSettings.load().chainWindows, 2)
 
         var voice = AudioGenSettings()
         voice.modelId = "me/late-voice"
