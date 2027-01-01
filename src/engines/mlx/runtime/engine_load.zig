@@ -81,9 +81,13 @@ pub fn loadOutside(sch: *Scheduler, params: anytype, name: []const u8, kind: Kin
         return error.EngineProbeRefused;
     }
     const host = served_mod.loadHost(sch);
-    const o: abi.Open = .{ .model_dir = .of(params.model_dir), .model_type = .of(params.config.model_type), .config_json = .of(cfg), .context = 0, .max_concurrent = sch.queue_cap, .memory_budget = 0, .settings_json = .{}, .options_json = .{}, .host = &host };
+    const concurrent = if (kind == .sushi)
+        served_mod.engineRequests(@import("../../../host/http/server.zig").launch().max_concurrent, sch.queue_cap)
+    else
+        sch.queue_cap;
+    const o: abi.Open = .{ .model_dir = .of(params.model_dir), .model_type = .of(params.config.model_type), .config_json = .of(cfg), .context = 0, .max_concurrent = concurrent, .memory_budget = 0, .settings_json = .{}, .options_json = .{}, .host = &host };
     try admitBill(sch, params, name, params.model_dir, t, &o, null);
-    const spec: Served.Spec = .{ .model_dir = params.model_dir, .model_type = params.config.model_type, .max_concurrent = sch.queue_cap, .config_json = cfg };
+    const spec: Served.Spec = .{ .model_dir = params.model_dir, .model_type = params.config.model_type, .max_concurrent = concurrent, .config_json = cfg };
     var at = spec;
     // The engine's own window is its to say: no model maximum of ours to check it against.
     at.context = openContext(kind, try decideEngineContext(params, t, spec, 0, .outside), params.entry.served.source);
@@ -327,10 +331,10 @@ pub fn splashOpen(sch: *Scheduler, params: anytype) !bool {
     const spec: Served.Spec = .{
         .model_dir = params.model_dir,
         .model_type = params.config.model_type,
-        .max_concurrent = served_mod.splashRequests(launch.max_concurrent, sch.queue_cap),
+        .max_concurrent = served_mod.engineRequests(launch.max_concurrent, sch.queue_cap),
         .settings_json = settings,
         .config_json = cfg,
-        .memory_budget = served_mod.splashBudget(if (skip_preflight) 0 else avail, sch.registry.max_resident_mem, sch.registry.current_resident_bytes),
+        .memory_budget = served_mod.splashBudget(if (skip_preflight) 0 else avail, sch.registry.max_resident_mem, sch.registry.residentUsage(sch.io).total()),
     };
     // What the MLX path gets back when this one gives the pack up.
     const served_prior = params.entry.served;
@@ -421,8 +425,9 @@ fn install(sch: *Scheduler, params: anytype, s: *Served, drafter_path: []const u
     if (params.tokenize_cache_entries > 0) {
         entry.tokenize_cache = tokenize_cache_mod.TokenizeCache.init(sch.allocator, params.tokenize_cache_entries);
     }
+    const resident = s.residentBytes();
     sch.registry.mutex.lockUncancelable(sch.io);
-    sch.registry.markReadyLocked(entry, s.residentBytes());
+    sch.registry.markReadyLocked(entry, resident);
     sch.registry.mutex.unlock(sch.io);
 }
 
@@ -519,17 +524,19 @@ test "an engine that opens less than a per-model ctx_size fails the load by name
     try testing.expectEqual(owner.Source.launch_flag_clamped, flag.source);
 }
 
-test "an outside engine's memory refusal is InsufficientMemory: the load unloads idle models and retries" {
+test "an outside engine's memory refusal is InsufficientMemory and Sushi honors explicit concurrency" {
     const testing = std.testing;
     const overrides = @import("../../../sdk/util/system.zig").memoryOverrides();
     const saved = overrides.*;
     defer overrides.* = saved;
     overrides.load_available = 1;
     const Table = struct {
+        var requested: u32 = 0;
         fn probe(_: abi.Str, _: abi.Str, _: *abi.Verdict) callconv(.c) bool {
             return true;
         }
-        fn loadBytes(_: *const abi.Open, bytes: *u64) callconv(.c) abi.Verdict {
+        fn loadBytes(o: *const abi.Open, bytes: *u64) callconv(.c) abi.Verdict {
+            requested = o.max_concurrent;
             bytes.* = 1 << 20;
             return .{};
         }
@@ -539,10 +546,9 @@ test "an outside engine's memory refusal is InsufficientMemory: the load unloads
     t.load_bytes = Table.loadBytes;
     const registry = try @import("../../../host/registry/registry.zig").ModelRegistry.init(testing.allocator, testing.io, null, 4, 0, null);
     defer registry.deinit();
-    var sch: Scheduler = undefined;
-    sch.allocator = testing.allocator;
-    sch.io = testing.io;
-    sch.queue_cap = 1;
+    var sch = @import("../commit.zig").cacheScheduler(testing.allocator);
+    sch.max_concurrent = 4;
+    sch.queue_cap = 36;
     sch.registry = registry;
     var config: ModelConfig = .{ .model_type = "example" };
     const params = .{
@@ -554,6 +560,18 @@ test "an outside engine's memory refusal is InsufficientMemory: the load unloads
         .tokenize_cache_entries = @as(u32, 0),
     };
     try testing.expectError(error.InsufficientMemory, loadOutside(&sch, params, "example engine", .plugin, &t));
+    try testing.expectEqual(36, Table.requested);
+    const launch = @import("../../../host/http/server.zig").launch();
+    const saved_limit = launch.max_concurrent;
+    defer launch.max_concurrent = saved_limit;
+    launch.max_concurrent = 4;
+    try testing.expectError(error.InsufficientMemory, loadOutside(&sch, params, "sushi", .sushi, &t));
+    try testing.expectEqual(4, Table.requested);
+    launch.max_concurrent = null;
+    sch.max_concurrent = 1;
+    sch.queue_cap = 33;
+    try testing.expectError(error.InsufficientMemory, loadOutside(&sch, params, "sushi", .sushi, &t));
+    try testing.expectEqual(33, Table.requested);
 }
 
 test "a GGUF past free memory is refused before llama.cpp opens it" {
@@ -573,13 +591,9 @@ test "a GGUF past free memory is refused before llama.cpp opens it" {
     defer testing.allocator.free(path);
     const registry = try @import("../../../host/registry/registry.zig").ModelRegistry.init(testing.allocator, testing.io, null, 4, 0, null);
     defer registry.deinit();
-    var sch: Scheduler = undefined;
-    sch.allocator = testing.allocator;
-    sch.io = testing.io;
+    var sch = @import("../commit.zig").cacheScheduler(testing.allocator);
     sch.queue_cap = 1;
     sch.registry = registry;
-    sch.hot_prefix_cache = null;
-    sch.metrics = null;
     sch.engine_gauges = .{};
     var config: ModelConfig = .{ .model_type = "gguf" };
     const params = .{
@@ -610,9 +624,7 @@ test "a bill that holds its KV takes the load headroom on the weights alone" {
     t.load_bytes = Table.loadBytes;
     const registry = try @import("../../../host/registry/registry.zig").ModelRegistry.init(testing.allocator, testing.io, null, 4, 0, null);
     defer registry.deinit();
-    var sch: Scheduler = undefined;
-    sch.allocator = testing.allocator;
-    sch.io = testing.io;
+    var sch = @import("../commit.zig").cacheScheduler(testing.allocator);
     sch.registry = registry;
     const params = .{ .entry = try registry.registerStub("cold", "/nonexistent", 0) };
     var host: abi.Host = .{ .ctx = undefined, .log = undefined, .wake = undefined };

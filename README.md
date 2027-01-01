@@ -1,4 +1,4 @@
-![MLX-Serve, a local LLM and media server for Apple Silicon](website/assets/mlx-serve-header.jpg)
+![MLX-Serve, a local LLM and media server for Apple Silicon](media/mlx-serve-header.jpg)
 
 # MLX-Serve
 
@@ -27,7 +27,7 @@ Run open models on your Mac: chat, coding agents, images, video, music, speech a
   <strong>Help us test on more Macs.</strong> <a href="https://ko-fi.com/ddalcu">Please donate on Ko-fi</a> to help us buy hardware, test community pull requests and catch bugs before they reach you.
 </p>
 
-![Chatting with a local model, making a picture and coding with Claude Code, all on one Mac](website/assets/demo.gif)
+![Chatting with a local model, making a picture and coding with Claude Code, all on one Mac](media/demo.gif)
 
 ## Install
 

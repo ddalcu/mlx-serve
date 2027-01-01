@@ -114,7 +114,6 @@
 "GPU %lld%%" = "GPU %lld%%";
 "Audio guidance" = "오디오 가이던스";
 "1344 × 768 (16:9 widescreen) — most detail, 2.9x slower" = "1344 × 768 (16:9 와이드스크린) — 가장 세밀함, 2.9배 느림";
-"Speculative Decoding (MLX only)" = "추측 디코딩(MLX 전용)";
 "Unlimited" = "무제한";
 "Write a line or two about the assistant you want, then let the model turn it into a prompt." = "원하는 도우미를 한두 문장으로 설명하면 모델이 프롬프트를 작성합니다.";
 "Stop run" = "실행 중단";
@@ -198,7 +197,7 @@
 "Updated to the latest defaults.\nYour previous versions were saved to:\n%@" = "최신 기본값으로 업데이트했습니다.\n이전 버전 저장 위치:\n%@";
 "Enable microphone access for MLX-Serve in System Settings → Privacy & Security → Microphone, then try again." = "시스템 설정 → 개인정보 보호 및 보안 → 마이크에서 MLX-Serve의 마이크 접근을 허용한 뒤 다시 시도하세요.";
 "Cut out the subject" = "피사체 잘라내기";
-"Move to Group" = "그룹으로 이동";
+"Move to Project" = "프로젝트로 이동";
 "Search the workspace" = "작업 공간 검색";
 "thought-juggling" = "생각을 조합하는 중";
 "Select a model to check drafter compatibility." = "드래프트 모델 호환성을 확인하려면 모델을 선택하세요.";
@@ -299,9 +298,15 @@
 "Quit" = "종료";
 "All Settings" = "모든 설정";
 "Generating" = "생성 중";
-"New Group" = "새 그룹";
+"Create Project" = "프로젝트 생성";
+"Choose a folder for the project." = "프로젝트 폴더를 선택하세요.";
+"Set Project Folder" = "프로젝트 폴더 설정";
+"Set Project Folder…" = "프로젝트 폴더 설정…";
+"Change Project Folder…" = "프로젝트 폴더 변경…";
+"Collapsed" = "접힘";
+"Expanded" = "펼쳐짐";
 "Unloading — waits for any running request to finish" = "내리는 중 — 실행 중인 요청이 끝날 때까지 기다립니다";
-"New Group…" = "새 그룹…";
+"New Project…" = "새 프로젝트…";
 "Schedule" = "일정";
 "Tool Call" = "도구 호출";
 "Advanced options" = "고급 옵션";
@@ -578,7 +583,7 @@
 "No weights" = "가중치 없음";
 "No Runs Yet" = "아직 실행 기록 없음";
 "Requires the Qwen3-TTS voice model — download it from the Audio tile in the menu bar." = "Qwen3-TTS 음성 모델이 필요합니다. 메뉴 막대의 오디오 타일에서 다운로드하세요.";
-"Rename Group…" = "그룹 이름 변경…";
+"Rename Project…" = "프로젝트 이름 변경…";
 "optional — starts here" = "선택 사항 — 여기서 시작";
 "A much larger model that uses a trick called “mixture of experts” — for every word it only wakes up a small part of itself, so it answers faster than you'd expect for its size while giving noticeably better answers than the smaller Gemma models." = "“전문가 혼합(mixture of experts)”이라는 기법을 쓰는 훨씬 큰 모델 — 단어마다 자신의 작은 일부만 깨우므로 크기에 비해 빠르게 답하면서도 더 작은 Gemma 모델보다 눈에 띄게 좋은 답을 냅니다.";
 "(server has produced no output yet)" = "(서버 출력이 아직 없음)";
@@ -631,7 +636,7 @@
 "Reveal artifacts in Finder" = "Finder에서 결과물 보기";
 "Height" = "높이";
 "How many of the steps follow the source. 1 keeps it all the way; lower lets the caption take over for the last steps." = "몇 단계까지 원본을 따를지 정합니다. 1은 끝까지 유지하고, 낮추면 마지막 단계에서 캡션이 주도합니다.";
-"Rename Group" = "그룹 이름 변경";
+"Rename Project" = "프로젝트 이름 변경";
 "Enhanced" = "향상됨";
 "Cinematic character" = "시네마틱 캐릭터";
 "Show less" = "간략히 보기";
@@ -818,7 +823,7 @@
 "One of the most capable models this app can run — excellent at coding and at multi-step “agent” tasks like using tools and following a plan, and it reads images too. It also ships with a built-in speed trick that lets it draft and double-check several words at once, so it feels noticeably faster than a plain model this size." = "이 앱에서 실행할 수 있는 가장 뛰어난 모델 중 하나입니다 — 코딩은 물론 도구 사용과 계획 수행 같은 다단계 “에이전트” 작업에 탁월하며, 이미지도 읽을 수 있습니다. 또한 여러 단어를 한 번에 초안 작성하고 검증하는 내장 속도 향상 기법을 갖추고 있어, 같은 크기의 일반 모델보다 눈에 띄게 빠르게 느껴집니다.";
 "Choose a photo and press Generate." = "사진을 선택하고 생성을 누르세요.";
 "Best for creating images" = "이미지 생성에 최적";
-"Group Name" = "그룹 이름";
+"Project Name" = "프로젝트 이름";
 "Selected" = "선택됨";
 "This model is serving %@ of context; the ladder needs %@. Raise it in Settings ▸ Context." = "이 모델의 컨텍스트는 %@이지만 단계별 테스트에는 %@가 필요합니다. 설정 ▸ 컨텍스트에서 늘리세요.";
 "Cap on candidate tokens per step. 0 = follow the model's own recommendation from generation_config.json (Qwen 3.6: 20, Gemma 4: 64); explicit values override it server-wide after a restart." = "단계별 후보 토큰 수 상한. 0 = generation_config.json에 있는 모델 자체 권장값을 따릅니다(Qwen 3.6: 20, Gemma 4: 64). 값을 지정하면 다시 시작 후 서버 전체에서 이를 덮어씁니다.";
@@ -868,7 +873,7 @@
 "Lossy acceptance can loop on repetitive output: in our tests Typical looped 10% of runs, TokenV3 40%." = "손실 허용 방식은 반복 출력에 빠질 수 있습니다. 자체 테스트에서 Typical은 실행의 10%, TokenV3는 40%에서 반복이 발생했습니다.";
 "Downloading the update…" = "업데이트 다운로드 중…";
 "App default" = "앱 기본값";
-"Delete Group" = "그룹 삭제";
+"Delete Project" = "프로젝트 삭제";
 "Tight fit" = "여유 없음";
 "More Models" = "추가 모델";
 "Connect external tools via the Model Context Protocol" = "Model Context Protocol로 외부 도구 연결";
@@ -900,7 +905,7 @@
 "Image or PDF — or a folder to ask questions about." = "이미지, PDF 또는 질문할 폴더입니다.";
 "Browse" = "찾아보기";
 "Done" = "완료";
-"No model loaded yet — every section is shown so you can pre-tune. Once a model is active, sections that don't apply will hide automatically." = "아직 로드된 모델이 없습니다 — 미리 조정할 수 있도록 모든 섹션이 표시됩니다. 모델이 활성화되면 해당되지 않는 섹션은 자동으로 숨겨집니다.";
+"Loaded engines" = "로드된 엔진";
 "Text to be generated" = "생성할 텍스트";
 "Delete All Sandbox Data" = "모든 샌드박스 데이터 삭제";
 "Pause" = "일시 정지";
@@ -1068,6 +1073,7 @@
 "Selecting this agent loads its model; “Current” leaves whatever is running alone." = "이 에이전트를 선택하면 해당 모델을 로드합니다. “현재”를 선택하면 실행 중인 모델을 그대로 둡니다.";
 "Request timeout (s)" = "요청 시간 제한(초)";
 "Create Media" = "미디어 생성";
+"Currently Loaded" = "현재 로드된 모델";
 "On Your Network" = "내 네트워크에서";
 "Generation failed." = "생성하지 못했습니다.";
 "The sweet spot" = "최적의 균형";
@@ -1377,7 +1383,7 @@
 "the vz-agent guest binary is missing from the app bundle (reinstall or rebuild the app)" = "앱 번들에 vz-agent 게스트 실행 파일이 없습니다. 앱을 다시 설치하거나 빌드하세요";
 "Model settings" = "모델 설정";
 "Always" = "항상";
-"Tunables that apply regardless of engine. Server-launch flags — restart to apply." = "엔진 종류와 관계없이 적용되는 설정입니다. 서버 실행 설정이므로 적용하려면 다시 시작하세요.";
+"Engines that use this setting" = "이 설정을 사용하는 엔진";
 "Off" = "끔";
 "App, Menu Bar, or Terminal" = "앱, 메뉴 막대 또는 터미널";
 "This can't be undone." = "이 작업은 되돌릴 수 없습니다.";
@@ -1815,7 +1821,7 @@
 "Check for updates automatically" = "자동으로 업데이트 확인";
 "Include pre-releases" = "시험판 포함";
 "Also offer test builds published before a release. They get new models first and can have bugs." = "정식 출시 전에 공개된 테스트 빌드도 제안합니다. 새 모델을 먼저 지원하지만 버그가 있을 수 있습니다.";
-"Remove from Group" = "그룹에서 제거";
+"Remove from Project" = "프로젝트에서 제거";
 "Reveal in Finder" = "Finder에서 보기";
 "Which model" = "사용할 모델";
 "New agent" = "새로운 에이전트";
@@ -1932,7 +1938,8 @@
 "~7.1 GB, needs 16 GB+ RAM — also the LTX-Video text encoder" = "~7.1 GB, 16 GB 이상 RAM 필요 — LTX-Video 텍스트 인코더로도 사용";
 "Instrumental (no vocals)" = "연주곡 (보컬 없음)";
 "URL" = "URL";
-"New chat, or a coding agent in a terminal" = "새로운 채팅 또는 터미널의 코딩 에이전트";
+"New session or project" = "새 세션 또는 프로젝트";
+"New session in project" = "프로젝트에 새 세션 생성";
 "Share to Community" = "커뮤니티에 공유";
 "Drift check — run %lld of %lld" = "성능 변화 확인 — %lld / %lld회 실행";
 "Generation was cancelled." = "생성이 취소되었습니다.";
@@ -2070,7 +2077,7 @@
 "Source image(s)" = "원본 이미지";
 "The source image does not fit this model." = "원본 이미지가 이 모델에 맞지 않습니다.";
 "optional" = "선택 사항";
-"Continuous batching, decode attention requant, and the SSD prefix cache. Server-launch flags — restart to apply." = "연속 배치, 디코딩 어텐션 재양자화, SSD 접두사 캐시 설정입니다. 서버 실행 설정이므로 적용하려면 다시 시작하세요.";
+"Control request handling, batching and caching. Restart the server to apply changes." = "요청 처리, 배치 처리 및 캐싱을 설정합니다. 변경 사항을 적용하려면 서버를 다시 시작하세요.";
 "N-gram table (PLE)" = "N-gram 표(PLE)";
 "For Qwen3.8-Flash-Next and Qwen4 models with an n-gram table. Auto uses the GPU when there’s room for the table and a long context. GPU prioritizes the table when it fits. Host reads rows on demand." = "N-gram 표가 있는 Qwen3.8-Flash-Next 및 Qwen4 모델용입니다. 자동 모드는 표와 긴 컨텍스트를 모두 담을 수 있을 때 GPU를 사용합니다. GPU 모드는 표를 우선하며 호스트 모드는 필요할 때 행을 읽습니다.";
 "GPU keeps the entire table in memory. Its size depends on the model." = "GPU는 표 전체를 메모리에 유지합니다. 크기는 모델에 따라 다릅니다.";
@@ -2159,9 +2166,9 @@
 "Chat with your local model from your phone through a Telegram bot." = "Telegram 봇으로 휴대폰에서 로컬 모델과 대화합니다.";
 "Install new versions from GitHub while keeping your chats, models and settings." = "채팅, 모델, 설정을 그대로 둔 채 GitHub에서 새 버전을 설치합니다.";
 "mlx-serve is free and open source, made by one person, and questions and bug reports are welcome." = "mlx-serve는 한 사람이 만든 무료 오픈 소스이며, 질문과 버그 신고를 환영합니다.";
-"Ways to make replies faster by guessing ahead, for MLX models only." = "미리 추측해 답변을 빠르게 하는 방법으로, MLX 모델에서만 작동합니다.";
+"Guess ahead to speed up replies on supported models." = "지원되는 모델에서 다음 토큰을 미리 예측해 응답 속도를 높입니다.";
 "Use the Apple Neural Engine alongside the GPU, at the cost of extra memory and disk; restart the server to apply changes." = "GPU와 함께 Apple Neural Engine을 써서 메모리와 디스크를 더 쓰며, 서버를 다시 시작하면 적용됩니다.";
-"Settings for the engines that run .gguf files; restart the server to apply changes." = ".gguf 파일을 실행하는 엔진의 설정으로, 서버를 다시 시작하면 적용됩니다.";
+"Choose how to run supported models. Restart the server to apply changes." = "지원되는 모델의 실행 방식을 선택합니다. 변경 사항을 적용하려면 서버를 다시 시작하세요.";
 "Another folder to scan for models, laid out as <name>/ or <author>/<name>/." = "모델을 찾을 다른 폴더로, <name>/ 또는 <author>/<name>/ 구조를 지원합니다.";
 "Where new downloads go; models you already downloaded keep working." = "새 다운로드가 저장되는 곳이며, 이미 받은 모델은 그대로 작동합니다.";
 "Load your model when the server starts instead of at your first message." = "첫 메시지가 아니라 서버가 시작될 때 모델을 불러옵니다.";
@@ -2214,7 +2221,7 @@
 "Speeds up replies that repeat text from the conversation, like code edits." = "코드 편집처럼 대화의 텍스트를 반복하는 답변을 빠르게 합니다.";
 "How many tokens to copy ahead with each guess." = "한 번 추측할 때 미리 복사할 토큰 수입니다.";
 "How many matching tokens it takes to start a guess." = "추측을 시작하는 데 필요한 일치 토큰 수입니다.";
-"Larger values let more requests queue and more short prompts start during a long prompt. Even at 1, replies can be generated together." = "값이 클수록 더 많은 요청을 대기열에 넣고 긴 프롬프트를 처리하는 동안 더 많은 짧은 프롬프트를 시작할 수 있습니다. 1로 설정해도 여러 응답을 동시에 생성할 수 있습니다.";
+"On MLX, this controls queue size and how many requests can start during a long prompt (default 1). Splash runs up to this many requests at once (default 33, maximum 64)." = "MLX에서는 대기열 크기와 긴 프롬프트를 처리하는 동안 시작할 수 있는 요청 수를 조절합니다(기본값 1). Splash에서는 동시에 실행할 수 있는 요청 수를 제한합니다(기본값 33, 최대 64).";
 "Faster replies on models with unquantized attention, with slightly different wording." = "양자화되지 않은 어텐션을 가진 모델이 더 빨리 답하며, 표현이 조금 달라질 수 있습니다.";
 "Uses less memory for long chats but replies about 10% slower, so leave it off if you have plenty of memory." = "긴 대화에서 메모리를 덜 쓰지만 답변이 약 10% 느려지므로, 메모리가 넉넉하면 꺼 두세요.";
 "Keep recent conversations in memory so follow-ups start faster." = "최근 대화를 메모리에 두어 이어지는 답변이 더 빨리 시작됩니다.";
@@ -2402,6 +2409,8 @@
 "Voice needs its speech model" = "음성 모드에 음성 인식 모델이 필요합니다";
 "Voice mode turns what you say into words on this Mac with Qwen3-ASR (about 1 GB). Download it, then enable Voice again." = "음성 모드는 이 Mac에서 Qwen3-ASR(약 1GB)로 말한 내용을 글로 바꿉니다. 다운로드한 다음 음성을 다시 켜세요.";
 "Download Qwen3-ASR" = "Qwen3-ASR 다운로드";
+"Needs Nemotron 3.5 Transcribe" = "Nemotron 3.5 Transcribe 모델이 필요합니다";
+"Nemotron 3.5 Transcribe is unavailable on this Mac. Install the converted model or choose another transcription model in Settings → Voice & Transcribe." = "이 Mac에서 Nemotron 3.5 Transcribe를 사용할 수 없습니다. 변환한 모델을 설치하거나 설정 → 음성 및 받아쓰기에서 다른 음성 인식 모델을 선택하세요.";
 "Voice mode — talk to the model hands-free. What you say is transcribed on this Mac and the answer spoken in your chosen voice." = "음성 모드 — 손을 쓰지 않고 모델과 대화하세요. 말한 내용은 이 Mac에서 받아쓰고, 답은 선택한 목소리로 읽어 줍니다.";
 "LFM3 (19 languages)" = "LFM3 (19개 언어)";
 "LFM3 voice" = "LFM3 목소리";

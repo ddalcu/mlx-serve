@@ -396,6 +396,44 @@ extension RecommendedModelPick {
         ramOverrideGB: 215.0
     )
 
+    /// Tencent reports 11.3B active text parameters. Both Sushi packs stream 60.24 GiB of
+    /// Engram tables from SSD. The model cards give download sizes in decimal GB, while
+    /// SystemMemoryInfo uses GiB. The smaller pack reports a 51.2 GB Metal footprint.
+    static let hy41FlashStq225 = RecommendedModelPick(
+        id: "hy41-flash-stq-2.25",
+        name: "HY4.1 Flash (Sushi)",
+        tagline: "Compact version for 64 GB",
+        blurb: "Tencent’s HY4.1 Flash for writing and coding on Macs with at least 64 GB of memory. Sushi reads part of the 113 GB download from your SSD as it runs. On a 64 GB Mac, keep chats short to leave room for other apps.",
+        repoId: "beamster/Hy4.1-Flash-Sushi-STQ-2.25bpw",
+        sizeGB: 112.6,
+        family: .largest,
+        intelligence: 88,
+        intelligenceIsEstimated: true,
+        speed: 13,
+        contextTokens: 1_048_576,
+        activeParamsB: 11.3,
+        ramOverrideGB: 51.2e9 / bytesPerGiB
+    )
+
+    /// The 4 bpw repo omits the quant from its name. Sushi 2.0 reported 80.14 GiB
+    /// resident at load on M5 Ultra, including runtime buffers beyond the 75.7 GiB of weights.
+    static let hy41FlashStq4 = RecommendedModelPick(
+        id: "hy41-flash-stq-4",
+        name: "HY4.1 Flash (Sushi)",
+        tagline: "Higher precision on 96 GB",
+        blurb: "This version of Tencent’s HY4.1 Flash preserves more precision for writing and coding. It needs at least 96 GB of memory with about 80 GB available to the GPU. Sushi reads part of the 146 GB download from your SSD as it runs.",
+        repoId: "beamster/Hy4.1-Flash-Sushi-STQ",
+        sizeGB: 146.0,
+        family: .largest,
+        intelligence: hy41FlashStq225.intelligence,
+        intelligenceIsEstimated: true,
+        speed: hy41FlashStq225.speed,
+        contextTokens: 1_048_576,
+        activeParamsB: 11.3,
+        ramOverrideGB: 80.2,
+        quant: "Sushi-STQ 4 bpw"
+    )
+
     /// DeepSeek-V4.1-Flash (1214) in beamster's Sushi STQ 2.7 bpw pack. RAM is its card's resident weights
     /// (183.1 GiB; 189 GiB of Engram tables stream from disk); not measured here.
     static let deepseekV41FlashSushi = RecommendedModelPick(
@@ -582,7 +620,8 @@ extension RecommendedModelPick {
 
     /// The largest models this app runs, ascending by on-disk size (the app's smallest-first convention).
     static let largestCatalog: [RecommendedModelPick] = [
-        .nemochonkNanoStq, .nemochonkNanoMxfp4, .deepseekV41FlashSushi, .deepseekV41Flash, .deepseekV41FlashLossless,
+        .nemochonkNanoStq, .nemochonkNanoMxfp4, .hy41FlashStq225, .hy41FlashStq4,
+        .deepseekV41FlashSushi, .deepseekV41Flash, .deepseekV41FlashLossless,
     ]
 
     /// Liquid LFM3, the Recommended pane's first section: the small text model and the Omni that sees, hears and
@@ -606,6 +645,8 @@ extension RecommendedModelPick {
     static let tiers: [(fromGB: Double, picks: [RecommendedModelPick])] = [
         (512, [.deepseekV41FlashLossless]),
         (256, [.deepseekV41FlashSushi, .deepseekV41Flash]),
+        (96, [.nemochonkNanoMxfp4, .qwen4_35bA3b8bit, .hy41FlashStq4]),
+        (64, [.nemochonkNanoMxfp4, .qwen4_35bA3b8bit, .hy41FlashStq225]),
         (48, [.nemochonkNanoMxfp4, .qwen4_35bA3b8bit]),
         (32, [.nemochonkNanoStq, .museGlimmerInt4, .inkling2Mini8bit]),
         (16, [.qwen4_35bA3bStq, .bonsai2_27b, .mimo9b]),

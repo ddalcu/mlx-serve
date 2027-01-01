@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { motionRates, printable, sliderFraction, textWidth, titleOffset } from "../src/lib/amp/skin";
 import { AmpPlayer, bandLevels, BANDS, clock, Spectrum, wavInfo } from "../src/lib/state/amp-player.svelte";
 
@@ -83,6 +83,123 @@ describe("the player", () => {
     return { getItem: (k: string) => m.get(k) ?? null, setItem: (k: string, v: string) => void m.set(k, v) };
   };
   const tracks = ["a", "b", "c"].map((id, i) => ({ id, model: "m", createdAt: 3 - i, blob: new Blob([wav(1)]) }));
+
+  it("starts only the latest track, even if an earlier library read finishes last", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const get = async () => {
+      await gate;
+      return { ...tracks[0]!, type: "music" as const, server: "local" };
+    };
+    const player = new AmpPlayer({ list: async () => [], get }, storage());
+    const earlier = player.play({ id: "a", model: "m", createdAt: 3 });
+    await player.play(tracks[1]!);
+    expect(player.active).toBe(true);
+    release();
+    await earlier;
+    expect(player.loaded?.id).toBe("b");
+    expect(player.active).toBe(true);
+    player.dispose();
+  });
+
+  it("Stop during a pending read prevents playback but leaves the track ready for Play", async () => {
+    const player = new AmpPlayer({ list: async () => [], get: async () => undefined }, storage());
+    player.tracks = tracks;
+    const read = player.play(player.tracks[0]!);
+    player.stop();
+    await read;
+    expect(player.active).toBe(false);
+    expect(player.loaded?.id).toBe("a");
+    await player.play(player.loaded!);
+    expect(player.active).toBe(true);
+    player.dispose();
+  });
+
+  it("ignores an older playlist that finishes after the server changed", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const player = new AmpPlayer({
+      list: async (filter) => {
+        if (filter?.server !== "old") return [];
+        await gate;
+        return [{ ...tracks[0]!, type: "music", server: "old" }];
+      },
+      get: async () => undefined,
+    }, storage());
+    const old = player.refresh("old");
+    await player.refresh("new");
+    release();
+    await old;
+    expect(player.tracks).toHaveLength(0);
+  });
+
+  it("a seek waiting on the old track cannot replace the next track", async () => {
+    const player = new AmpPlayer({ list: async () => [], get: async () => undefined }, storage());
+    player.tracks = tracks;
+    player.loaded = player.tracks[0]!;
+    const pending = player.seek(0.5);
+    await player.play(player.tracks[1]!);
+    await pending;
+    expect(player.loaded?.id).toBe("b");
+    expect(player.elapsed).toBe(0);
+    player.dispose();
+  });
+
+  it("seeks the deck's first visible track before Play", async () => {
+    const player = new AmpPlayer({ list: async () => [], get: async () => undefined }, storage());
+    player.tracks = tracks;
+    await player.seek(0.5);
+    expect(player.loaded?.id).toBe("a");
+    expect(player.elapsed).toBe(0.5);
+    player.dispose();
+  });
+
+  it("a rejected Play promise cannot stop a newer play of the same track", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const player = new AmpPlayer({ list: async () => [], get: async () => undefined }, storage());
+    const play = vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue(undefined).mockImplementationOnce(async () => {
+      await gate;
+      throw Error("interrupted");
+    });
+    try {
+      const first = player.play(tracks[0]!);
+      await vi.waitFor(() => expect(play).toHaveBeenCalledOnce());
+      await player.play(tracks[0]!);
+      release();
+      await first;
+      expect(player.active).toBe(true);
+      expect(player.error).toBe("");
+    } finally {
+      release();
+      play.mockRestore();
+      player.dispose();
+    }
+  });
+
+  it("keeps two unsaved tracks with the same timestamp distinct", async () => {
+    const player = new AmpPlayer({ list: async () => [], get: async () => undefined }, storage());
+    const a = { model: "m", createdAt: 1, blob: new Blob([wav(1)]) };
+    const b = { ...a, blob: new Blob([wav(2)]) };
+    await player.info(a);
+    await player.info(b);
+    expect(player.known(a)?.seconds).toBe(1);
+    expect(player.known(b)?.seconds).toBe(2);
+  });
+
+  it("a late read cannot populate the next server's duration or waveform cache", async () => {
+    const player = new AmpPlayer({ list: async () => [], get: async () => undefined }, storage());
+    const read = vi.spyOn(player, "blob");
+    const stale = Promise.all([player.info(tracks[0]!), player.outline(tracks[0]!)]);
+    player.dispose();
+    await stale;
+    const track = { ...tracks[0]!, blob: new Blob([wav(2)]) };
+    expect(player.known(track)).toBeUndefined();
+    await player.info(track);
+    await player.outline(track);
+    expect(player.known(track)?.seconds).toBe(2);
+    expect(read).toHaveBeenCalledTimes(4);
+  });
 
   it("steps through the playlist, stops past the end unless wrapping, and remembers shuffle and repeat", () => {
     const store = storage(),

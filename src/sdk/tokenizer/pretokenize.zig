@@ -40,7 +40,7 @@ fn styledPreTokenize(allocator: std.mem.Allocator, text: []const u8, style: Pret
         .gpt2 => gpt2PreTokenize(allocator, text, digit_group, words),
         .llama3 => casedPreTokenize(allocator, text, .llama3, words),
         .cased => casedPreTokenize(allocator, text, .cased, words),
-        .tekken => tekkenPreTokenize(allocator, text, words),
+        .tekken => tekkenPreTokenizeWithDigitGroup(allocator, text, digit_group, words),
     };
 }
 
@@ -246,9 +246,7 @@ fn tekkenMatchBranch2(text: []const u8, w0: usize) ?usize {
 }
 
 /// Exact Tekken v15 Branches 1|2 with optional leading `[^\r\n\p{L}\p{N}]?`.
-fn tekkenMatchWord(text: []const u8, start: usize) ?usize {
-    if (start >= text.len) return null;
-    const c0 = tekkenCatAt(text, start);
+fn tekkenMatchWord(text: []const u8, start: usize, c0: TekkenCp) ?usize {
     const can_opt = !isTekkenLetter(c0.cat) and c0.cat != .number and text[start] != '\r' and text[start] != '\n';
     if (can_opt and start + c0.len < text.len) {
         if (tekkenMatchBranch1(text, start + c0.len)) |end| return end;
@@ -280,35 +278,50 @@ fn tekkenMatchPunct(text: []const u8, start: usize) ?usize {
 /// Exact Tekken v15 pre-tokenizer using full Unicode General Category tables (`Lu|Lt`, `Ll`, `Lm|Lo`, `M`, `N`)
 /// and single-pass O(n) right-to-left 3-digit grouping.
 pub fn tekkenPreTokenize(allocator: std.mem.Allocator, text: []const u8, words: *std.ArrayList([]const u8)) !void {
+    return tekkenPreTokenizeWithDigitGroup(allocator, text, 3, words);
+}
+
+fn tekkenPreTokenizeWithDigitGroup(allocator: std.mem.Allocator, text: []const u8, digit_group: u8, words: *std.ArrayList([]const u8)) !void {
     var i: usize = 0;
     while (i < text.len) {
         const start = i;
-        if (tekkenMatchWord(text, i)) |new_i| {
-            i = new_i;
-            try words.append(allocator, try allocator.dupe(u8, text[start..i]));
-            continue;
-        }
-        if (tekkenCatAt(text, i).cat == .number) {
-            var run_end = i;
-            var total: usize = 0;
+        const first = tekkenCatAt(text, i);
+        // Neither word branch can start with a number, even as the optional prefix.
+        if (first.cat == .number) {
+            var run_end = i + first.len;
+            var total: usize = 1;
             while (run_end < text.len) {
+                const ascii_start = run_end;
+                while (run_end < text.len and std.ascii.isDigit(text[run_end])) run_end += 1;
+                total += run_end - ascii_start;
+                if (run_end == text.len or text[run_end] < 0x80) break;
+                // A Unicode number continues this same right-aligned run.
                 const c = tekkenCatAt(text, run_end);
                 if (c.cat != .number) break;
                 run_end += c.len;
                 total += 1;
             }
-            const n_pieces = (total + 2) / 3;
+            const group: usize = if (digit_group == 1) 1 else 3;
+            const n_pieces = if (group == 1) total else 1 + (total - 1) / 3;
             try words.ensureUnusedCapacity(allocator, n_pieces);
-            var chunk_cps: usize = if (total % 3 == 0) 3 else total % 3;
-            while (i < run_end) {
+            // Only the first piece may be short. Byte offsets suffice for single-byte runs.
+            const single_byte = run_end - start == total;
+            var chunk_cps = total - (n_pieces - 1) * group;
+            for (0..n_pieces) |_| {
                 const piece_start = i;
-                var taken: usize = 0;
-                while (taken < chunk_cps and i < run_end) : (taken += 1) {
-                    i += tekkenCatAt(text, i).len;
+                if (single_byte) {
+                    i += chunk_cps;
+                } else {
+                    for (0..chunk_cps) |_| i += cpLenAt(text, i);
                 }
-                try words.append(allocator, try allocator.dupe(u8, text[piece_start..i]));
-                chunk_cps = 3;
+                words.appendAssumeCapacity(try allocator.dupe(u8, text[piece_start..i]));
+                chunk_cps = group;
             }
+            continue;
+        }
+        if (tekkenMatchWord(text, i, first)) |new_i| {
+            i = new_i;
+            try words.append(allocator, try allocator.dupe(u8, text[start..i]));
             continue;
         }
         if (tekkenMatchPunct(text, i)) |new_i| {
@@ -1139,6 +1152,25 @@ test "pretokenize: ASCII table, 16-byte SIMD run scanners, and truncated UTF-8 b
         for (words.items) |w| try joined.appendSlice(a, w);
         try testing.expectEqualStrings(sample, joined.items);
         try testing.expectEqualStrings(if (style == .gpt2) "aaaaaaaaaaaaaaaa" else "aaaaaaaaaaaaaaaa's", words.items[0]);
+    }
+}
+
+test "tekkenPreTokenize: mixed numeric runs preserve codepoint boundaries at both group widths" {
+    const a = std.testing.allocator;
+    const input = "4090A1٢３4b1234٥6中７890!";
+    const Case = struct { group: u8, want: []const []const u8 };
+    for ([_]Case{
+        .{ .group = 3, .want = &.{ "4", "090", "A", "1", "٢３4", "b", "123", "4٥6", "中", "７", "890", "!" } },
+        .{ .group = 1, .want = &.{ "4", "0", "9", "0", "A", "1", "٢", "３", "4", "b", "1", "2", "3", "4", "٥", "6", "中", "７", "8", "9", "0", "!" } },
+    }) |tc| {
+        var words: std.ArrayList([]const u8) = .empty;
+        defer {
+            for (words.items) |w| a.free(w);
+            words.deinit(a);
+        }
+        try isolatedRunsPreTokenize(a, input, .tekken, tc.group, .{}, &words);
+        try std.testing.expectEqual(tc.want.len, words.items.len);
+        for (tc.want, words.items) |want, got| try std.testing.expectEqualStrings(want, got);
     }
 }
 

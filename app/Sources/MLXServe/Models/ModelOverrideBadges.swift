@@ -24,12 +24,7 @@ enum ModelOverrideBadges {
 
     /// Short chip label for an engine key (`model-settings.json` / `meta.engine`).
     static func engineBadgeText(_ engine: String) -> String {
-        switch engine {
-        case "llama": return "llama.cpp"
-        case "splash": return "Splash"
-        case "sushi": return "Sushi"
-        default: return engine.uppercased()
-        }
+        ServerEngine(rawValue: engine)?.badge ?? engine.uppercased()
     }
 
     /// `socket` is the speculation the server will dispatch (`DrafterGems.badge`),
