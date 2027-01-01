@@ -133,19 +133,20 @@ fn localDonor(allocator: std.mem.Allocator, io: std.Io, model_dir: []const u8) ?
     return found;
 }
 
-/// Writes `<model_dir>/mtp.safetensors` when `wanted` and the dir has no head.
-pub fn ensure(allocator: std.mem.Allocator, io: std.Io, model_dir: []const u8, config: *const model_mod.ModelConfig) void {
-    if (!wanted(config) or mtp_mod.hasMtpHead(io, allocator, model_dir)) return;
+/// Reports whether this load wrote `<model_dir>/mtp.safetensors` when `wanted` and the dir has no head.
+pub fn ensure(allocator: std.mem.Allocator, io: std.Io, model_dir: []const u8, config: *const model_mod.ModelConfig) bool {
+    if (!wanted(config) or mtp_mod.hasMtpHead(io, allocator, model_dir)) return false;
     const donor = localDonor(allocator, io, model_dir);
     defer if (donor) |d| allocator.free(d);
-    if (donor == null and build_options.mas) return;
+    if (donor == null and build_options.mas) return false;
     const src: Source = if (donor) |d| .{ .local = d } else .remote;
     log.info("[mtp] no head in this Hadamard pack; assembling one from {s} ({s}); the load waits on it\n", .{ DONOR_REPO, if (donor != null) "local install" else "Hugging Face, ~314 MB" });
     build(allocator, io, src, model_dir) catch |err| {
         log.warn("[mtp] head graft failed ({s}); serving without MTP\n", .{@errorName(err)});
-        return;
+        return false;
     };
     log.info("[mtp] wrote {s}/{s}\n", .{ model_dir, SIDECAR });
+    return true;
 }
 
 fn build(allocator: std.mem.Allocator, io: std.Io, src: Source, model_dir: []const u8) !void {

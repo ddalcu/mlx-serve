@@ -449,20 +449,24 @@ class AppState: ObservableObject {
         }
     }
 
-    /// Show the model browser — the ONE way in.
-    /// The fix a voice setup notice offers: the microphone's privacy pane, or Qwen3-ASR's download.
+    /// Open microphone privacy settings, offer another transcription model, or start the requested Qwen download.
     func fixVoiceSetup(_ issue: VoicePreflight.Issue) {
         if let s = VoicePreflight.settingsURLString(for: issue), let url = URL(string: s) {
             NSWorkspace.shared.open(url)
             return
         }
-        downloads.start(repoId: VoiceASR.repo) { [weak self] in
+        guard let repo = VoiceASR.downloadRepo(for: issue, engine: serverOptions.transcribeEngine, models: localModels) else {
+            showSettings()
+            return
+        }
+        downloads.start(repoId: repo) { [weak self] in
             self?.refreshModels()
             self?.server.rescanModels()
         }
         showModels(.downloads)
     }
 
+    /// Show the model browser — the ONE way in.
     func showModels(_ section: ModelBrowserSection? = nil) {
         chatWorkspace = .modelBrowserEntry(section: section, localModels: localModels)
         pendingChatOpenTick += 1

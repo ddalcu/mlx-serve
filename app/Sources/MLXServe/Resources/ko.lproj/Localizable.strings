@@ -2426,6 +2426,8 @@
 "Download Qwen3-ASR" = "Qwen3-ASR 다운로드";
 "Voice mode" = "음성 모드";
 "Talk to the model hands-free. What you say is transcribed on this Mac and the answer spoken in your chosen voice." = "손을 쓰지 않고 모델과 대화하세요. 말한 내용은 이 Mac에서 받아쓰고, 답은 선택한 목소리로 읽어 줍니다.";
+"Needs Nemotron 3.5 Transcribe" = "Nemotron 3.5 Transcribe 모델이 필요합니다";
+"Nemotron 3.5 Transcribe is unavailable on this Mac. Install the converted model or choose another transcription model in Settings → Voice & Transcribe." = "이 Mac에서 Nemotron 3.5 Transcribe를 사용할 수 없습니다. 변환한 모델을 설치하거나 설정 → 음성 및 받아쓰기에서 다른 음성 인식 모델을 선택하세요.";
 "LFM3 (19 languages)" = "LFM3 (19개 언어)";
 "LFM3 voice" = "LFM3 목소리";
 "Speaking needs LFM3 Audio 2B (about 2.5 GB)." = "읽어 주려면 LFM3 Audio 2B(약 2.5GB)가 필요합니다.";
