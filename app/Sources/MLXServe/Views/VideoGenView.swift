@@ -1818,19 +1818,22 @@ struct VideoGenView: View {
         }
     }
 
-    /// The first speech model on disk, in the catalogue's order: cloning ones first, smallest leading.
+    /// The first speech model on disk: cloning ones first, then the built-in voices, then other packs.
     /// Not the Voice pane's pick: this is a line of dialogue for a video, and
     /// the fast voice is the right default for it. Resolved on appear and
     /// after a download, not in `body`: it walks the model roots.
-    private static func resolveSpeechPreset(models: [ModelInfo] = []) -> AudioModelPreset? {
+    static func resolveSpeechPreset(models: [ModelInfo] = [],
+                                    roots: [String] = ModelRoots.readRoots()) -> AudioModelPreset? {
         speechPreset(models: models) { preset in
-            ServerManager.resolveModelDir(repo: preset.repo) != nil
+            preset.bundle.components.allSatisfy { DownloadManager.componentReady($0, roots: roots) }
                 || ServerManager.hasLocalModel(preset.id, in: models)
         }
     }
 
     static func speechPreset(models: [ModelInfo], isOnDisk: (AudioModelPreset) -> Bool) -> AudioModelPreset? {
-        (AudioModelPreset.allIncludingVoiceOnly + CustomMediaModels.audioPresets(from: models)).first(where: isOnDisk)
+        let customs = CustomMediaModels.audioPresets(from: models)
+        return (AudioModelPreset.all + customs.filter(\.supportsCloning)
+                + [.kokoro82M, .phonon31M] + customs.filter { !$0.supportsCloning }).first(where: isOnDisk)
     }
 
     /// The picked built-in voice; nil leaves the model's default, as does a Phonon pick the pack does not offer.
