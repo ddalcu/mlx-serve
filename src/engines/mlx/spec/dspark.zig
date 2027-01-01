@@ -2,6 +2,7 @@
 const std = @import("std");
 const env = @import("../../../env.zig");
 const mlx = @import("../../../mlx/ffi.zig");
+const device = @import("../../../mlx/device.zig");
 const transformer_mod = @import("../transformer.zig");
 const dsv4_mod = @import("../../../plugins/deepseek_v4/deepseek_v4.zig");
 const dsv41_mod = @import("../../../plugins/deepseek_v41/deepseek_v41.zig");
@@ -621,14 +622,15 @@ pub fn dsparkCopyStep(self: *Generator, allocator: std.mem.Allocator, mdl: *dsv4
     const found = idx.copyAfter(t1, @intCast(dsv41_mod.maxVerifyDrafts(mdl)), mtp_lookup.STRONG_SUFFIX);
     const longest = dsparkCopyLen(found, self.max_tokens -| self.completion_tokens -| 1, dsv41_mod.copyBlock(mdl));
     if (longest == 0) return null;
-    const n = sizedCopyLen(self, dsv41_mod.singleCopyDrafts(mdl, longest), found.?.suffix, dsv41_mod.fusedVerify(mdl));
+    const st = &mdl.dec_state.?;
+    const limit = dsv41_mod.singleCopyDrafts(mdl, longest);
+    const n = singleCopyLen(self, st, longest, limit, found.?.suffix, dsv41_mod.fusedVerify(mdl));
     if (n == 0) return null;
     const ids = try allocator.alloc(u32, n + 1);
     ids[0] = t1;
     @memcpy(ids[1..], found.?.draft[0..n]);
     var copy: dsv41_mod.DsparkDraft = .{ .ids = ids, .len = n, .logits = &.{}, .confidence = &.{} };
     defer copy.deinit(allocator);
-    const st = &mdl.dec_state.?;
     const cap = capAcceptedForTokenBudget(std.math.maxInt(u32), self.completion_tokens, self.max_tokens);
     const round = if (self.dspark_stochastic)
         try self.dsparkStochasticRound(allocator, dsv41_mod, mdl, t1, cap, &copy, .context)
@@ -637,6 +639,23 @@ pub fn dsparkCopyStep(self: *Generator, allocator: std.mem.Allocator, mdl: *dsv4
     self.noteCopy(n, round.accepted);
     if (self.dspark_pol) |*pol| pol.copy.observe(found.?.suffix, @intCast(n), round.accepted);
     return self.commitDsparkRound(allocator, round, st.n);
+}
+
+fn singleCopyLen(self: *Generator, st: *const dsv41_mod.State, longest: usize, limit: usize, suffix: u32, flash: bool) usize {
+    if (longest == spec_rounds.MAX_DRAFTS and limit < longest and !self.dspark_stochastic and st.n < 64 * 1024) {
+        const gpu = device.device();
+        if (gpu.gen == 17 and gpu.dies == 2 and gpu.nax) {
+            // Three 16-row verifies span eight fused rounds. For a shorter tail, widen only if
+            // the extra four rows beyond two fused rounds also cover the last partial round.
+            const remaining = self.max_tokens - self.completion_tokens;
+            const fused = limit + 1;
+            if (remaining >= 3 * spec_rounds.MAX_ROWS or (remaining - 1) % fused < spec_rounds.MAX_ROWS % fused) {
+                const priced = sizedCopyLen(self, longest, suffix, flash);
+                return if (priced == longest) priced else @min(priced, limit);
+            }
+        }
+    }
+    return sizedCopyLen(self, limit, suffix, flash);
 }
 
 fn verifyCosts(flash: bool, plain_ms: f32) dflash_policy.Costs {
@@ -1701,6 +1720,45 @@ test "dsparkPolicy: bursty rounds that pay on average keep drafting at a cheap p
         next += 1;
     }
     try testing.expect(pol.drafting.skipped <= 20);
+}
+
+test "DSpark: only a full, profitable greedy copy can leave fused verify at short context" {
+    const ov = env.override(.DSV41_COPY_SIZE, null);
+    defer ov.restore();
+    const saved = device.device_override;
+    defer device.device_override = saved;
+    device.device_override = .{ .gen = 17, .dies = 2, .nax = true };
+    var gen: Generator = undefined;
+    gen.penalty_counts = .{};
+    gen.dspark_stochastic = false;
+    gen.dspark_pol = dsparkPolicy(dflash_policy.PlainCost.seeded, 0);
+    var st: dsv41_mod.State = .{ .gpa = testing.allocator, .layers = &.{}, .n = 65535 };
+    const stats = &gen.dspark_pol.?.copy;
+    for (0..3) |_| stats.observe(20, 5, 5);
+    gen.max_tokens = 64;
+    for (16..48) |left| {
+        gen.completion_tokens = @intCast(64 - left);
+        const displaced = (try std.math.divCeil(usize, left, 6)) - (try std.math.divCeil(usize, left - 16, 6));
+        try testing.expectEqual(@as(usize, if (displaced == 3) 15 else 5), singleCopyLen(&gen, &st, 15, 5, 20, true));
+    }
+    gen.completion_tokens = 0;
+    try testing.expectEqual(15, singleCopyLen(&gen, &st, 15, 5, 20, true));
+    st.n += 1;
+    try testing.expectEqual(5, singleCopyLen(&gen, &st, 15, 5, 20, true));
+    st.n += 6;
+    try testing.expectEqual(5, singleCopyLen(&gen, &st, 15, 5, 20, true));
+    st.n = 4096;
+    try testing.expectEqual(5, singleCopyLen(&gen, &st, 14, 5, 20, true));
+    gen.dspark_stochastic = true;
+    try testing.expectEqual(5, singleCopyLen(&gen, &st, 15, 5, 20, true));
+    gen.dspark_stochastic = false;
+    device.device_override.?.dies = 1;
+    try testing.expectEqual(5, singleCopyLen(&gen, &st, 15, 5, 20, true));
+    device.device_override.?.dies = 2;
+    stats.* = .{};
+    try testing.expectEqual(5, singleCopyLen(&gen, &st, 15, 5, 20, true));
+    for (0..40) |_| stats.observe(20, 5, 0);
+    try testing.expectEqual(0, singleCopyLen(&gen, &st, 15, 5, 20, true));
 }
 
 test "sizedCopyLen: failing copies trim to zero even with pin_rows set; DSV41_COPY_SIZE=0 verifies longest" {
