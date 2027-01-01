@@ -2897,7 +2897,7 @@
 "Now Playing" = "正在播放";
 "Start the server with no model resident — it loads one on demand at your first message. Settings ▸ Server ▸ \"Preload the model when the server starts\" changes this." = "启动服务器时不常驻模型 —— 会在你发送首条消息时按需加载。可在“设置 ▸ 服务器 ▸ 启动服务器时预加载模型”中修改。";
 "Resume download" = "继续下载";
-"%@ (unfinished, resume download)" = "%@（未完成，继续下载）";
+"%@ (unfinished, resume download%@)" = "%@（未完成，继续下载%@）";
 "Pause download" = "暂停下载";
 "Adds a link in /usr/local/bin (asks for your password)." = "在 /usr/local/bin 创建符号链接（需要输入密码）。";
 "Copy agent instructions" = "复制智能体说明";

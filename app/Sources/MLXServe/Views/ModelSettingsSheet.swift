@@ -776,8 +776,8 @@ struct SpeculationSocketRow: View {
         if onDisk { return g.label }
         let size = SystemMemoryInfo.preciseGB(g.sizeGB)
         if !fits { return "\(g.label) (\(size), does not fit in memory)" }
-        if unfinished { return L10n.format("%@ (unfinished, resume download)", g.label) }
         let terms = g.licenseNote.map { ", \($0)" } ?? ""
+        if unfinished { return L10n.format("%@ (unfinished, resume download%@)", g.label, terms) }
         return "\(g.label) (download \(size)\(terms))"
     }
 

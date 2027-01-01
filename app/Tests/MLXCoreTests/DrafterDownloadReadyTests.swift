@@ -38,42 +38,42 @@ final class DrafterDownloadReadyTests: XCTestCase {
     }
 
     func testAFinishedGemFolderIsReady() throws {
-        let manager = DownloadManager(modelsRoot: modelsRoot)
+        let manager = DownloadManager(modelsRoot: modelsRoot, draftersRoot: draftersRoot)
 
         let dir = DownloadManager.gemDir(repo: separate.repo, root: draftersRoot)
         try write(dir, files: ["config.json", "model.safetensors"])
-        XCTAssertEqual(manager.gemPath(separate, modelDir: modelsRoot, draftersRoot: draftersRoot), dir)
-        XCTAssertFalse(manager.gemUnfinished(separate, modelDir: modelsRoot, draftersRoot: draftersRoot))
+        XCTAssertEqual(manager.gemPath(separate, modelDir: modelsRoot), dir)
+        XCTAssertFalse(manager.gemUnfinished(separate, modelDir: modelsRoot))
 
         let packDir = (packModelDir() as NSString).appendingPathComponent(pack.subfolder ?? "")
         try write(packDir, files: ["config.json", "model.safetensors"])
-        XCTAssertEqual(manager.gemPath(pack, modelDir: packModelDir(), draftersRoot: draftersRoot), packDir)
-        XCTAssertFalse(manager.gemUnfinished(pack, modelDir: packModelDir(), draftersRoot: draftersRoot))
+        XCTAssertEqual(manager.gemPath(pack, modelDir: packModelDir()), packDir)
+        XCTAssertFalse(manager.gemUnfinished(pack, modelDir: packModelDir()))
     }
 
     func testAnUnfinishedSeparateRepoGemIsNotReady() throws {
         let dir = DownloadManager.gemDir(repo: separate.repo, root: draftersRoot)
         try write(dir, files: ["config.json", "model.safetensors.partial", "model.safetensors.partial.parts"])
-        let manager = DownloadManager(modelsRoot: modelsRoot)
-        XCTAssertNil(manager.gemPath(separate, modelDir: modelsRoot, draftersRoot: draftersRoot))
-        XCTAssertTrue(manager.gemUnfinished(separate, modelDir: modelsRoot, draftersRoot: draftersRoot))
+        let manager = DownloadManager(modelsRoot: modelsRoot, draftersRoot: draftersRoot)
+        XCTAssertNil(manager.gemPath(separate, modelDir: modelsRoot))
+        XCTAssertTrue(manager.gemUnfinished(separate, modelDir: modelsRoot))
     }
 
     func testAnUnfinishedPackSubfolderGemIsNotReady() throws {
         let modelDir = (modelsRoot as NSString).appendingPathComponent("pack-model")
         let dir = (modelDir as NSString).appendingPathComponent(pack.subfolder ?? "")
         try write(dir, files: ["config.json", "model.safetensors.partial", "model.safetensors.partial.parts"])
-        let manager = DownloadManager(modelsRoot: modelsRoot)
-        XCTAssertNil(manager.gemPath(pack, modelDir: modelDir, draftersRoot: draftersRoot))
-        XCTAssertTrue(manager.gemUnfinished(pack, modelDir: modelDir, draftersRoot: draftersRoot))
+        let manager = DownloadManager(modelsRoot: modelsRoot, draftersRoot: draftersRoot)
+        XCTAssertNil(manager.gemPath(pack, modelDir: modelDir))
+        XCTAssertTrue(manager.gemUnfinished(pack, modelDir: modelDir))
     }
 
     func testConfigAloneIsNotReady() throws {
         let dir = DownloadManager.gemDir(repo: separate.repo, root: draftersRoot)
         try write(dir, files: ["config.json"])
-        let manager = DownloadManager(modelsRoot: modelsRoot)
-        XCTAssertNil(manager.gemPath(separate, modelDir: modelsRoot, draftersRoot: draftersRoot))
-        XCTAssertFalse(manager.gemUnfinished(separate, modelDir: modelsRoot, draftersRoot: draftersRoot),
+        let manager = DownloadManager(modelsRoot: modelsRoot, draftersRoot: draftersRoot)
+        XCTAssertNil(manager.gemPath(separate, modelDir: modelsRoot))
+        XCTAssertFalse(manager.gemUnfinished(separate, modelDir: modelsRoot),
                        "no .partial to resume: the menu keeps the normal download label")
     }
 
@@ -82,12 +82,36 @@ final class DrafterDownloadReadyTests: XCTestCase {
         let index = #"{"weight_map":{"a":"model-00001-of-00002.safetensors","b":"model-00002-of-00002.safetensors"}}"#
         try write(dir, files: ["config.json", "model-00001-of-00002.safetensors"])
         try Data(index.utf8).write(to: URL(fileURLWithPath: (dir as NSString).appendingPathComponent("model.safetensors.index.json")))
-        let manager = DownloadManager(modelsRoot: modelsRoot)
-        XCTAssertNil(manager.gemPath(separate, modelDir: modelsRoot, draftersRoot: draftersRoot))
-        XCTAssertFalse(manager.gemUnfinished(separate, modelDir: modelsRoot, draftersRoot: draftersRoot))
+        let manager = DownloadManager(modelsRoot: modelsRoot, draftersRoot: draftersRoot)
+        XCTAssertNil(manager.gemPath(separate, modelDir: modelsRoot))
+        XCTAssertFalse(manager.gemUnfinished(separate, modelDir: modelsRoot))
         let label = SpeculationSocketRow.menuLabel(separate, onDisk: false, fits: true,
-                                                   unfinished: manager.gemUnfinished(separate, modelDir: modelsRoot, draftersRoot: draftersRoot))
+                                                   unfinished: manager.gemUnfinished(separate, modelDir: modelsRoot))
         XCTAssertTrue(label.contains("(download "), label)
+    }
+
+    /// The index naming the parts lands LAST, so between the first shard and the
+    /// index the numbered names are the only count there is.
+    func testANumberedShardSetWithoutItsIndexIsNotReadyUntilEveryPartLands() throws {
+        let dir = DownloadManager.gemDir(repo: separate.repo, root: draftersRoot)
+        try write(dir, files: ["config.json", "model-00001-of-00003.safetensors"])
+        let manager = DownloadManager(modelsRoot: modelsRoot, draftersRoot: draftersRoot)
+        XCTAssertNil(manager.gemPath(separate, modelDir: modelsRoot))
+        XCTAssertFalse(manager.gemUnfinished(separate, modelDir: modelsRoot))
+
+        try write(dir, files: ["model-00002-of-00003.safetensors", "model-00003-of-00003.safetensors"])
+        XCTAssertEqual(manager.gemPath(separate, modelDir: modelsRoot), dir)
+    }
+
+    /// A quit between the rename and the sidecar's removal leaves a finished file
+    /// beside its `.partial.parts`: the folder reads as undone, so the resume must
+    /// be offered and the retry must clear the marker after checking the size.
+    func testAStaleChunkSidecarWithNoPartialIsStillOfferedAsResume() throws {
+        let dir = DownloadManager.gemDir(repo: separate.repo, root: draftersRoot)
+        try write(dir, files: ["config.json", "model.safetensors", "model.safetensors.partial.parts"])
+        let manager = DownloadManager(modelsRoot: modelsRoot, draftersRoot: draftersRoot)
+        XCTAssertNil(manager.gemPath(separate, modelDir: modelsRoot))
+        XCTAssertTrue(manager.gemUnfinished(separate, modelDir: modelsRoot))
     }
 
     func testDownloadedGemReposSkipsAnUnfinishedOne() throws {

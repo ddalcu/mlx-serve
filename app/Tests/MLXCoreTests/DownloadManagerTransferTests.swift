@@ -20,6 +20,7 @@ private final class ProgressSamples: @unchecked Sendable {
 @MainActor
 final class DownloadManagerTransferTests: XCTestCase {
     private var tempRoot: String!
+    private var draftersRoot: String!
     private var savedSession: URLSession!
 
     private let repoId = "acme/fixture-model"
@@ -28,6 +29,8 @@ final class DownloadManagerTransferTests: XCTestCase {
         tempRoot = (NSTemporaryDirectory() as NSString)
             .appendingPathComponent("mlx-serve-dm-tests-\(UUID().uuidString)")
         try FileManager.default.createDirectory(atPath: tempRoot, withIntermediateDirectories: true)
+        draftersRoot = (tempRoot as NSString).appendingPathComponent("drafters")
+        try FileManager.default.createDirectory(atPath: draftersRoot, withIntermediateDirectories: true)
         savedSession = DownloadSession.shared
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [HuggingFaceStubProtocol.self]
@@ -206,10 +209,10 @@ final class DownloadManagerTransferTests: XCTestCase {
         XCTAssertTrue(Self.strays(in: dir).isEmpty, "left behind: \(Self.strays(in: dir))")
     }
 
-    /// The stub serves an empty listing, so no folder is made under the real drafters root.
+    /// The stub serves an empty listing, so no folder is made under the drafters root.
     func testTheAutomaticDrafterFetchIsTrackedSoAPickCannotStartItTwice() async {
         let gem = DrafterGem(kind: .dflash2, repo: "acme/fixture-drafter", subfolder: nil, sizeGB: 1)
-        let manager = DownloadManager(modelsRoot: tempRoot)
+        let manager = DownloadManager(modelsRoot: tempRoot, draftersRoot: draftersRoot)
         let automatic = Task { await manager.fetchDefaultGem(gem, modelDir: tempRoot) }
         for _ in 0..<100 where !manager.isFetchingGem(gem) { await Task.yield() }
         XCTAssertTrue(manager.isFetchingGem(gem), "Settings shows its progress instead of the menu")
@@ -221,6 +224,56 @@ final class DownloadManagerTransferTests: XCTestCase {
         XCTAssertFalse(landed)
         XCTAssertFalse(manager.isFetchingGem(gem))
         XCTAssertNil(manager.downloads[gem.repo])
+    }
+
+    /// A cancelled separate-repo fetch drops the partials in the drafters root it
+    /// wrote them to — never the real one.
+    func testCancellingAGemFetchRemovesItsPartialFromTheDraftersRoot() async throws {
+        let gem = DrafterGem(kind: .dflash2, repo: "acme/fixture-drafter", subfolder: nil, sizeGB: 1)
+        let dir = DownloadManager.gemDir(repo: gem.repo, root: draftersRoot)
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        try Self.pseudoRandom(bytes: 1 << 20)
+            .write(to: URL(fileURLWithPath: (dir as NSString).appendingPathComponent("model.safetensors.partial")))
+        let firstChunk = expectation(description: "first data chunk sent")
+        HuggingFaceStubProtocol.serve(repo: gem.repo,
+                                      files: [("config.json", Data(#"{"model_type":"llama"}"#.utf8)),
+                                              ("model.safetensors", Self.pseudoRandom(bytes: 9 << 20))],
+                                      throttle: true) {
+            firstChunk.fulfill()
+        }
+        let manager = DownloadManager(modelsRoot: tempRoot, draftersRoot: draftersRoot)
+
+        let finished = expectation(description: "gem fetch settled")
+        manager.startGem(gem, modelDir: tempRoot) { _ in finished.fulfill() }
+        await fulfillment(of: [firstChunk], timeout: 10)
+        manager.cancelGem(gem)
+        await fulfillment(of: [finished], timeout: 30)
+
+        XCTAssertTrue(Self.strays(in: dir).isEmpty, "left behind: \(Self.strays(in: dir))")
+        XCTAssertFalse(manager.gemUnfinished(gem, modelDir: tempRoot))
+    }
+
+    /// A quit between the rename and the sidecar's removal leaves a finished file
+    /// beside its `.partial.parts`: the retry verifies the size against the listing
+    /// and clears the marker, or the folder reads as undone forever.
+    func testAFinishedFileWithAStaleChunkSidecarBecomesCleanOnRetry() async throws {
+        let files = Self.fixtureFiles()
+        let dir = try writeModel(repoId, files)
+        let size = Int64(try XCTUnwrap(files.first { $0.0 == "model.safetensors" }).1.count)
+        ChunkedResumeState(fileSize: size, chunks: [
+            .init(start: 0, end: size / 2 - 1, done: size / 2),
+            .init(start: size / 2, end: size - 1, done: size - size / 2),
+        ]).save(forPartial: (dir as NSString).appendingPathComponent("model.safetensors.partial"))
+        HuggingFaceStubProtocol.serve(repo: repoId, files: files)
+        let manager = DownloadManager(modelsRoot: tempRoot)
+
+        await manager.download(repoId: repoId)
+
+        XCTAssertEqual(manager.downloads[repoId]?.status, .completed,
+                       "error: \(manager.downloads[repoId]?.error ?? "-")")
+        XCTAssertTrue(Self.strays(in: dir).isEmpty, "left behind: \(Self.strays(in: dir))")
+        let refetched = HuggingFaceStubProtocol.requests.filter { !$0.path.contains("/api/") }
+        XCTAssertTrue(refetched.isEmpty, "the finished file was downloaded again: \(refetched.map(\.path))")
     }
 
     private func writeModel(_ repo: String, _ files: [(String, Data)]) throws -> String {

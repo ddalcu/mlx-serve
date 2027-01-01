@@ -88,18 +88,23 @@ class DownloadManager: ObservableObject {
     private let pinnedRoot: String?
     private let retryBaseDelay: TimeInterval
     private let availableDiskSpace: (String) -> Int64?
+    /// Separate-repo drafters for this manager, so a gem fetch's cleanup can be
+    /// pointed somewhere other than the real folder.
+    private let draftersRootPath: String
 
     /// `modelsRoot` exists so the download loop can be driven against a temp
     /// dir in tests; the app takes the configured destination. Kept in sync
     /// with the Zig resolver via `ModelRoots`, which is the single source of
     /// truth for both this and what the server is told to scan.
-    init(modelsRoot: String? = nil, retryBaseDelay: TimeInterval = 2.0,
+    init(modelsRoot: String? = nil, draftersRoot: String = DownloadManager.draftersRoot,
+         retryBaseDelay: TimeInterval = 2.0,
          availableDiskSpace: @escaping (String) -> Int64? = VolumeCapacity.available(atPath:)) {
         if modelsRoot == nil { Self.reactivateDownloadFolderAccess() }
         let root = modelsRoot ?? ModelRoots().downloadRoot
         try? FileManager.default.createDirectory(atPath: root, withIntermediateDirectories: true)
         modelsDir = root
         pinnedRoot = modelsRoot
+        draftersRootPath = draftersRoot
         self.retryBaseDelay = retryBaseDelay
         self.availableDiskSpace = availableDiskSpace
     }
@@ -940,6 +945,11 @@ class DownloadManager: ObservableObject {
                 if let attrs = try? FileManager.default.attributesOfItem(atPath: destPath),
                    let existingSize = attrs[.size] as? Int64,
                    existingSize == fileSize && fileSize > 0 {
+                    // The bytes are the listing's, so a quit between the rename
+                    // and the sidecar's removal must not leave the marker behind:
+                    // it would read as an unfinished fetch forever.
+                    try? FileManager.default.removeItem(atPath: partialPath)
+                    ChunkedResumeState.remove(forPartial: partialPath)
                     downloadedSize += fileSize
                     let progress = totalSize > 0 ? Double(downloadedSize) / Double(totalSize) : 0
                     updateDownload(repoId) {
@@ -1121,13 +1131,43 @@ class DownloadManager: ObservableObject {
 
     /// A drafter folder is ready only once its weights landed: config.json arrives
     /// first, a quit mid-download leaves `.partial` files beside it, and a sharded
-    /// drafter can stop between shards with no partial.
+    /// drafter can stop between shards with no partial — the index that names the
+    /// parts lands LAST, so the numbered shard names carry the count until then.
     nonisolated static func gemFolderReady(_ dir: String) -> Bool {
         let files = (try? FileManager.default.contentsOfDirectory(atPath: dir)) ?? []
         return files.contains("config.json")
             && files.contains { $0.hasSuffix(".safetensors") }
             && !files.contains { $0.hasSuffix(".partial") || $0.hasSuffix(".partial.parts") }
             && missingIndexedShards(inDir: dir) != true
+            && missingNumberedShards(inDir: dir) != true
+    }
+
+    /// Whether a `…-0000N-of-0000M.safetensors` name declares a shard the folder
+    /// lacks; nil when the folder holds no numbered shard.
+    nonisolated static func missingNumberedShards(inDir dir: String) -> Bool? {
+        let files = (try? FileManager.default.contentsOfDirectory(atPath: dir)) ?? []
+        var groups: [String: (count: Int, have: Set<Int>)] = [:]
+        for f in files {
+            guard let shard = numberedShard(f) else { continue }
+            var group = groups[shard.prefix] ?? (count: shard.count, have: [])
+            group.have.insert(shard.index)
+            groups[shard.prefix] = group
+        }
+        guard !groups.isEmpty else { return nil }
+        return groups.values.contains { $0.have.count < $0.count }
+    }
+
+    /// `model-00001-of-00003.safetensors` -> ("model", 1, 3); nil for any other name.
+    nonisolated static func numberedShard(_ name: String) -> (prefix: String, index: Int, count: Int)? {
+        let suffix = ".safetensors"
+        guard name.hasSuffix(suffix) else { return nil }
+        let stem = name.dropLast(suffix.count)
+        guard let of = stem.range(of: "-of-", options: .backwards),
+              let dash = stem[..<of.lowerBound].range(of: "-", options: .backwards),
+              let index = Int(stem[dash.upperBound..<of.lowerBound]),
+              let count = Int(stem[of.upperBound...]),
+              count > 0, (1...count).contains(index) else { return nil }
+        return (String(stem[..<dash.lowerBound]), index, count)
     }
 
     nonisolated static func downloadedGemRepos(draftersRoot: String = DownloadManager.draftersRoot) -> [String] {
@@ -1144,22 +1184,23 @@ class DownloadManager: ObservableObject {
 
     /// Where `gem`'s files sit for the model at `modelDir`, nil when not downloaded.
     /// A Gemma assistant fetched by an older build lives in a model root.
-    func gemPath(_ gem: DrafterGem, modelDir: String, draftersRoot: String = DownloadManager.draftersRoot) -> String? {
+    func gemPath(_ gem: DrafterGem, modelDir: String) -> String? {
         guard gem.needsDownload else { return nil }
         if let sub = gem.subfolder {
             let dir = (modelDir as NSString).appendingPathComponent(sub)
             return Self.gemFolderReady(dir) ? dir : nil
         }
-        let dir = Self.gemDir(repo: gem.repo, root: draftersRoot)
+        let dir = Self.gemDir(repo: gem.repo, root: draftersRootPath)
         if Self.gemFolderReady(dir) { return dir }
         return existingModelDir(for: gem.repo).flatMap { Self.gemFolderReady($0) ? $0 : nil }
     }
 
     /// An interrupted fetch of `gem` that `startGem` would resume. Cancel deletes the partials.
-    func gemUnfinished(_ gem: DrafterGem, modelDir: String, draftersRoot: String = DownloadManager.draftersRoot) -> Bool {
-        guard gem.needsDownload, gemPath(gem, modelDir: modelDir, draftersRoot: draftersRoot) == nil else { return false }
-        let dir = gem.subfolder.map { (modelDir as NSString).appendingPathComponent($0) } ?? Self.gemDir(repo: gem.repo, root: draftersRoot)
-        return ((try? FileManager.default.contentsOfDirectory(atPath: dir)) ?? []).contains { $0.hasSuffix(".partial") }
+    func gemUnfinished(_ gem: DrafterGem, modelDir: String) -> Bool {
+        guard gem.needsDownload, gemPath(gem, modelDir: modelDir) == nil else { return false }
+        let dir = gem.subfolder.map { (modelDir as NSString).appendingPathComponent($0) } ?? Self.gemDir(repo: gem.repo, root: draftersRootPath)
+        return ((try? FileManager.default.contentsOfDirectory(atPath: dir)) ?? [])
+            .contains { $0.hasSuffix(".partial") || $0.hasSuffix(".partial.parts") }
     }
 
     /// Progress key of a gem fetch: a pack subfolder rides its model's row.
@@ -1200,7 +1241,7 @@ class DownloadManager: ObservableObject {
     }
 
     private func fetchGem(_ gem: DrafterGem, modelDir: String, alertOnFailure: Bool) async -> Bool {
-        let dest = gem.subfolder != nil ? modelDir : Self.gemDir(repo: gem.repo)
+        let dest = gem.subfolder != nil ? modelDir : Self.gemDir(repo: gem.repo, root: draftersRootPath)
         await download(repoId: gem.repo,
                        selection: gem.subfolder.map { .packFolder($0) } ?? .chatDefault,
                        alertOnFailure: alertOnFailure, destDirOverride: dest)
@@ -1222,7 +1263,7 @@ class DownloadManager: ObservableObject {
     }
 
     private func removeGemPartials(_ gem: DrafterGem, modelDir: String) {
-        let dir = gem.subfolder.map { (modelDir as NSString).appendingPathComponent($0) } ?? Self.gemDir(repo: gem.repo)
+        let dir = gem.subfolder.map { (modelDir as NSString).appendingPathComponent($0) } ?? Self.gemDir(repo: gem.repo, root: draftersRootPath)
         let fm = FileManager.default
         for f in (try? fm.contentsOfDirectory(atPath: dir)) ?? [] where f.hasSuffix(".partial") || f.hasSuffix(".partial.parts") {
             try? fm.removeItem(atPath: (dir as NSString).appendingPathComponent(f))
