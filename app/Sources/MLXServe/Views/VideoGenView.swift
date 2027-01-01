@@ -135,8 +135,8 @@ struct VideoGenView: View {
     /// The Voice pane's voice picks.
     @AppStorage("audioGenKokoroVoice") private var kokoroVoice = "af_heart"
     @AppStorage("audioGenPhononVoice") private var phononVoice = ""
-    /// The voices `speechPreset` offers, when it is a Phonon pack.
-    @State private var phononGroups: [PhononVoiceCatalog.Group] = []
+    /// The Phonon voices `speechPreset` offers, and how their fetch went.
+    @State private var phononVoices: PhononVoices = .loading
 
     var body: some View {
         // No window-sized floor — see ImageGenView: pages shrink their
@@ -1823,6 +1823,14 @@ struct VideoGenView: View {
         }
     }
 
+    /// The Phonon voice table the speech composer draws from: a table still
+    /// loading or that failed to fetch is not a pack that offers no saved voice.
+    enum PhononVoices {
+        case loading
+        case loaded([PhononVoiceCatalog.Group])
+        case failed(String)
+    }
+
     /// The first speech model on disk: cloning ones first, then the built-in voices, then other packs.
     /// Not the Voice pane's pick: this is a line of dialogue for a video, and
     /// the fast voice is the right default for it. Resolved when the page opens,
@@ -1847,14 +1855,29 @@ struct VideoGenView: View {
                 + [.kokoro82M, .phonon31M] + customs.filter { !$0.supportsCloning }).first(where: isOnDisk)
     }
 
-    /// The picked built-in voice; nil leaves the model's default, as does a Phonon pick the pack does not offer.
+    /// The picked built-in voice; nil leaves the model's default. A Phonon pick
+    /// waits for its catalog, keeps the saved choice if the fetch failed, and
+    /// falls back only when the loaded pack does not offer it.
     static func speechVoice(for preset: AudioModelPreset, kokoro: String, phonon: String,
-                            phononGroups: [PhononVoiceCatalog.Group]) -> String? {
+                            phononVoices: PhononVoices) -> String? {
         switch preset.backend {
         case .kokoro: return kokoro
-        case .phonon: return phononGroups.contains { $0.voices.contains { $0.id == phonon } } ? phonon : nil
+        case .phonon:
+            switch phononVoices {
+            case .loading: return nil
+            case .failed: return phonon.isEmpty ? nil : phonon
+            case .loaded(let groups):
+                return groups.contains { $0.voices.contains { $0.id == phonon } } ? phonon : nil
+            }
         default: return nil
         }
+    }
+
+    /// False while a Phonon pack's voice table is loading: the saved pick cannot
+    /// be validated yet, so Create speech must not send the default in its place.
+    static func speechVoiceReady(for preset: AudioModelPreset, phononVoices: PhononVoices) -> Bool {
+        if preset.backend == .phonon, case .loading = phononVoices { return false }
+        return true
     }
 
     @ViewBuilder
@@ -1924,7 +1947,7 @@ struct VideoGenView: View {
                             tts.generate(AudioGenRequest(
                                 model: preset, text: speechText,
                                 voice: Self.speechVoice(for: preset, kokoro: kokoroVoice, phonon: phononVoice,
-                                                        phononGroups: phononGroups)),
+                                                        phononVoices: phononVoices)),
                                          server: server)
                         } label: {
                             Label(L10n.text(audioURL == nil ? "Create speech" : "Recreate speech"), systemImage: "waveform")
@@ -1932,7 +1955,8 @@ struct VideoGenView: View {
                                 .frame(width: Self.speechButtonWidth)
                         }
                         .buttonStyle(.bordered)
-                        .disabled(speechText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .disabled(speechText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                  || !Self.speechVoiceReady(for: preset, phononVoices: phononVoices))
                     }
                 }
             }
@@ -1940,6 +1964,9 @@ struct VideoGenView: View {
                 Text("Download a speech model in Models > Media, then come back.")
                     .font(.app(.caption2))
                     .foregroundStyle(.orange)
+            }
+            if case .failed(let message) = phononVoices, !message.isEmpty {
+                Text(message).font(.app(.caption2)).foregroundStyle(.secondary)
             }
             if case .failed(let msg) = tts.phase {
                 Text(msg).font(.app(.caption2)).foregroundStyle(.orange)
@@ -1961,10 +1988,18 @@ struct VideoGenView: View {
             }
         }
         .task(id: speechPreset?.repo) {
-            phononGroups = []
-            guard let preset = speechPreset, preset.backend == .phonon,
-                  let path = preset.modelDir(roots: ModelRoots.readRoots()) else { return }
-            phononGroups = (try? await PhononVoiceCatalog.groups(in: URL(fileURLWithPath: path))) ?? []
+            phononVoices = .loading
+            guard let preset = speechPreset, preset.backend == .phonon else { return }
+            guard let path = preset.modelDir(roots: ModelRoots.readRoots()) else {
+                phononVoices = .failed("")
+                return
+            }
+            do {
+                let groups = try await PhononVoiceCatalog.groups(in: URL(fileURLWithPath: path))
+                if !Task.isCancelled { phononVoices = .loaded(groups) }
+            } catch {
+                if !Task.isCancelled { phononVoices = .failed(error.localizedDescription) }
+            }
         }
     }
 

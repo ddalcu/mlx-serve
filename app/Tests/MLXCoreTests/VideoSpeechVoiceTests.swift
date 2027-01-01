@@ -9,9 +9,11 @@ final class VideoSpeechVoiceTests: XCTestCase {
             XCTAssertEqual(VideoGenView.speechPreset(models: []) { $0 == only }, only)
         }
         XCTAssertEqual(VideoGenView.speechPreset(models: []) { _ in true }, .qwen3TTS06B8bit)
-        XCTAssertEqual(VideoGenView.speechVoice(for: .kokoro82M, kokoro: "bm_george", phonon: "", phononGroups: []),
+        XCTAssertEqual(VideoGenView.speechVoice(for: .kokoro82M, kokoro: "bm_george", phonon: "",
+                                                phononVoices: .loading),
                        "bm_george")
-        XCTAssertNil(VideoGenView.speechVoice(for: .qwen3TTS06B8bit, kokoro: "bm_george", phonon: "x", phononGroups: []))
+        XCTAssertNil(VideoGenView.speechVoice(for: .qwen3TTS06B8bit, kokoro: "bm_george", phonon: "x",
+                                              phononVoices: .loaded([])))
     }
 
     @MainActor
@@ -109,9 +111,30 @@ final class VideoSpeechVoiceTests: XCTestCase {
     func testASavedPhononVoiceThePackDoesNotOfferFallsBackToTheDefault() {
         let groups = [PhononVoiceCatalog.Group(id: "built-in", voices: [.init(id: "ada", name: "Ada")])]
         func voice(_ saved: String) -> String? {
-            VideoGenView.speechVoice(for: .phonon31M, kokoro: "af_heart", phonon: saved, phononGroups: groups)
+            VideoGenView.speechVoice(for: .phonon31M, kokoro: "af_heart", phonon: saved,
+                                     phononVoices: .loaded(groups))
         }
         XCTAssertEqual(voice("ada"), "ada")
         XCTAssertNil(voice("gone"))
+    }
+
+    @MainActor
+    func testADelayedPhononCatalogKeepsTheSavedVoice() {
+        let groups = [PhononVoiceCatalog.Group(id: "built-in", voices: [.init(id: "ada", name: "Ada")])]
+        // Before the catalog response, Create speech waits instead of sending the default.
+        XCTAssertFalse(VideoGenView.speechVoiceReady(for: .phonon31M, phononVoices: .loading))
+        XCTAssertNil(VideoGenView.speechVoice(for: .phonon31M, kokoro: "af_heart", phonon: "ada",
+                                              phononVoices: .loading))
+        // Once it arrives, the saved choice is the voice sent.
+        XCTAssertTrue(VideoGenView.speechVoiceReady(for: .phonon31M, phononVoices: .loaded(groups)))
+        XCTAssertEqual(VideoGenView.speechVoice(for: .phonon31M, kokoro: "af_heart", phonon: "ada",
+                                                phononVoices: .loaded(groups)), "ada")
+        // A fetch failure keeps the saved choice; only a loaded pack that lacks it falls back.
+        XCTAssertTrue(VideoGenView.speechVoiceReady(for: .phonon31M, phononVoices: .failed("offline")))
+        XCTAssertEqual(VideoGenView.speechVoice(for: .phonon31M, kokoro: "af_heart", phonon: "ada",
+                                                phononVoices: .failed("offline")), "ada")
+        XCTAssertNil(VideoGenView.speechVoice(for: .phonon31M, kokoro: "af_heart", phonon: "ada",
+                                              phononVoices: .loaded([])))
+        XCTAssertTrue(VideoGenView.speechVoiceReady(for: .kokoro82M, phononVoices: .loading))
     }
 }

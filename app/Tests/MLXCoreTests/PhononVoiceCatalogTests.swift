@@ -36,4 +36,39 @@ final class PhononVoiceCatalogTests: XCTestCase {
         try await PhononVoiceCatalog.prepare("Ben", in: dir)
         XCTAssertFalse(FileManager.default.fileExists(atPath: dir.appending(path: "voices").path))
     }
+
+    /// A config-only copy in the first root must not supply the picker's voices:
+    /// generation prepares the voice in the complete copy a later root holds.
+    @MainActor
+    func testPhononPickerAndGenerationUseTheSameCompleteRoot() async throws {
+        let fm = FileManager.default
+        let base = fm.temporaryDirectory.appendingPathComponent("phonon-roots-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: base) }
+        let shadowRoot = base.appendingPathComponent("shadow")
+        let fullRoot = base.appendingPathComponent("full")
+        let preset = AudioModelPreset.phonon31M
+        let shadowDir = shadowRoot.appendingPathComponent(preset.repo)
+        let fullDir = fullRoot.appendingPathComponent(preset.repo)
+        try fm.createDirectory(at: shadowDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: fullDir, withIntermediateDirectories: true)
+        let shadowConfig = #"{"conditioners":[{"name":"voice_name","lut":{"possible_values":["Ada"]}}]}"#
+        let fullConfig = #"{"conditioners":[{"name":"voice_name","lut":{"possible_values":["Bob"]}}]}"#
+        try Data(shadowConfig.utf8).write(to: shadowDir.appendingPathComponent("config.json"))
+        try Data(fullConfig.utf8).write(to: fullDir.appendingPathComponent("config.json"))
+        for file in ["model.safetensors", "tokenizer.json", "default-voice.safetensors"] {
+            try Data([0, 1, 2]).write(to: fullDir.appendingPathComponent(file))
+        }
+
+        let roots = [shadowRoot.path, fullRoot.path]
+        XCTAssertEqual(ServerManager.resolveModelDir(repo: preset.repo, roots: roots), shadowDir.path)
+        guard let catalogDir = VoiceGenInputs.phononVoiceDir(model: preset, roots: roots) else {
+            return XCTFail("expected the complete copy")
+        }
+        XCTAssertEqual(catalogDir, fullDir.path)
+        let request = AudioGenRequest(model: preset, text: "hello", voice: "Ada")
+        XCTAssertEqual(AudioGenService.modelDir(for: request, roots: roots), catalogDir)
+
+        let groups = try await PhononVoiceCatalog.groups(in: URL(fileURLWithPath: catalogDir))
+        XCTAssertEqual(groups.flatMap(\.voices).map(\.id), ["Bob"])
+    }
 }
