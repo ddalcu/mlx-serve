@@ -69,6 +69,31 @@ final class ComposerDraftsTests: XCTestCase {
         XCTAssertEqual(ComposerDrafts(url: url).draft(for: c).text, "new")
     }
 
+    /// When the unreadable store could not be moved or copied yet, no save may
+    /// replace it; once the backup can land, the next save keeps it aside first.
+    func testAnUnreadableStoreThatCouldNotBeKeptAsideIsNotOverwritten() throws {
+        let dir = try tempDir()
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+            try? FileManager.default.removeItem(at: dir)
+        }
+        let url = dir.appendingPathComponent("composer-drafts.json")
+        let original = #"{"not a chat id":"still typed"}"#
+        try Data(original.utf8).write(to: url)
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: dir.path)
+
+        let drafts = ComposerDrafts(url: url)
+        XCTAssertNil(drafts.unreadableURL, "nothing could be backed up yet")
+        XCTAssertNotNil(drafts.lastError)
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+        let c = UUID()
+        drafts.stash(ComposerDraft(text: "new"), for: c)
+        let kept = try XCTUnwrap(drafts.unreadableURL, "the original was not kept")
+        XCTAssertEqual(try String(contentsOf: kept, encoding: .utf8), original)
+        XCTAssertEqual(ComposerDrafts(url: url).draft(for: c).text, "new")
+    }
+
     /// Sending clears the draft; a failed write must be surfaced rather than
     /// dropped, and the next save must retry the clear instead of the old text.
     func testAFailedClearIsSurfacedAndTheNextSaveRetriesIt() throws {

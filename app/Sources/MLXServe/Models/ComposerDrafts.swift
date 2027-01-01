@@ -20,6 +20,8 @@ final class ComposerDrafts {
     private let url: URL
     /// Where an unreadable store was kept, so the next save cannot destroy it.
     private(set) var unreadableURL: URL?
+    /// An unreadable store still sits at `url`: no save may overwrite it yet.
+    private var rescuePending = false
     /// The last read or write failure; nil once a save lands.
     private(set) var lastError: Error?
     /// The composer on screen: true when it took the attachments itself.
@@ -39,6 +41,7 @@ final class ComposerDrafts {
             lastError = error
             NSLog("[drafts] %@", "could not read composer drafts: \(error)")
             quarantineUnreadable()
+            rescuePending = unreadableURL == nil
         }
     }
 
@@ -94,6 +97,11 @@ final class ComposerDrafts {
     private func save() {
         let texts = drafts.filter { !$0.value.isBlank }.mapValues(\.text)
         guard texts != savedTexts else { return }
+        if rescuePending {
+            quarantineUnreadable()
+            rescuePending = unreadableURL == nil
+            guard !rescuePending else { return }
+        }
         do {
             let data = try JSONEncoder().encode(texts)
             try data.write(to: url, options: .atomic)
