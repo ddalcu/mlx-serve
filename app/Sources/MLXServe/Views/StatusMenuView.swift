@@ -730,7 +730,7 @@ struct StatusMenuView: View {
                 }
                 .buttonStyle(.borderless)
                 .foregroundStyle(copiedModelName == info.name ? .green : .secondary)
-                .hoverCard("Copy model name")
+                .plainLabel("Copy model name")
                 if unloadingIds.contains(info.name) {
                     ProgressView()
                         .controlSize(.mini)

@@ -391,7 +391,7 @@ private struct MicButton: View {
     let toggle: () -> Void
 
     var body: some View {
-        Button(action: toggle) {
+        let button = Button(action: toggle) {
             HStack(spacing: 4) {
                 Image(systemName: recorder.isRecording ? "stop.fill" : "mic.fill")
                     .font(.app(.callout, weight: .medium))
@@ -420,7 +420,11 @@ private struct MicButton: View {
             .frame(minWidth: ChatMetrics.composerControlSize, minHeight: ChatMetrics.composerControlSize)
         }
         .buttonStyle(.plain)
-        .hoverCard(recorder.isRecording ? "Stop recording and attach" : "Record audio for the model to hear")
+        if recorder.isRecording {
+            button.plainLabel("Stop recording and attach")
+        } else {
+            button.hoverCard("Record audio for the model to hear")
+        }
     }
 
     private func timeString(_ t: TimeInterval) -> String {
@@ -1731,7 +1735,7 @@ struct ChatSidebar: View {
                 }
                 .buttonStyle(.plain)
                 .padding(.trailing, ChatMetrics.sidebarRowInset)
-                .hoverCard("Delete chat")
+                .hoverCard(.deleteChat)
             }
         }
         .onHover { isHovered in
@@ -1814,7 +1818,7 @@ struct ChatSidebar: View {
                                 .foregroundStyle(.secondary)
                         }
                         .buttonStyle(.plain)
-                        .hoverCard("Pause session", "Stops it for now. Open it in the sidebar to resume.")
+                        .hoverCard(.pauseSession)
                     }
                     let closeButton = Button {
                         requestCloseTerminal(t.id)
@@ -1826,9 +1830,7 @@ struct ChatSidebar: View {
                     }
                     .buttonStyle(.plain)
                     if t.isActive {
-                        closeButton.hoverCard("End session",
-                                              warning: t.canSuspend && !terminals.sessions.closeNeedsConfirmation(t.id)
-                                                  ? "Stops whatever is running in it." : nil)
+                        closeButton.hoverCard(.endSession(asksFirst: terminals.sessions.closeNeedsConfirmation(t.id)))
                     } else {
                         closeButton.plainLabel("Close")
                     }
@@ -5665,7 +5667,7 @@ private struct StopProcessButton: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .hoverCard(HoverCard(title: L10n.format("Stop background process %@", handle)))
+        .hoverCard(.stopProcess(handle))
     }
 }
 

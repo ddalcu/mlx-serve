@@ -41,8 +41,8 @@ struct BrowserView: View {
         }
     }
 
-    private func navButton(_ symbol: String, help: String, enabled: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
+    @ViewBuilder private func navButton(_ symbol: String, help: String, enabled: Bool, action: @escaping () -> Void) -> some View {
+        let button = Button(action: action) {
             Image(systemName: symbol)
                 .font(.app(.title3))
                 .frame(width: 28, height: 28)
@@ -50,7 +50,11 @@ struct BrowserView: View {
         }
         .buttonStyle(.plain)
         .disabled(!enabled)
-        .hoverCard(help)
+        if help == "Stop" {
+            button.plainLabel(help)
+        } else {
+            button.hoverCard(help)
+        }
     }
 
     private func navigateToURL() {

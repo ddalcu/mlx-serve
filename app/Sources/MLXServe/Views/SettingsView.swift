@@ -1956,8 +1956,7 @@ private struct ProviderRow: View {
                     .onChange(of: entry.enabled) { _, _ in onCommit() }.font(.app(.body))
                 Button(role: .destructive, action: onDelete) { Image(systemName: "trash") }
                     .buttonStyle(.borderless)
-                    .hoverCard("Remove this provider",
-                               warning: entry.url.isEmpty && entry.apiKey.isEmpty ? nil : "This can't be undone.")
+                    .hoverCard(.removeProvider(entry))
             }
             HStack(spacing: 8) {
                 SecureField("api key", text: $entry.apiKey, prompt: Text(L10n.text("API key")))

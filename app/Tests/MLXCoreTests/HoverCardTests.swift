@@ -31,6 +31,36 @@ final class HoverCardTests: XCTestCase {
         }
     }
 
+    /// A window spread over two displays: the card belongs on the control's one.
+    func testTheCardUsesTheScreenUnderTheMiddleOfTheControl() {
+        let screens = [(frame: CGRect(x: 0, y: 0, width: 1000, height: 800),
+                        visible: CGRect(x: 0, y: 0, width: 1000, height: 775)),
+                       (frame: CGRect(x: 1000, y: 0, width: 1000, height: 800),
+                        visible: CGRect(x: 1000, y: 40, width: 1000, height: 735))]
+        func area(_ x: CGFloat) -> CGRect? {
+            HoverCard.visibleArea(under: CGRect(x: x, y: 400, width: 20, height: 20), screens: screens)
+        }
+        XCTAssertEqual(area(1500), screens[1].visible)
+        XCTAssertEqual(area(985), screens[0].visible, "middle still on the first")
+        XCTAssertEqual(area(995), screens[1].visible, "middle past the edge")
+        XCTAssertNil(area(5000), "off every screen: the caller falls back")
+    }
+
+    // MARK: - Red lines
+
+    func testAClickThatDeletesOrStopsSomethingSaysSo() {
+        let cards: [HoverCard] = [.deleteChat, .deleteTask, .pauseSession, .endSession(asksFirst: false),
+                                  .stopProcess("bg1"), .cancelSong,
+                                  .removeProvider(ProviderEntry(name: "", url: "http://x")),
+                                  .removeProvider(ProviderEntry(name: "", url: "", apiKeyEnv: "KEY"))]
+        for card in cards {
+            XCTAssertFalse(card.warning?.isEmpty ?? true, card.title)
+        }
+        XCTAssertNil(HoverCard.endSession(asksFirst: true).warning)
+        XCTAssertNil(HoverCard.removeProvider(ProviderEntry()).warning)
+        XCTAssertTrue(HoverCard.deleteTask.warning?.contains("files") == true)
+    }
+
     // MARK: - Accessibility
 
     /// `.help` used to give VoiceOver its words; the card has to keep doing it.

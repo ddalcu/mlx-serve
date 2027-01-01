@@ -382,7 +382,6 @@
 "The folder stays on disk." = "文件夹仍会保留在磁盘上。";
 "This chat stays as it is." = "当前对话保持不变。";
 "The same prompt gives a different result." = "相同的提示词会得到不同的结果。";
-"Copies everything except its wake phrase." = "复制除唤醒词以外的所有内容。";
 "Fetches only what is missing." = "只下载缺少的部分。";
 "Other quants of this model stay." = "此模型的其他量化版本会保留。";
 "Deletes the unfinished files. Finished ones stay." = "会删除未完成的文件，已完成的文件会保留。";
@@ -507,7 +506,6 @@
 "Engine serving this model" = "运行此模型的引擎";
 "Copy the entire log to the clipboard" = "将整个日志复制到剪贴板";
 "Copy the ssh command" = "复制 ssh 命令";
-"Paste it in Terminal to connect to this session." = "粘贴到终端即可连接到此会话。";
 "Copy this code block" = "复制此代码块";
 "Copy this message" = "复制这条消息";
 "Copy this reply" = "复制这条回复";
@@ -568,13 +566,14 @@
 "Delete Turn" = "删除这一轮";
 "Delete all completed, failed and cancelled runs" = "删除所有已完成、失败和已取消的运行记录";
 "Delete chat" = "删除聊天";
+"Removes the chat and its messages." = "移除该聊天及其消息。";
 "Delete every benchmark run kept on this Mac?" = "删除这台 Mac 上保存的所有基准测试记录？";
 "Delete model" = "删除模型";
 "Unlock to delete" = "解锁后删除";
 "Delete run" = "删除运行";
 "Delete saved…" = "删除已保存…";
 "Delete task" = "删除任务";
-"Removes the task and its past runs." = "移除该任务及其过往运行记录。";
+"Removes the task, its past runs and its files." = "移除该任务及其过往运行记录和文件。";
 "Delete the %@ build? Other quantizations of this model stay on disk." = "删除 %@ 构建版本？该模型的其他量化版本仍会保留在磁盘上。";
 "Delete the %@ quant? Other quants of this model stay on disk." = "删除 %@ 量化版本？该模型的其他量化版本仍会保留在磁盘上。";
 "Delete this agent" = "删除此 Agent";
@@ -1632,6 +1631,7 @@
 "Stop AI Radio" = "停止 AI 电台";
 "Stop Server" = "停止服务器";
 "Stop background process %@" = "停止后台进程 %@";
+"Ends the process right away." = "立即结束该进程。";
 "Stop dictation" = "停止口述";
 "Stop listening without ending voice" = "停止聆听但不结束语音模式";
 "Stop preview" = "停止试听";
@@ -2179,6 +2179,7 @@
 "Joining shots…" = "正在拼接镜头…";
 "Shot %lld of %lld: %@" = "镜头 %lld/%lld：%@";
 "Cancel generation" = "取消生成";
+"The unfinished track is lost." = "尚未完成的曲目会丢失。";
 "%@, %lld steps%@, %lld shots · %@" = "%@，%lld 步%@，%lld 个镜头 · %@";
 "Waiting for the model…" = "正在等待模型…";
 "The model used its whole token budget thinking and wrote nothing. Try again." = "模型把全部 token 预算都用在了思考上，没有写出内容。请重试。";

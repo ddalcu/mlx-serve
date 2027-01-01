@@ -620,14 +620,14 @@ private struct AgentEditor: View {
             Button(action: onDuplicate) {
                 Image(systemName: "plus.square.on.square")
             }
-            .hoverCard("Duplicate this agent", "Copies everything except its wake phrase.")
+            .plainLabel("Duplicate this agent")
         }
         if !readOnly {
             ToolbarItem {
                 Button(action: onDelete) {
                     Image(systemName: "trash")
                 }
-                .hoverCard("Delete this agent")
+                .plainLabel("Delete this agent")
             }
         }
     }

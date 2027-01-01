@@ -544,10 +544,10 @@ struct MusicGenView: View {
                             Spacer()
                             if clipPlayer.playingPath == url.path {
                                 Button { clipPlayer.stop() } label: { Image(systemName: "stop.circle.fill") }
-                                    .buttonStyle(.borderless).hoverCard("Stop preview")
+                                    .buttonStyle(.borderless).plainLabel("Stop preview")
                             } else {
                                 Button { clipPlayer.play(url.path) } label: { Image(systemName: "play.circle") }
-                                    .buttonStyle(.borderless).hoverCard("Preview source")
+                                    .buttonStyle(.borderless).plainLabel("Preview source")
                             }
                             Button { clearSource() } label: { Image(systemName: "xmark.circle.fill") }
                                 .buttonStyle(.borderless).foregroundStyle(.secondary).hoverCard("Clear source")
@@ -677,10 +677,10 @@ struct MusicGenView: View {
                         Spacer()
                         if clipPlayer.playingPath == url.path {
                             Button { clipPlayer.stop() } label: { Image(systemName: "stop.circle.fill") }
-                                .buttonStyle(.borderless).hoverCard("Stop preview")
+                                .buttonStyle(.borderless).plainLabel("Stop preview")
                         } else {
                             Button { clipPlayer.play(url.path) } label: { Image(systemName: "play.circle") }
-                                .buttonStyle(.borderless).hoverCard("Preview reference")
+                                .buttonStyle(.borderless).plainLabel("Preview reference")
                         }
                         Button { clearReference() } label: { Image(systemName: "xmark.circle.fill") }
                             .buttonStyle(.borderless).foregroundStyle(.secondary).hoverCard("Clear reference")
@@ -1046,7 +1046,7 @@ struct MusicGenView: View {
                     Image(systemName: "stop.fill").font(.app(.body))
                 }
                 .buttonStyle(.bordered)
-                .hoverCard("Cancel generation")
+                .hoverCard(.cancelSong)
             } else {
                 Button { tryGenerate() } label: {
                     Label("Generate", systemImage: "music.note").font(.app(.body)).frame(maxWidth: .infinity)

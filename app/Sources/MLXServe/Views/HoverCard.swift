@@ -18,7 +18,7 @@ struct HoverCard: Equatable {
     var state: OnOff? = nil
     /// Only a shortcut the app really registers, spelled as the menus do ("⌘N").
     var shortcut: String? = nil
-    /// Only when a click cannot be undone and nothing asks first.
+    /// Only when a click deletes or stops something: what is lost.
     var warning: String? = nil
 
     /// Long enough that crossing a row of icons doesn't flash a card for each.
@@ -26,6 +26,12 @@ struct HoverCard: Equatable {
 
     /// What VoiceOver reads after the title.
     var hint: String { [body, detail, warning].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " ") }
+
+    /// The usable area of the screen under the control's middle: a window spread
+    /// over two displays counts as being on only one of them.
+    static func visibleArea(under control: CGRect, screens: [(frame: CGRect, visible: CGRect)]) -> CGRect? {
+        screens.first { $0.frame.contains(CGPoint(x: control.midX, y: control.midY)) }?.visible
+    }
 
     /// The card's bottom-left corner, in screen coordinates (y points up): above
     /// the control and lined up with its left edge, below it when the top of the
@@ -35,6 +41,43 @@ struct HoverCard: Equatable {
         let y = above + card.height <= screen.maxY ? above : control.minY - gap - card.height
         return CGPoint(x: max(screen.minX, min(control.minX, screen.maxX - card.width)),
                        y: max(screen.minY, y))
+    }
+}
+
+extension HoverCard {
+    static var deleteChat: HoverCard {
+        HoverCard(title: L10n.text("Delete chat"), warning: L10n.text("Removes the chat and its messages."))
+    }
+
+    static var deleteTask: HoverCard {
+        HoverCard(title: L10n.text("Delete task"),
+                  warning: L10n.text("Removes the task, its past runs and its files."))
+    }
+
+    static var pauseSession: HoverCard {
+        HoverCard(title: L10n.text("Pause session"),
+                  body: L10n.text("Stops it for now. Open it in the sidebar to resume."),
+                  warning: L10n.text("Stops whatever is running in it."))
+    }
+
+    static func endSession(asksFirst: Bool) -> HoverCard {
+        HoverCard(title: L10n.text("End session"),
+                  warning: asksFirst ? nil : L10n.text("Stops whatever is running in it."))
+    }
+
+    static func stopProcess(_ handle: String) -> HoverCard {
+        HoverCard(title: L10n.format("Stop background process %@", handle),
+                  warning: L10n.text("Ends the process right away."))
+    }
+
+    static var cancelSong: HoverCard {
+        HoverCard(title: L10n.text("Cancel generation"), warning: L10n.text("The unfinished track is lost."))
+    }
+
+    static func removeProvider(_ entry: ProviderEntry) -> HoverCard {
+        let blank = entry.url.isEmpty && entry.apiKey.isEmpty && entry.apiKeyEnv.isEmpty
+        return HoverCard(title: L10n.text("Remove this provider"),
+                         warning: blank ? nil : L10n.text("This can't be undone."))
     }
 }
 
@@ -194,7 +237,9 @@ final class HoverCardPanel: NSPanel {
     override var canBecomeMain: Bool { false }
 
     func show(_ card: HoverCard, over control: CGRect, of owner: NSWindow) {
-        guard let screen = (owner.screen ?? NSScreen.main)?.visibleFrame else { return }
+        let screens = NSScreen.screens.map { (frame: $0.frame, visible: $0.visibleFrame) }
+        guard let screen = HoverCard.visibleArea(under: control, screens: screens)
+            ?? (owner.screen ?? NSScreen.main)?.visibleFrame else { return }
         let hosting = NSHostingView(rootView: HoverCardView(card: card))
         let size = hosting.fittingSize
         let glass = NSGlassEffectView()

@@ -16,7 +16,7 @@ struct TransferControls: View {
                     .foregroundStyle(paused ? AnyShapeStyle(.tint) : AnyShapeStyle(.secondary))
             }
             .buttonStyle(.plain)
-            .hoverCard(paused ? "Resume download" : "Pause download")
+            .plainLabel(paused ? "Resume download" : "Pause download")
             Button(action: onCancel) {
                 Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
             }

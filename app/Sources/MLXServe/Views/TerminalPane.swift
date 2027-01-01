@@ -176,7 +176,7 @@ struct TerminalPane: View {
                         .labelStyle(.iconOnly).font(.app(.body))
                 }
                 .buttonStyle(.borderless)
-                .hoverCard("Copy the ssh command", "Paste it in Terminal to connect to this session.")
+                .plainLabel("Copy the ssh command")
             }
         }
     }

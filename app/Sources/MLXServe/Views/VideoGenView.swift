@@ -1954,7 +1954,7 @@ struct VideoGenView: View {
                 Image(systemName: audioPlayer?.isPlaying == true ? "stop.circle.fill" : "play.circle")
             }
             .buttonStyle(.borderless)
-            .hoverCard(audioPlayer?.isPlaying == true ? "Stop preview" : "Preview the clip")
+            .plainLabel(audioPlayer?.isPlaying == true ? "Stop preview" : "Preview the clip")
             Button(action: clear) {
                 Image(systemName: "multiply.circle.fill")
             }

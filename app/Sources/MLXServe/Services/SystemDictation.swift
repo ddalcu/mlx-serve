@@ -212,7 +212,7 @@ final class ShortcutHUD {
             Button { [weak self] in
                 if let cancel { cancel() } else { self?.hide() }
             } label: { Image(systemName: "xmark.circle.fill") }
-            .buttonStyle(.plain).hoverCard("Cancel")
+            .buttonStyle(.plain).plainLabel("Cancel")
         }
         .padding(.horizontal, 18).padding(.vertical, 12)
         .background(.regularMaterial, in: Capsule()))
