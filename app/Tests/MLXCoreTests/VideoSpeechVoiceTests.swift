@@ -61,6 +61,36 @@ final class VideoSpeechVoiceTests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testACommunityPackThatCannotBeUsedDoesNotBeatKokoro() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("VideoSpeech-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: root) }
+        func write(_ repo: String, _ files: [String: String]) throws {
+            for (name, text) in files {
+                let file = root.appendingPathComponent(repo).appendingPathComponent(name)
+                try fm.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try Data(text.utf8).write(to: file)
+            }
+        }
+        let kokoro = AudioModelPreset.kokoro82M
+        try write(kokoro.repo, Dictionary(uniqueKeysWithValues: kokoro.bundle.components[0].readyMarkers.map { ($0, "{}") }))
+        func pick() -> String? {
+            VideoGenView.resolveSpeechPreset(models: [info("local/pack", arch: "qwen3_tts")], roots: [root.path])?.repo
+        }
+        let codec = "speech_tokenizer/model.safetensors"
+        func config(_ type: String) -> String { #"{"model_type":"qwen3_tts","tts_model_type":"\#(type)"}"# }
+
+        try write("local/pack", ["config.json": config("base"), "model.safetensors": "{}"])
+        XCTAssertEqual(pick(), kokoro.repo, "still downloading")
+        try write("local/pack", [codec: "{}"])
+        XCTAssertEqual(pick(), "local/pack")
+        for type in ["custom_voice", "voice_design"] {
+            try write("local/pack", ["config.json": config(type)])
+            XCTAssertEqual(pick(), kokoro.repo, type)
+        }
+    }
+
     private func info(_ name: String, arch: String) -> ModelInfo {
         ModelInfo(name: name, quantBits: 4, layers: 0, hiddenSize: 0, vocabSize: 0,
                   contextLength: 0, modelMaxTokens: 0, architecture: arch, capabilities: ["audio"])

@@ -1825,8 +1825,12 @@ struct VideoGenView: View {
     static func resolveSpeechPreset(models: [ModelInfo] = [],
                                     roots: [String] = ModelRoots.readRoots()) -> AudioModelPreset? {
         speechPreset(models: models) { preset in
-            preset.bundle.components.allSatisfy { DownloadManager.componentReady($0, roots: roots) }
-                || ServerManager.hasLocalModel(preset.id, in: models)
+            // CustomVoice and VoiceDesign packs need a voice this page does not ask for.
+            if preset.backend == .qwen3, VoicePack.read(preset.repo, roots: roots)?.canClone == false { return false }
+            if preset.bundle.components.allSatisfy({ DownloadManager.componentReady($0, roots: roots) }) { return true }
+            // The server lists an unfinished pack too, so it only speaks for a folder we cannot see.
+            return ServerManager.resolveModelDir(repo: preset.repo, roots: roots) == nil
+                && ServerManager.hasLocalModel(preset.id, in: models)
         }
     }
 

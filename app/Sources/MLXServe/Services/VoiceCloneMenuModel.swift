@@ -15,8 +15,8 @@ struct VoicePack: Decodable {
     }
 
     @MainActor
-    static func read(_ id: String) -> VoicePack? {
-        guard let dir = ServerManager.resolveModelDir(repo: id),
+    static func read(_ id: String, roots: [String] = ModelRoots.readRoots()) -> VoicePack? {
+        guard let dir = ServerManager.resolveModelDir(repo: id, roots: roots),
               let data = try? Data(contentsOf: URL(fileURLWithPath: dir).appendingPathComponent("config.json")) else { return nil }
         return try? JSONDecoder().decode(Self.self, from: data)
     }
