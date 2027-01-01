@@ -592,7 +592,7 @@ private struct RestartBanner: View {
                 Text(L10n.text("Some changes require a server restart"))
                     .font(.app(.subheadline).weight(.semibold))
                 Text(L10n.text("Click Restart Now to apply, or Discard to revert the unsaved server-launch fields."))
-                    .font(.app(.caption))
+                    .font(.app(.explainer))
                     .foregroundStyle(.secondary)
             }
             Spacer()
@@ -700,7 +700,7 @@ private struct SettingsSection<Content: View>: View {
                         SettingsEngineBadges(engines: category.applicableEngines)
                     }
                     Text(L10n.text(subtitle))
-                        .font(.app(.caption))
+                        .font(.app(.explainer))
                         .foregroundStyle(.secondary)
                 }
             }
@@ -1114,7 +1114,7 @@ private struct LanSharingSectionContent: View {
         return VStack(alignment: .leading, spacing: 4) {
             if names.isEmpty {
                 Text(L10n.text("No local models yet — download one first."))
-                    .font(.app(.caption))
+                    .font(.app(.explainer))
                     .foregroundStyle(.tertiary)
             }
             ForEach(names, id: \.self) { name in
@@ -1252,7 +1252,7 @@ private struct ThunderboltClusterSectionContent: View {
                     status(L10n.format("%@ is waiting to pair with this Mac.", leader), "bolt.horizontal.circle", .accentColor)
                     if !haveIt {
                         Text(L10n.format("It runs %@, which this Mac doesn't have. Download the same model here to join.", model))
-                            .font(.app(.caption)).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                            .font(.app(.explainer)).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
                     }
                     HStack(spacing: 12) {
                         Button { pairing { await ThunderboltPairing.join(appState: appState, ports: ports) } } label: {
@@ -1380,7 +1380,7 @@ private struct ThunderboltClusterSectionContent: View {
             Text(L10n.format("About %@ on this Mac and %@ on %@.",
                              MemoryInfo.format(share.here), MemoryInfo.format(share.there), otherName))
         }
-        .font(.app(.caption2)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        .font(.app(.explainer)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
     }
 
     private var unpairButton: some View {
@@ -1596,7 +1596,7 @@ private struct ClusterMapView: View {
                 }
                 if let together {
                     Text(verbatim: together)
-                        .font(.app(.caption)).foregroundStyle(.secondary)
+                        .font(.app(.explainer)).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 Divider()
@@ -1606,7 +1606,7 @@ private struct ClusterMapView: View {
                     Text(appState.serverOptions.lanDiscoverEnabled
                          ? L10n.text("No other machines found yet. They show up here when they share models.")
                          : L10n.text("Turn on finding network models below to see your other machines."))
-                        .font(.app(.caption)).foregroundStyle(.secondary)
+                        .font(.app(.explainer)).foregroundStyle(.secondary)
                 } else {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(alignment: .top, spacing: 20) {
@@ -1720,7 +1720,7 @@ private struct VideoClusterAdviceRow: View {
         let advice = ClusterVideoAdvice.of(cluster)
         VStack(alignment: .leading, spacing: 4) {
             Label {
-                Text(verbatim: advice.text(worker: cluster.workerName)).font(.app(.caption))
+                Text(verbatim: advice.text(worker: cluster.workerName)).font(.app(.explainer))
             } icon: {
                 Image(systemName: { if case .tooSlow = advice { return "tortoise" } else { return "bolt.horizontal" } }())
                     .foregroundStyle({ if case .tooSlow = advice { return Color.orange } else { return Color.accentColor } }())
@@ -1855,7 +1855,7 @@ private struct ProvidersSectionContent: View {
         VStack(alignment: .leading, spacing: 8) {
             if formState.providerEntries.isEmpty {
                 Text(L10n.text("No providers yet."))
-                    .font(.app(.caption))
+                    .font(.app(.explainer))
                     .foregroundStyle(.tertiary)
             }
             ForEach($formState.providerEntries) { $entry in
@@ -2947,7 +2947,7 @@ private struct NeuralEngineSectionContent: View {
                         .toggleStyle(.switch)
                     if let caution = AnePrefillAdvice.liveCaution {
                         Text(L10n.text(caution))
-                            .font(.app(.caption2))
+                            .font(.app(.explainer))
                             .foregroundStyle(.orange)
                             .multilineTextAlignment(.trailing)
                             .fixedSize(horizontal: false, vertical: true)
@@ -3679,7 +3679,7 @@ private struct VoiceCloneSectionContent: View {
             if !lfm3Ready {
                 HStack(spacing: 8) {
                     Text(L10n.text("Speaking needs LFM3 Audio 2B (about 2.5 GB)."))
-                        .font(.app(.caption)).foregroundStyle(.secondary)
+                        .font(.app(.explainer)).foregroundStyle(.secondary)
                     Button {
                         downloads.start(repoId: LFM3Voice.repo) {
                             appState.refreshModels()
@@ -3743,7 +3743,7 @@ private struct VoiceCloneSectionContent: View {
                         .help("Remove the clip — voice mode falls back to the system voice")
                 } else {
                     Text(L10n.text("None — voice mode uses the system voice."))
-                        .font(.app(.caption)).foregroundStyle(.secondary)
+                        .font(.app(.explainer)).foregroundStyle(.secondary)
                 }
             }
             HStack(spacing: 8) {
@@ -4320,7 +4320,7 @@ struct CustomVoiceFields: View {
             }
             if choices.isEmpty || (!config.model.isEmpty && selected == nil) {
                 Text("Speech model unavailable. Check installed models and server status.")
-                    .font(.app(.caption)).foregroundStyle(.secondary)
+                    .font(.app(.explainer)).foregroundStyle(.secondary)
             }
             if !config.model.isEmpty {
                 Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 8) {
