@@ -276,6 +276,32 @@ final class DownloadManagerTransferTests: XCTestCase {
         XCTAssertTrue(refetched.isEmpty, "the finished file was downloaded again: \(refetched.map(\.path))")
     }
 
+    /// A matching final size says nothing about who owns a `.partial` beside it:
+    /// cleanup drops only an orphaned sidecar, never a live partial.
+    func testAStaleSidecarCleanupLeavesALivePartialAlone() async throws {
+        let files = Self.fixtureFiles()
+        let dir = try writeModel(repoId, files)
+        let model = (dir as NSString).appendingPathComponent("model.safetensors")
+        let partial = model + ".partial"
+        let partialBytes = Data("in-flight".utf8)
+        try partialBytes.write(to: URL(fileURLWithPath: partial))
+        let size = Int64(try XCTUnwrap(files.first { $0.0 == "model.safetensors" }).1.count)
+        ChunkedResumeState(fileSize: size, chunks: [
+            .init(start: 0, end: size - 1, done: 0),
+        ]).save(forPartial: partial)
+        HuggingFaceStubProtocol.serve(repo: repoId, files: files)
+        let manager = DownloadManager(modelsRoot: tempRoot)
+
+        await manager.download(repoId: repoId)
+
+        XCTAssertEqual(manager.downloads[repoId]?.status, .completed,
+                       "error: \(manager.downloads[repoId]?.error ?? "-")")
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: partial)), partialBytes,
+                       "a live partial must survive cleanup")
+        XCTAssertTrue(FileManager.default.fileExists(
+            atPath: ChunkedResumeState.sidecarPath(forPartial: partial)))
+    }
+
     private func writeModel(_ repo: String, _ files: [(String, Data)]) throws -> String {
         let dir = DownloadManager.newLayoutDir(rootDir: tempRoot, repoId: repo)
         try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)

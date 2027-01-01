@@ -945,11 +945,12 @@ class DownloadManager: ObservableObject {
                 if let attrs = try? FileManager.default.attributesOfItem(atPath: destPath),
                    let existingSize = attrs[.size] as? Int64,
                    existingSize == fileSize && fileSize > 0 {
-                    // The bytes are the listing's, so a quit between the rename
-                    // and the sidecar's removal must not leave the marker behind:
-                    // it would read as an unfinished fetch forever.
-                    try? FileManager.default.removeItem(atPath: partialPath)
-                    ChunkedResumeState.remove(forPartial: partialPath)
+                    // A quit between the rename and the sidecar's removal leaves
+                    // a marker that reads as unfinished forever; drop it only
+                    // then — a live `.partial` may belong to another transfer.
+                    if !FileManager.default.fileExists(atPath: partialPath) {
+                        ChunkedResumeState.remove(forPartial: partialPath)
+                    }
                     downloadedSize += fileSize
                     let progress = totalSize > 0 ? Double(downloadedSize) / Double(totalSize) : 0
                     updateDownload(repoId) {
@@ -1143,18 +1144,20 @@ class DownloadManager: ObservableObject {
     }
 
     /// Whether a `…-0000N-of-0000M.safetensors` name declares a shard the folder
-    /// lacks; nil when the folder holds no numbered shard.
+    /// lacks, or its siblings disagree on the total; nil when the folder holds
+    /// no numbered shard.
     nonisolated static func missingNumberedShards(inDir dir: String) -> Bool? {
         let files = (try? FileManager.default.contentsOfDirectory(atPath: dir)) ?? []
-        var groups: [String: (count: Int, have: Set<Int>)] = [:]
+        var groups: [String: (count: Int, have: Set<Int>, consistent: Bool)] = [:]
         for f in files {
             guard let shard = numberedShard(f) else { continue }
-            var group = groups[shard.prefix] ?? (count: shard.count, have: [])
+            var group = groups[shard.prefix] ?? (count: shard.count, have: [], consistent: true)
+            if shard.count != group.count { group.consistent = false }
             group.have.insert(shard.index)
             groups[shard.prefix] = group
         }
         guard !groups.isEmpty else { return nil }
-        return groups.values.contains { $0.have.count < $0.count }
+        return groups.values.contains { !$0.consistent || $0.have.count < $0.count }
     }
 
     /// `model-00001-of-00003.safetensors` -> ("model", 1, 3); nil for any other name.

@@ -114,6 +114,22 @@ final class DrafterDownloadReadyTests: XCTestCase {
         XCTAssertTrue(manager.gemUnfinished(separate, modelDir: modelsRoot))
     }
 
+    /// Shards whose names declare different totals are not one set: a mixed
+    /// 1-of-2, 2-of-3, 3-of-3 folder must not read as ready.
+    func testShardsWithInconsistentTotalsAreNotReady() throws {
+        let dir = DownloadManager.gemDir(repo: separate.repo, root: draftersRoot)
+        try write(dir, files: [
+            "config.json",
+            "model-00001-of-00002.safetensors",
+            "model-00002-of-00003.safetensors",
+            "model-00003-of-00003.safetensors",
+        ])
+        let manager = DownloadManager(modelsRoot: modelsRoot, draftersRoot: draftersRoot)
+        XCTAssertEqual(DownloadManager.missingNumberedShards(inDir: dir), true)
+        XCTAssertFalse(DownloadManager.gemFolderReady(dir))
+        XCTAssertNil(manager.gemPath(separate, modelDir: modelsRoot))
+    }
+
     func testDownloadedGemReposSkipsAnUnfinishedOne() throws {
         let finished = "z-lab/Qwen3.8-27B-DFlash2"
         try write(DownloadManager.gemDir(repo: separate.repo, root: draftersRoot),
