@@ -475,8 +475,15 @@ final class TaskScheduler: ObservableObject {
     /// so a run that recovered from an earlier error still completed.
     nonisolated static func outcome(of messages: [ChatMessage]) -> (status: RunStatus, summary: String?) {
         guard let last = messages.last else { return (.failed, "Run produced no output.") }
-        if last.errorNotice != nil || last.isLegacyFailure {
-            return (.failed, String((last.errorNotice?.message ?? last.content).prefix(280)))
+        if let message = last.errorNotice?.message ?? last.serverError {
+            return (.failed, String(message.prefix(280)))
+        }
+        if last.truncationNotice?.cause == .repetitionLoop {
+            return (.failed, L10n.text("Stopped because the model kept repeating itself."))
+        }
+        if last.toolCallId != nil { return (.failed, L10n.text("Run ended before the model answered.")) }
+        if last.role == .assistant, ChatTurnEngine.giveUpTexts.contains(last.content) {
+            return (.failed, String(last.content.prefix(280)))
         }
         return (.completed, lastAssistantText(messages))
     }

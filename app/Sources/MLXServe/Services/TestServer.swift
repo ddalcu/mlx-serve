@@ -395,7 +395,7 @@ class TestServer {
                     appState.updateLastMessage(in: sessionId, reasoning: text)
                 case .usage(let usage):
                     appState.updateLastMessage(in: sessionId, usage: usage)
-                case .toolCalls, .truncated, .done:
+                case .toolCalls, .truncated, .serverError, .done:
                     break
                 }
             }
@@ -545,7 +545,7 @@ class TestServer {
                         truncationCause = cause
                         maxTokensHit = true
                         appState.updateLastMessage(in: sessionId, truncation: .init(cause: cause, maxTokens: 0))
-                    case .done:
+                    case .serverError, .done:
                         break
                     }
                 }

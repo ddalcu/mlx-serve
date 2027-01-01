@@ -935,6 +935,8 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
                     setLiveTokens(usage.completionTokens, for: sessionId)   // reconcile to the authoritative count
                 case .toolCalls:
                     break
+                case .serverError(let message):
+                    appState.updateLastMessage(in: sessionId, serverError: message)
                 case .truncated(let cause):
                     // Plain chat is a single, always-terminal response — show the
                     // notice immediately (no agent loop to stack it). It rides the
@@ -974,6 +976,13 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
     }
 
     // MARK: - Agent mode (native tool calling)
+
+    nonisolated static let maxToolRounds = 150
+    nonisolated static let noResponseText = "The model couldn't generate a response. Try rephrasing or starting a new chat."
+    nonisolated static let stuckText = "Stopped: the last \(AgentEngine.StuckDetector.limit) tool-call rounds all failed without making progress (often an unrecognized tool name). Tell me how you'd like to proceed."
+    nonisolated static let roundLimitText = "(Agent stopped after \(maxToolRounds) tool call rounds)"
+    /// Rows the loop writes itself when it gives up; they are not an answer.
+    nonisolated static let giveUpTexts: Set<String> = [noResponseText, stuckText, roundLimitText]
 
     /// The reply placeholder shown while MCP servers connect and the request is
     /// built; the round's own streaming message replaces it. Without it the chat
@@ -1097,7 +1106,7 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
             mediaProgress = nil
             mediaProgressSessionId = nil
         }
-        let maxIterations = 150
+        let maxIterations = Self.maxToolRounds
         let padRetryPolicy = RetryPolicy.aggressive
         let repetition = AgentEngine.RepetitionTracker()
         // Bail out if the model spends several rounds where every tool call
@@ -1312,6 +1321,8 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
                         self.setLiveTokens(usage.completionTokens, for: sessionId)   // reconcile to the authoritative count
                     case .toolCalls(let calls):
                         tcs = calls
+                    case .serverError(let message):
+                        appState.updateLastMessage(in: sessionId, serverError: message)
                     case .truncated(let c):
                         // Just record it. The notice is surfaced once at the
                         // turn's terminal exit (see below) — appending here, per
@@ -1398,7 +1409,7 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
                         try? await Task.sleep(nanoseconds: delay)
                         continue
                     }
-                    let errorMsg = ChatMessage(role: .assistant, content: "The model couldn't generate a response. Try rephrasing or starting a new chat.")
+                    let errorMsg = ChatMessage(role: .assistant, content: Self.noResponseText)
                     appState.appendMessage(to: sessionId, message: errorMsg)
                     return
                 }
@@ -1668,7 +1679,7 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
             // (every tool call failed/blocked) rather than grinding to the cap.
             stuck.record(outputs: roundOutputs)
             if stuck.isStuck {
-                let msg = ChatMessage(role: .assistant, content: "Stopped: the last \(AgentEngine.StuckDetector.limit) tool-call rounds all failed without making progress (often an unrecognized tool name). Tell me how you'd like to proceed.")
+                let msg = ChatMessage(role: .assistant, content: Self.stuckText)
                 appState.appendMessage(to: sessionId, message: msg)
                 return
             }
@@ -1680,7 +1691,7 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
         }
 
         // Max iterations reached
-        let msg = ChatMessage(role: .assistant, content: "(Agent stopped after \(maxIterations) tool call rounds)")
+        let msg = ChatMessage(role: .assistant, content: Self.roundLimitText)
         appState.appendMessage(to: sessionId, message: msg)
     }
 

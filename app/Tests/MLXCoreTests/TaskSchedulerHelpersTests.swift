@@ -65,18 +65,70 @@ final class TaskSchedulerHelpersTests: XCTestCase {
 
     // MARK: - Run outcome
 
-    func testRunEndingOnAnErrorFailsAndARecoveredOneCompletes() {
+    private let goal = ChatMessage(role: .user, content: "go")
+
+    private func toolResult(_ content: String) -> ChatMessage {
+        var message = ChatMessage(role: .system, content: content)
+        message.toolCallId = "call-1"
+        message.toolName = "readFile"
+        return message
+    }
+
+    func testRunEndingOnAnErrorFails() {
         var failure = ChatMessage(role: .assistant, content: "")
         failure.errorNotice = ChatErrorNotice(kind: .generic, message: "HTTP 500: boom")
-        let goal = ChatMessage(role: .user, content: "go")
-
         let failed = TaskScheduler.outcome(of: [goal, failure])
         XCTAssertEqual(failed.status, .failed)
         XCTAssertEqual(failed.summary, "HTTP 500: boom")
+    }
 
-        let recovered = TaskScheduler.outcome(of: [goal, failure, ChatMessage(role: .assistant, content: "done")])
+    func testRunThatRecoveredFromAFailedToolCompletes() {
+        let recovered = TaskScheduler.outcome(of: [
+            goal, toolResult("Error: no such file"), ChatMessage(role: .assistant, content: "done")])
         XCTAssertEqual(recovered.status, .completed)
         XCTAssertEqual(recovered.summary, "done")
+    }
+
+    func testAnAnswerQuotingAGiveUpMessageCompletes() {
+        for answer in ["The log says: couldn't generate a response. Restarting fixes it.",
+                       "It printed \"(Agent stopped after 150 tool call rounds)\" and quit."] {
+            let outcome = TaskScheduler.outcome(of: [goal, ChatMessage(role: .assistant, content: answer)])
+            XCTAssertEqual(outcome.status, .completed, answer)
+        }
+    }
+
+    func testRunTheEngineGaveUpOnFails() {
+        for text in ["The model couldn't generate a response. Try rephrasing or starting a new chat.",
+                     "Stopped: the last 5 tool-call rounds all failed without making progress (often an unrecognized tool name). Tell me how you'd like to proceed.",
+                     "(Agent stopped after 150 tool call rounds)"] {
+            let outcome = TaskScheduler.outcome(of: [goal, ChatMessage(role: .assistant, content: text)])
+            XCTAssertEqual(outcome.status, .failed, text)
+            XCTAssertEqual(outcome.summary, text)
+        }
+    }
+
+    func testRunCutByARepetitionLoopFails() {
+        var looped = ChatMessage(role: .assistant, content: "again again again")
+        looped.truncationNotice = TruncationNotice.Notice(cause: .repetitionLoop, maxTokens: 16)
+        let outcome = TaskScheduler.outcome(of: [goal, looped])
+        XCTAssertEqual(outcome.status, .failed)
+        XCTAssertEqual(outcome.summary, "Stopped because the model kept repeating itself.")
+
+        looped.truncationNotice = TruncationNotice.Notice(cause: .maxTokens, maxTokens: 16)
+        XCTAssertEqual(TaskScheduler.outcome(of: [goal, looped]).status, .completed)
+    }
+
+    func testRunEndingOnAToolResultFails() {
+        let outcome = TaskScheduler.outcome(of: [goal, toolResult("file contents")])
+        XCTAssertEqual(outcome.status, .failed)
+        XCTAssertEqual(outcome.summary, "Run ended before the model answered.")
+    }
+
+    func testAFailedRunReportsWhyToTelegram() {
+        let outcome = TaskScheduler.outcome(of: [goal, toolResult("file contents")])
+        let text = TelegramBridge.taskResultText(title: "Digest", completed: outcome.status == .completed,
+                                                 body: outcome.summary)
+        XCTAssertEqual(text, "⚠️ Task “Digest” failed\n\nRun ended before the model answered.")
     }
 
     func testRunWithNoOutputAtAllFails() {

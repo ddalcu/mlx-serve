@@ -381,6 +381,8 @@ struct ChatMessage: Identifiable, Codable, Equatable {
     /// reader keep reading `content` and never learn this field exists.
     var revisions: [MessageRevision] = []
     var activeRevision: Int = 0
+    /// The server's message when the reply broke off mid-stream.
+    var serverError: String? = nil
     var isLegacyFailure: Bool { role == .assistant && content.contains("couldn't generate a response") }
 
     enum Role: String, Codable {
@@ -405,7 +407,7 @@ struct ChatMessage: Identifiable, Codable, Equatable {
         case agentPlan, toolResults, isAgentSummary
         case promptTokens, completionTokens, tokensPerSecond, thinkingSeconds
         case toolCallId, toolName, toolCalls, images, videos, audio, failedRetry, processHandles
-        case errorNotice, media, truncationNotice, revisions, activeRevision
+        case errorNotice, media, truncationNotice, revisions, activeRevision, serverError
     }
 
     init(from decoder: Decoder) throws {
@@ -436,6 +438,7 @@ struct ChatMessage: Identifiable, Codable, Equatable {
         errorNotice = try c.decodeIfPresent(ChatErrorNotice.self, forKey: .errorNotice)
         // Tolerant: a cause this build doesn't know must not fail the message.
         truncationNotice = (try? c.decodeIfPresent(TruncationNotice.Notice.self, forKey: .truncationNotice)) ?? nil
+        serverError = try c.decodeIfPresent(String.self, forKey: .serverError)
         // Tolerant, like every other optional here: a session written by an
         // older build has neither key and decodes as an ordinary reply.
         revisions = (try? c.decodeIfPresent([MessageRevision].self, forKey: .revisions)) ?? []

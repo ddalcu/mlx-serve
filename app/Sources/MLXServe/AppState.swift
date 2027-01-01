@@ -1578,12 +1578,13 @@ class AppState: ObservableObject {
     ///   The prompt count and the rate stay the latest generation's: the prompt
     ///   for a continuation already includes everything before it, and a rate
     ///   is not a quantity to sum.
-    func updateLastMessage(in sessionId: UUID, content: String? = nil, reasoning: String? = nil, streaming: Bool? = nil, usage: TokenUsage? = nil, addingCompletionTokens: Bool = false, truncation: TruncationNotice.Notice? = nil) {
+    func updateLastMessage(in sessionId: UUID, content: String? = nil, reasoning: String? = nil, streaming: Bool? = nil, usage: TokenUsage? = nil, addingCompletionTokens: Bool = false, truncation: TruncationNotice.Notice? = nil, serverError: String? = nil) {
         guard let sIdx = chatSessions.firstIndex(where: { $0.id == sessionId }),
               !chatSessions[sIdx].messages.isEmpty else { return }
         let mIdx = chatSessions[sIdx].messages.count - 1
         if let content { chatSessions[sIdx].messages[mIdx].content += content }
         if let truncation { chatSessions[sIdx].messages[mIdx].truncationNotice = truncation }
+        if let serverError { chatSessions[sIdx].messages[mIdx].serverError = serverError }
         if let usage {
             chatSessions[sIdx].messages[mIdx].promptTokens = usage.promptTokens
             chatSessions[sIdx].messages[mIdx].completionTokens = addingCompletionTokens

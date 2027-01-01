@@ -16,6 +16,8 @@ enum SSEEvent {
     /// the server's sibling `finish_details` (a max_tokens cap and a
     /// degenerate-tail loop cut share the one OpenAI value).
     case truncated(TruncationNotice.Cause)
+    /// The server failed mid-stream. Its text also arrives as `.content`.
+    case serverError(String)
     case done
 }
 
@@ -920,6 +922,7 @@ class APIClient {
             if let error = chunk["error"] as? [String: Any],
                let message = error["message"] as? String {
                 continuation.yield(.content("\n\n[Server Error: \(message)]"))
+                continuation.yield(.serverError(message))
                 continuation.yield(.done)
                 continuation.finish()
                 return
