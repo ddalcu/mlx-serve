@@ -3741,7 +3741,7 @@ private struct VoiceCloneSectionContent: View {
                         .font(.app(.caption)).lineLimit(1).truncationMode(.middle)
                     Button { clearVoice() } label: { Image(systemName: "xmark.circle.fill") }
                         .buttonStyle(.borderless).foregroundStyle(.secondary)
-                        .hoverCard("Remove the clip", "Voice mode falls back to the system voice.")
+                        .hoverCard(.removeVoiceClip(label: appState.serverOptions.voiceCloneLabel))
                 } else {
                     Text(L10n.text("None — voice mode uses the system voice."))
                         .font(.app(.caption)).foregroundStyle(.secondary)
@@ -3793,7 +3793,7 @@ private struct VoiceCloneSectionContent: View {
         do {
             let normalized = try AudioReference.normalizedReferenceWav(fromRecordedPCM: data)
             appState.serverOptions.voiceClonePath = VoiceCloneClipStore.persist(normalized)
-            appState.serverOptions.voiceCloneLabel = "Recorded clip"
+            appState.serverOptions.voiceCloneLabel = AudioReference.recordedLabel
             appState.serverOptions.voiceCloneEnabled = true
         } catch {
             voiceError = error.localizedDescription

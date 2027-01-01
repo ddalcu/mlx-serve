@@ -3035,6 +3035,9 @@
 "The next sandboxed command starts it again." = "下一条沙盒命令会重新启动它。";
 "Stops everything running in it, including terminal sessions." = "其中运行的所有内容都会停止，包括终端会话。";
 "The recording is deleted." = "录音将被删除。";
+"You'll need to record it again." = "之后需要重新录制。";
+"You can't resume this session afterwards." = "关闭后无法再继续此会话。";
+"Removes this turn's tool calls and results." = "会移除本轮的工具调用和结果。";
 "Start the Agent Sandbox" = "启动 Agent 沙盒";
 "Voice chat silence" = "语音对话静音等待时间";
 "How long hands-free voice chat waits after you stop speaking before sending your turn." = "免提语音对话中，停止说话后等待多久再发送本轮内容。";

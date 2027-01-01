@@ -29,7 +29,7 @@ struct PaneTitleBar: View {
             }
             .buttonStyle(.plain)
             .onHover { hovering = $0 }
-            .hoverCard(addHelp)
+            .plainLabel(addHelp)   // in the toolbar
         }
         // Breathing room from the column's leading edge; the toolbar gives none
         // once the shared background is off.

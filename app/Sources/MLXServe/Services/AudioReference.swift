@@ -30,6 +30,8 @@ enum AudioReference {
     }
 
     private static let recordedPrefix = "ref-recorded-"
+    /// What Settings stores as the name of a voice clip recorded there.
+    static let recordedLabel = "Recorded clip"
 
     /// Whether this clip was recorded in the app, so there is no original elsewhere.
     static func isRecording(_ url: URL) -> Bool { url.lastPathComponent.hasPrefix(recordedPrefix) }

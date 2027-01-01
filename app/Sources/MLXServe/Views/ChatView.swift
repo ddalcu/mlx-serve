@@ -1835,6 +1835,8 @@ struct ChatSidebar: View {
                     .buttonStyle(.plain)
                     if t.isActive {
                         closeButton.hoverCard(.endSession(asksFirst: terminals.sessions.closeNeedsConfirmation(t.id)))
+                    } else if t.phase == .suspended {
+                        closeButton.hoverCard(.closePausedSession)
                     } else {
                         closeButton.plainLabel("Close")
                     }
@@ -2749,6 +2751,7 @@ struct ChatDetailView: View {
             onDelete: onDelete,
             onEdit: onEdit,
             onRegenerate: onRegenerate,
+            regenerateWarning: onRegenerate == nil ? nil : HoverCard.regenerateWarning(session?.messages ?? []),
             onContinue: onContinue,
             onSelectRevision: { index in
                 appState.selectRevision(in: sessionId, messageId: m.id, index: index)
@@ -2788,6 +2791,7 @@ struct ChatDetailView: View {
                     TurnEndFooter(
                         endedAt: last.timestamp,
                         onRegenerate: canRegenerate ? { regenerateLastResponse() } : nil,
+                        regenerateWarning: HoverCard.regenerateWarning(session?.messages ?? []),
                         onDelete: { deleteTurn(endingAt: last.id) })
                 }
                 // Live media generation, under the tool-call row that
@@ -4484,7 +4488,7 @@ extension MessageBubble: Equatable {
         a.message == b.message && a.sources == b.sources && a.liveTokens == b.liveTokens
             && (a.onDelete == nil) == (b.onDelete == nil)
             && (a.onEdit == nil) == (b.onEdit == nil)
-            && (a.onRegenerate == nil) == (b.onRegenerate == nil)
+            && (a.onRegenerate == nil) == (b.onRegenerate == nil) && a.regenerateWarning == b.regenerateWarning
             && (a.onContinue == nil) == (b.onContinue == nil)
             && (a.onSelectRevision == nil) == (b.onSelectRevision == nil)
             && (a.onFork == nil) == (b.onFork == nil)
@@ -4515,6 +4519,7 @@ struct MessageBubble: View {
     /// the caller decides that, so the bubble itself doesn't need to know its
     /// position in the transcript.
     var onRegenerate: (() -> Void)?
+    var regenerateWarning: String?
     /// Hand this reply back to the model to finish. Present only on the last
     /// message, and only when it is continuable (`ContinueReply.isEligible`).
     var onContinue: (() -> Void)?
@@ -5086,7 +5091,7 @@ struct MessageBubble: View {
                                  action: onContinue)
                 }
                 if let onRegenerate {
-                    footerButton("arrow.clockwise", help: "Regenerate this reply", shortcut: "⌘R",
+                    footerButton("arrow.clockwise", help: "Regenerate this reply", shortcut: "⌘R", warning: regenerateWarning,
                                  action: onRegenerate)
                 }
                 if let onDelete {
@@ -5187,6 +5192,7 @@ private struct FooterIconButton: View {
 private struct TurnEndFooter: View {
     let endedAt: Date
     var onRegenerate: (() -> Void)?
+    var regenerateWarning: String?
     let onDelete: () -> Void
 
     var body: some View {
@@ -5195,7 +5201,7 @@ private struct TurnEndFooter: View {
                      expanded: endedAt.formatted(date: .numeric, time: .shortened))
             HStack(spacing: 2) {
                 if let onRegenerate {
-                    FooterIconButton(icon: "arrow.clockwise", help: "Regenerate this reply", shortcut: "⌘R",
+                    FooterIconButton(icon: "arrow.clockwise", help: "Regenerate this reply", shortcut: "⌘R", warning: regenerateWarning,
                                      action: onRegenerate)
                 }
                 FooterIconButton(icon: "trash", help: "Delete this turn from the conversation",

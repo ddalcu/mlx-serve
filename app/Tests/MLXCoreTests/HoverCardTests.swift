@@ -31,7 +31,6 @@ final class HoverCardTests: XCTestCase {
         }
     }
 
-    /// A window spread over two displays: the card belongs on the control's one.
     func testRemovingAClipRecordedHereSaysItIsDeleted() throws {
         XCTAssertNotNil(HoverCard.removeAttachment(ChatAudio(name: ChatAudio.recordingName, pcm: Data())).warning)
         XCTAssertNil(HoverCard.removeAttachment(ChatAudio(name: "Recording.wav", pcm: Data())).warning)
@@ -44,10 +43,24 @@ final class HoverCardTests: XCTestCase {
         XCTAssertNil(HoverCard.clearReference(chosen).warning, "a chosen file's original stays")
     }
 
+    func testRemovingAVoiceClipWarnsOnlyWhenItWasRecordedHere() {
+        XCTAssertNotNil(HoverCard.removeVoiceClip(label: AudioReference.recordedLabel).warning)
+        XCTAssertNil(HoverCard.removeVoiceClip(label: "me.wav").warning)
+    }
+
+    func testRegenerateWarnsOnlyWhenTheLastTurnUsedTools() {
+        var call = ChatMessage(role: .assistant, content: "")
+        call.toolCalls = [MLXCore.SerializedToolCall(id: "1", name: "readFile", arguments: "{}")]
+        let ask = ChatMessage(role: .user, content: "hi"), reply = ChatMessage(role: .assistant, content: "hello")
+        XCTAssertNotNil(HoverCard.regenerateWarning([ask, call, reply]))
+        XCTAssertNil(HoverCard.regenerateWarning([ask, call, reply, ask, reply]))
+    }
+
     func testStoppingTheSandboxSaysEverythingInItStops() {
         XCTAssertEqual(HoverCard.stopSandbox.warning?.contains("everything"), true)
     }
 
+    /// A window spread over two displays: the card belongs on the control's one.
     func testTheCardUsesTheScreenUnderTheMiddleOfTheControl() {
         let screens = [(frame: CGRect(x: 0, y: 0, width: 1000, height: 800),
                         visible: CGRect(x: 0, y: 0, width: 1000, height: 775)),
@@ -65,7 +78,7 @@ final class HoverCardTests: XCTestCase {
     // MARK: - Red lines
 
     func testAClickThatDeletesOrStopsSomethingSaysSo() {
-        let cards: [HoverCard] = [.deleteChat, .deleteTask, .pauseSession, .endSession(asksFirst: false),
+        let cards: [HoverCard] = [.deleteChat, .deleteTask, .pauseSession, .closePausedSession, .endSession(asksFirst: false),
                                   .stopProcess("bg1"), .cancelSong,
                                   .removeProvider(ProviderEntry(name: "", url: "http://x")),
                                   .removeProvider(ProviderEntry(name: "", url: "", apiKeyEnv: "KEY"))]

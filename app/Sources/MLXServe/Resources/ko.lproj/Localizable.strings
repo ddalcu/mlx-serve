@@ -2607,6 +2607,9 @@
 "The next sandboxed command starts it again." = "다음 샌드박스 명령이 다시 시작합니다.";
 "Stops everything running in it, including terminal sessions." = "터미널 세션을 포함해 안에서 실행 중인 모든 작업이 중단됩니다.";
 "The recording is deleted." = "녹음이 삭제됩니다.";
+"You'll need to record it again." = "다시 녹음해야 합니다.";
+"You can't resume this session afterwards." = "닫으면 이 세션을 다시 이어갈 수 없습니다.";
+"Removes this turn's tool calls and results." = "이번 턴의 도구 호출과 결과가 삭제됩니다.";
 "Start the Agent Sandbox" = "에이전트 샌드박스 시작";
 "Voice chat silence" = "음성 대화 무음 대기 시간";
 "How long hands-free voice chat waits after you stop speaking before sending your turn." = "핸즈프리 음성 대화에서 말이 끝난 후 메시지를 보내기까지 기다리는 시간입니다.";

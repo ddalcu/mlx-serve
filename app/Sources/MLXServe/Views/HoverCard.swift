@@ -84,6 +84,23 @@ extension HoverCard {
                   warning: AudioReference.isRecording(clip) ? L10n.text("The recording is deleted.") : nil)
     }
 
+    static func removeVoiceClip(label: String) -> HoverCard {
+        HoverCard(title: L10n.text("Remove the clip"),
+                  body: L10n.text("Voice mode falls back to the system voice."),
+                  warning: label == AudioReference.recordedLabel ? L10n.text("You'll need to record it again.") : nil)
+    }
+
+    static var closePausedSession: HoverCard {
+        HoverCard(title: L10n.text("Close"), warning: L10n.text("You can't resume this session afterwards."))
+    }
+
+    /// The pager keeps the old reply's text, but not the tool calls that led to it.
+    static func regenerateWarning(_ messages: [ChatMessage]) -> String? {
+        let turn = messages.reversed().prefix { $0.role != .user }
+        return turn.contains { !($0.toolCalls ?? []).isEmpty }
+            ? L10n.text("Removes this turn's tool calls and results.") : nil
+    }
+
     static var stopSandbox: HoverCard {
         HoverCard(title: L10n.text("Stop the Agent Sandbox"),
                   body: L10n.text("The next sandboxed command starts it again."),
