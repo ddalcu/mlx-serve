@@ -169,3 +169,11 @@ test "enginesFor: a safetensors pack runs on MLX; an unreadable GGUF path is cla
     try t.expect(enginesFor(io, t.allocator, gguf, "gguf", false).eql(Engines.empty));
     try t.expect(enginesFor(io, t.allocator, gguf, "gguf", true).eql(Engines.initOne(.mlx)));
 }
+
+test "fish_drama3 is served as speech" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(t.io, &buf)];
+    try t.expectEqualStrings("speech", modalityName(t.io, dir, "fish_drama3") orelse "unclaimed");
+}

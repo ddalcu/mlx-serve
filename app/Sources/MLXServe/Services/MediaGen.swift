@@ -1475,9 +1475,14 @@ struct AudioModelPreset: Identifiable, Hashable {
     /// Plain-English explanation shown under the model in the Media pane.
     let description: String
     /// A discovered pack keeps its backend when its ID and repo change.
-    enum Backend { case qwen3, ming, kokoro, phonon, supertonic, customSpeech }
+    enum Backend { case qwen3, ming, drama3, kokoro, phonon, supertonic, customSpeech }
     var backend: Backend = .qwen3
-    var supportsCloning: Bool { backend == .qwen3 || backend == .ming }
+    var supportsCloning: Bool { backend == .qwen3 || backend == .ming || backend == .drama3 }
+    var requiresReferenceTranscript: Bool { backend == .drama3 }
+
+    func generatedSeconds(frames: Int) -> Double {
+        Double(frames) * (backend == .drama3 ? 2048.0 / 44100 : 1920.0 / 24000)
+    }
 
     static func == (lhs: Self, rhs: Self) -> Bool { lhs.id == rhs.id }
     func hash(into hasher: inout Hasher) { hasher.combine(id) }
@@ -1581,6 +1586,24 @@ struct AudioModelPreset: Identifiable, Hashable {
         backend: .ming
     )
 
+    static let drama3_4bit = AudioModelPreset(
+        id: "mlx-audio/fish-audio-drama-3-4bit",
+        name: "Fish Audio Drama 3 4-bit (44.1 kHz, ~24 GB)",
+        repo: "mlx-community/fish-audio-drama-3-4bit",
+        approxDownloadGB: 23.8, approxRAMGB: 30, recommendedRefSeconds: 8,
+        description: "Write dialogue with speaker tags and cues like [laughs]. To clone a voice, include a clip and its transcript.",
+        backend: .drama3
+    )
+
+    static let drama3 = AudioModelPreset(
+        id: "mlx-audio/fish-audio-drama-3-bf16",
+        name: "Fish Audio Drama 3 bf16 (44.1 kHz, ~72 GB)",
+        repo: "mlx-community/fish-audio-drama-3-bf16",
+        approxDownloadGB: 72.4, approxRAMGB: 80, recommendedRefSeconds: 8,
+        description: "Full-precision dialogue and narration with speaker tags, delivery cues and voice cloning from a clip with its transcript.",
+        backend: .drama3
+    )
+
     /// Kokoro-82M — the fast path. Non-autoregressive, so it is ~17x realtime
     /// against Qwen3-TTS's ~1.3x, at a fifth of the download and a tenth of the
     /// RAM. No cloning; instead 54 built-in voices that BLEND by naming several
@@ -1623,7 +1646,7 @@ struct AudioModelPreset: Identifiable, Hashable {
     ]
 
     /// Cloning-capable presets for reference clips and the video composer.
-    static let all: [AudioModelPreset] = [.qwen3TTS06B8bit, .qwen3TTS06B, .mingTTS8bit, .qwen3TTS17B8bit, .mingTTS, .qwen3TTS17B]
+    static let all: [AudioModelPreset] = [.qwen3TTS06B8bit, .qwen3TTS06B, .mingTTS8bit, .qwen3TTS17B8bit, .mingTTS, .qwen3TTS17B, .drama3_4bit, .drama3]
 
     /// The Voice pane and model browser also offer built-in speakers.
     static let allIncludingVoiceOnly: [AudioModelPreset] = all + [.kokoro82M, .phonon31M]
@@ -2948,6 +2971,7 @@ struct AudioGenRequest {
     /// Path to a normalized 24 kHz mono WAV of the voice to clone. `nil` falls
     /// back to the model's default voice (no cloning).
     var refAudioPath: String? = nil
+    var refText: String = ""
     /// Playback speed multiplier.
     var speed: Double = 1.0
     /// Keep the model resident after this generation (default off → unload).

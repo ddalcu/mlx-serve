@@ -981,3 +981,11 @@ Guard: `nemochonk compact: a layer's MoE forward matches the dense layer's at ev
 Defect: the Flash oQ4e pack served with PLD only (`[spec-stats] mode=pld`), its head's shard was never read, and decode stayed at the serial 38 tok/s. Cause: the plugin read `mtp_config` from the file root while the pack nests it in `text_config`; the unit fixtures keep it at the root, so every test agreed with the code.
 Fix: `mtp` and `mtp_config` are read under `text_config` first, then the root. With the head loaded, depth 3 drafts at about 52% acceptance and a single stream decodes at 59 tok/s.
 Guard: `nemochonk config: an oQ pack's mtp_config inside text_config declares its head`. A pack's own config is the fixture: a real-pack boot shows `MTP head ready` and `mode=mtp`.
+
+### A late speech refusal after HTTP success
+
+Drama checked each prompt immediately before speaking it. A long protected cue after a short
+sentence could exceed the row limit after the first progress report had already opened the PCM
+stream. Preflight every tokenized turn and reserve the two largest possible history turns,
+including their frame limits. The late-cue cases in `test_fish_drama3.sh` require a JSON 400
+on both streaming formats.

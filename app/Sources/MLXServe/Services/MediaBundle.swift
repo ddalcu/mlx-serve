@@ -59,6 +59,58 @@ struct MediaComponent: Equatable {
     /// "ready". Combined with a generic "has at least one .safetensors" check
     /// so a config-only partial download never reads as ready.
     let readyMarkers: [String]
+    /// A codec or an adapter can never substitute for the speech model itself.
+    var requiresModelWeights = false
+
+    static let weightIndices = ["model.safetensors.index.json", "consolidated.safetensors.index.json"]
+
+    func weightsPresent(files: Set<String>, index: Data?, numberedShards: Int?) -> Bool {
+        if Self.weightIndices.contains(where: files.contains) {
+            guard let index, let names = DownloadManager.indexedShardNames(fromIndexData: index),
+                  names.allSatisfy({ !$0.contains("/") && $0.hasSuffix(".safetensors") }),
+                  names.contains(where: { $0 != "codec.safetensors" }) else { return false }
+            return names.isSubset(of: files)
+        }
+        if files.contains("model.safetensors") { return true }
+        for first in files where first.hasPrefix("model-00001-of-") && first.hasSuffix(".safetensors") {
+            let digits = first.dropFirst("model-00001-of-".count).dropLast(".safetensors".count)
+            guard digits.count == 5, let count = Int(digits), count > 0, count <= files.count else { continue }
+            if (1...count).allSatisfy({ files.contains(String(format: "model-%05d-of-%05d.safetensors", $0, count)) }) {
+                return true
+            }
+        }
+        // mlx-audio's Drama converter doesn't put the shard count in the file name.
+        let count: Int
+        switch repo {
+        case AudioModelPreset.drama3.repo: count = 16
+        case AudioModelPreset.drama3_4bit.repo, "zealerx/drama-3-mlx-4bit": count = 6
+        default:
+            guard let numberedShards, numberedShards > 1 else { return false }
+            count = numberedShards
+        }
+        return count <= files.count && (1...count).allSatisfy {
+            files.contains(String(format: "model-%05d.safetensors", $0))
+        }
+    }
+
+    static func numberedShardCount(_ files: Set<String>) -> Int? {
+        let count = files.filter { $0.range(of: #"^model-[0-9]{5}\.safetensors$"#, options: .regularExpression) != nil }.count
+        return count > 0 ? count : nil
+    }
+
+    func weightsOnDisk(in dir: String) -> Bool {
+        let fm = FileManager.default
+        guard let entries = try? fm.contentsOfDirectory(atPath: dir) else { return false }
+        let files = Set(entries.filter { name in
+            let path = (dir as NSString).appendingPathComponent(name)
+            var directory: ObjCBool = false
+            guard fm.fileExists(atPath: path, isDirectory: &directory), !directory.boolValue else { return false }
+            return !name.hasSuffix(".safetensors") || DownloadManager.resolvedFileSize(path) > 0
+        })
+        let index = Self.weightIndices.first(where: files.contains)
+            .flatMap { fm.contents(atPath: (dir as NSString).appendingPathComponent($0)) }
+        return weightsPresent(files: files, index: index, numberedShards: PackSource.read(dir: dir)?.numberedShards)
+    }
 
     static func == (l: MediaComponent, r: MediaComponent) -> Bool { l.repo == r.repo }
 }
@@ -799,6 +851,14 @@ extension AudioModelPreset {
                 components: [MediaComponent(
                     repo: repo, selection: FileSelection(excludeSubstrings: [".gguf"]),
                     readyMarkers: ["config.json", "model.safetensors", "tokenizer.json", "default-voice.safetensors"]
+                )], sizeEstimateGB: approxDownloadGB
+            )
+        case .drama3:
+            return MediaBundle(
+                id: "drama3:\(repo)", displayName: name,
+                components: [MediaComponent(
+                    repo: repo, selection: FileSelection(),
+                    readyMarkers: ["config.json", "tokenizer.json", "codec.safetensors"], requiresModelWeights: true
                 )], sizeEstimateGB: approxDownloadGB
             )
         case .ming: return .ming(repo: repo, displayName: name, sizeGB: approxDownloadGB)

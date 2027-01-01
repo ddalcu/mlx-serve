@@ -93,7 +93,7 @@ private let mediaModelTypePrefixes: [String] = ["flux2", "krea", "mage_flow", "q
 // `MediaModalityParityTests` reads every media plugin's `model_types` out of src/plugins/*/config.zig and
 // asserts this agrees; the server's own discovery and dispatch read those plugins.
 private let mediaModelTypeExactValues: Set<String> = [
-    "qwen3_tts", "dense", "AudioVideo", "acestep", "acemusic", "minimax_h3", "minimax_h3_image", "minimax_music3", "kokoro",
+    "qwen3_tts", "fish_drama3", "dense", "AudioVideo", "acestep", "acemusic", "minimax_h3", "minimax_h3_image", "minimax_music3", "kokoro",
     "mageflow", "stable_audio3", "clef", "d1", "yue2", "heartmula", "nemotron_diarization", "trellis2", "pixal3d",
     "idol", "flito", "bailingmm_moe_v2_lite", "gradium_phonon_tts", "supertonic", "stella_gnm_motion",
 ]
@@ -175,7 +175,7 @@ enum MediaModality: CaseIterable {
             || modelType == "bailingmm_moe_v2_lite" { self = .image; return }
         if modelType.hasPrefix("hunyuan3d") || modelType == "trellis2" || modelType == "pixal3d" || modelType == "idol" || modelType == "flito" { self = .mesh; return }
         switch modelType {
-        case "qwen3_tts", "kokoro", "dense", "gradium_phonon_tts", "supertonic": self = .voice
+        case "qwen3_tts", "fish_drama3", "kokoro", "dense", "gradium_phonon_tts", "supertonic": self = .voice
         case "acestep", "acemusic", "minimax_music3", "yue2", "heartmula": self = .music
         case "stable_audio3": self = .sound
         case "AudioVideo", "minimax_h3": self = .video

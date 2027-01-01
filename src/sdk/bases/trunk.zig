@@ -119,6 +119,8 @@ pub const Trunk = struct {
     }
 
     pub const Step = struct {
+        /// Optional precomputed input rows [1, rows, hidden] in place of the token lookup.
+        embeds: Array = .{},
         /// The final-normed hidden rows instead of the logits.
         hidden: bool = true,
         capture_layers: []const u32 = &.{},
@@ -157,6 +159,7 @@ pub const Trunk = struct {
             .rows = rows,
             .tokens = .{},
             .ids = .{ .ctx = ids.ctx },
+            .embeds = .{ .ctx = step.embeds.ctx },
             .slots = .of(&slot_ids),
             .positions = .of(&pos),
             .caches = .of(&handles),

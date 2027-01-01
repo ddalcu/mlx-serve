@@ -11,6 +11,12 @@ final class VoicePaneInputsTests: XCTestCase {
         AudioGenRequest(model: model, text: "hello", refAudioPath: path)
     }
 
+    func testDrama3FrameRateDeterminesGeneratedDuration() {
+        let model = AudioModelPreset.drama3_4bit.asCustom(id: "mine")
+        XCTAssertEqual(model.generatedSeconds(frames: 100), 204800.0 / 44100, accuracy: 1e-6)
+        XCTAssertEqual(AudioModelPreset.qwen3TTS06B.generatedSeconds(frames: 100), 8)
+    }
+
     func testACloningModelSendsTheClip() {
         let req = request(.qwen3TTS06B8bit, path: "/tmp/voice.wav")
         XCTAssertEqual(AudioGenRequest.clonableReference(req), "/tmp/voice.wav")
@@ -42,6 +48,16 @@ final class VoicePaneInputsTests: XCTestCase {
                        "/tmp/voice.wav")
         XCTAssertNil(AudioGenRequest.clonableReference(request(customPlain, path: "/tmp/voice.wav")))
         XCTAssertNil(AudioGenRequest.clonableReference(request(.supertonic, path: "/tmp/voice.wav")))
+    }
+
+    func testIncompleteManagedSpeechPackDoesNotBecomeReadyViaAServerStub() {
+        let model = AudioModelPreset.drama3
+        let row = ModelInfo(name: model.id, quantBits: 0, layers: 0, hiddenSize: 0,
+                            vocabSize: 0, contextLength: 0, modelMaxTokens: 0, loaded: false)
+        XCTAssertFalse(VoiceGenInputs.isReady(model: model, lanModel: nil, bundleReady: false,
+                                             serverModels: [row], managed: true))
+        XCTAssertTrue(VoiceGenInputs.isReady(model: model, lanModel: nil, bundleReady: false,
+                                            serverModels: [row], managed: false))
     }
 
     func testVoicePaneReadinessAcceptsDiscoveredServerModels() {

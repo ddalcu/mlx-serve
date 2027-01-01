@@ -17,6 +17,95 @@ final class CustomMediaModelsTests: XCTestCase {
                   lanPeer: lan, modality: modality)
     }
 
+    func testDrama3CustomPackUsesItsOwnSizeForMemoryWarnings() throws {
+        let custom = info("local/narrator", arch: "fish_drama3", caps: ["audio"], bytesOnDisk: 72_400_000_000)
+        let preset = try XCTUnwrap(CustomMediaModels.audioPreset(for: custom.name, from: [custom]))
+        XCTAssertEqual(preset.approxDownloadGB, 72.4, accuracy: 0.1)
+        XCTAssertGreaterThan(preset.approxRAMGB, 72)
+        XCTAssertTrue(preset.requiresReferenceTranscript)
+    }
+
+    func testDrama3WeightLayouts() throws {
+        let repo = "other/narrator"
+        let component = try XCTUnwrap(CustomMediaModels.bundle(arch: "fish_drama3", repoId: repo)).components[0]
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let dir = root.appendingPathComponent(repo)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        func write(_ path: String, _ data: String = "test") throws {
+            try Data(data.utf8).write(to: dir.appendingPathComponent(path))
+        }
+        func remove(_ path: String) throws { try FileManager.default.removeItem(at: dir.appendingPathComponent(path)) }
+        func ready() -> Bool { DownloadManager.componentReady(component, modelsRoot: root.path) }
+        try write("config.json", #"{"model_type":"fish_drama3"}"#)
+        for name in ["tokenizer.json", "codec.safetensors"] { try write(name) }
+        XCTAssertFalse(ready())
+        XCTAssertFalse(DownloadManager.holdsCompleteMediaPack(dir.path))
+        try write("model.safetensors")
+        XCTAssertTrue(ready())
+        let index = "model.safetensors.index.json"
+        try write(index, #"{"weight_map":{"a":"part-a.safetensors","b":"part-b.safetensors"}}"#)
+        try write("part-a.safetensors")
+        XCTAssertFalse(ready(), "A stray monolith cannot mask an incomplete index")
+        try write("part-b.safetensors")
+        XCTAssertTrue(ready())
+        try write(index, #"{"weight_map":{}}"#)
+        XCTAssertFalse(ready())
+        for name in [index, "part-a.safetensors", "part-b.safetensors", "model.safetensors"] { try remove(name) }
+        try write("model-00001-of-00002.safetensors")
+        XCTAssertFalse(ready())
+        try write("model-00002-of-00002.safetensors")
+        XCTAssertTrue(ready())
+        try remove("model-00001-of-00002.safetensors")
+        try remove("model-00002-of-00002.safetensors")
+        try write("model-00001.safetensors")
+        XCTAssertFalse(ready())
+        PackSource(repo: repo, numberedShards: 3).write(dir: dir.path)
+        try write("model-00002.safetensors")
+        XCTAssertFalse(ready())
+        try write("model-00003.safetensors")
+        XCTAssertTrue(ready())
+        XCTAssertTrue(DownloadManager.holdsCompleteMediaPack(dir.path))
+        try remove("model-00002.safetensors")
+        XCTAssertFalse(ready())
+    }
+
+    func testDrama3DiscoveryAndRequiredFiles() throws {
+        let arch = "fish_drama3"
+        XCTAssertEqual(MediaModality(modelType: arch), .voice)
+        XCTAssertTrue(discoverableMediaModelType(arch))
+        XCTAssertEqual(DownloadManager.requiredMediaMarker(modelType: arch), "codec.safetensors")
+        let prefix = "mlx-community/fish-audio-drama-3-"
+        let local = "zealerx/drama-3-mlx-4bit"
+        let models = [local, prefix + "4bit", prefix + "bf16"].map {
+            info($0, arch: arch, caps: ["audio"], modality: "speech")
+        }
+        let presets = CustomMediaModels.audioPresets(from: models)
+        XCTAssertEqual(presets.map(\.repo), [local])
+        var settings = AudioGenSettings()
+        settings.modelId = local
+        XCTAssertTrue(settings.resolvedModel(models: models).requiresReferenceTranscript)
+        settings.modelId = "lan:\(local)@studio"
+        let peer = info("\(local)@studio", arch: arch, caps: ["audio"], lan: "studio", modality: "speech")
+        XCTAssertTrue(settings.resolvedModel(models: [peer]).requiresReferenceTranscript)
+        for (repo, count) in [(prefix + "4bit", 6), (prefix + "bf16", 16), (local, 6)] {
+            let preset = try XCTUnwrap((AudioModelPreset.allIncludingVoiceOnly + presets).first { $0.repo == repo })
+            XCTAssertTrue(VoiceGenInputs.showsReference(preset))
+            let component = preset.bundle.components[0]
+            let files = ["config.json", "tokenizer.json", "codec.safetensors"] +
+                (1...count).map { String(format: "model-%05d.safetensors", $0) }
+            let tree = files.map { HFSearchService.TreeFileEntry(path: $0, size: 10) }
+            let entries = files.map { ["path": $0, "type": "file"] }
+            let downloads = DownloadManager.selectNeededFiles(from: entries, selection: preset.bundle.components[0].selection)
+            XCTAssertEqual(downloads.map { $0.0 }, files)
+            XCTAssertTrue(HFSearchService.mediaStructureSatisfied(component: component, files: tree))
+            for missing in ["config.json", "codec.safetensors", "tokenizer.json", "model-00001.safetensors"] {
+                XCTAssertFalse(HFSearchService.mediaStructureSatisfied(component: component, files: tree.filter { $0.path != missing }))
+            }
+            XCTAssertFalse(HFSearchService.mediaStructureSatisfied(component: component, files: Array(tree.dropLast())))
+        }
+    }
+
     func testLocalPhononPacksAppearOnceAndRestoreTheirOwnBundle() throws {
         let ids = ["gradium/phonon-40m-en", "gradium/phonon-40m-multilingual"]
         let models = (ids + [AudioModelPreset.phonon31M.repo]).map {

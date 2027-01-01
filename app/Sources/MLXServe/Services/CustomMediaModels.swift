@@ -63,10 +63,20 @@ enum CustomMediaModels {
     }
 
     /// Include fixed-voice and cloning TTS. ACE-Step uses the music endpoint.
-    private static func audioFamily(arch: String) -> AudioModelPreset? {
+    private static func audioFamily(arch: String, id: String, bytes: UInt64? = nil) -> AudioModelPreset? {
         switch arch {
         case "qwen3_tts": return .qwen3TTS06B8bit
         case "dense": return .mingTTS8bit
+        case "fish_drama3":
+            if id == AudioModelPreset.drama3.repo { return .drama3 }
+            let family = AudioModelPreset.drama3_4bit
+            guard let bytes, bytes > 0 else { return family }
+            // Mixed quantization varies by tensor. Match the server's 8 GiB request reserve above resident weights.
+            return AudioModelPreset(id: id, name: id, repo: id,
+                                    approxDownloadGB: Double(bytes) / 1_000_000_000,
+                                    approxRAMGB: Int(ceil(Double(bytes) / 1_073_741_824)) + 8,
+                                    recommendedRefSeconds: family.recommendedRefSeconds,
+                                    description: family.description, backend: .drama3)
         case "kokoro": return .kokoro82M
         case "gradium_phonon_tts": return .phonon31M
         case "supertonic": return .supertonic
@@ -81,7 +91,7 @@ enum CustomMediaModels {
 
     private static func audioFamily(for info: ModelInfo) -> AudioModelPreset? {
         if let modality = info.modality, modality != "speech" { return nil }
-        if let known = audioFamily(arch: info.architecture) { return known }
+        if let known = audioFamily(arch: info.architecture, id: info.name, bytes: info.bytesOnDisk) { return known }
         guard info.modality == "speech" else { return nil }
         let gb = info.bytesOnDisk.map { max(0.1, Double($0) / 1_000_000_000.0) } ?? 2.0
         let ram = info.bytesOnDisk.map { max(1, Int(ceil(Double($0) / 1_000_000_000.0)) + 1) } ?? 4
@@ -123,7 +133,7 @@ enum CustomMediaModels {
         if arch == "clef" { return .clef(repo: repoId, displayName: repoId, sizeGB: 6.2) }
         if let p = imageFamily(arch: arch, id: repoId) { return p.asCustom(id: repoId).bundle }
         if let p = videoFamily(arch: arch) { return p.asCustom(id: repoId).bundle }
-        if let p = audioFamily(arch: arch) { return p.asCustom(id: repoId).bundle }
+        if let p = audioFamily(arch: arch, id: repoId) { return p.asCustom(id: repoId).bundle }
         if let p = musicFamily(arch: arch) { return p.asCustom(id: repoId).bundle }
         if let p = soundFamily(arch: arch) { return p.asCustom(id: repoId).bundle }
         if let p = meshFamily(arch: arch) { return p.asCustom(id: repoId).bundle }

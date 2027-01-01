@@ -149,8 +149,10 @@ enum VoiceCloneMenuModel {
     static func resolvedCloneModel(configured: AudioModelPreset,
                                    customs: [AudioModelPreset] = [],
                                    isDownloaded: (AudioModelPreset) -> Bool) -> AudioModelPreset? {
-        if configured.supportsCloning, isDownloaded(configured) { return configured }
-        return (AudioModelPreset.all + customs).first { $0.supportsCloning && isDownloaded($0) }
+        // Live voice mode has only a clip. Drama also needs a transcript.
+        ([configured] + AudioModelPreset.all + customs).first {
+            $0.supportsCloning && !$0.requiresReferenceTranscript && isDownloaded($0)
+        }
     }
 
     /// Can a cloned voice actually speak right now? The picker's enabled state and

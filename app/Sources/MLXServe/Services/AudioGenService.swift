@@ -54,13 +54,11 @@ final class AudioGenService: ObservableObject {
         log = []
 
         let outputPath = Self.makeOutputPath(text: request.text)
-        let text = request.text
         let keep = request.keepResident
         let sidecar = Self.settingsText(request, modelName: request.model.name)
         // Reference voice for zero-shot cloning: the recorded/picked clip is
         // already normalized to 24 kHz mono WAV by AudioReference. Send it
-        // base64 as `ref_audio`; the server runs it through the ECAPA-TDNN
-        // speaker encoder and conditions the talker on it.
+        // base64 as `ref_audio`; the server conditions the selected model on it.
         // Gated on the PRESET, here rather than in the pane: a model that
         // cannot clone answers a named 400, and a clip left behind by a model
         // switch must not reach it from the chat tool either.
@@ -87,8 +85,7 @@ final class AudioGenService: ObservableObject {
                 // a growing frame count (total=0 → indeterminate bar); the
                 // `complete` event carries the WAV as base64.
                 var wav: Data? = nil
-                let reqJson = Self.requestBody(
-                    modelName: modelId, text: text, speed: request.speed, refAudioB64: refB64, voice: request.voice)
+                let reqJson = try Self.requestBody(modelName: modelId, request: request, refAudioB64: refB64)
                 for try await ev in api.streamGeneration(
                     port: port, path: "/v1/audio/speech",
                     json: reqJson) {
@@ -97,8 +94,7 @@ final class AudioGenService: ObservableObject {
                         let step = ev["step"] as? Int ?? 0
                         let total = ev["total"] as? Int ?? 0
                         let stage = ev["stage"] as? String ?? L10n.text("Generating audio")
-                        // ~0.08s of audio per talker frame (1920 samples @ 24 kHz).
-                        let secs = Double(step) * 1920.0 / 24000.0
+                        let secs = request.model.generatedSeconds(frames: step)
                         let msg = total == 0 && step > 0
                             ? L10n.format("%@ — ~%.1fs", L10n.text(stage), secs) : L10n.format("%@…", L10n.text(stage))
                         phase = .running(step: step, total: total, message: msg)
@@ -167,16 +163,12 @@ final class AudioGenService: ObservableObject {
             let refB64: String? = AudioGenRequest.clonableReference(request).flatMap { ref in
                 (try? Data(contentsOf: URL(fileURLWithPath: ref)))?.base64EncodedString()
             }
-            let reqJson = Self.requestBody(
-                modelName: modelId, text: request.text, speed: request.speed, refAudioB64: refB64, voice: request.voice)
+            let reqJson = try Self.requestBody(modelName: modelId, request: request, refAudioB64: refB64)
             for try await ev in api.streamGeneration(
                 port: port, path: "/v1/audio/speech", json: reqJson) {
                 switch MediaSSE.classify(ev) {
                 case .progress(let step, let total, let stage):
-                    // Speech length is model-determined: total is 0 and the step
-                    // is a talker frame (~0.08s of audio at 1920 samples/24 kHz),
-                    // so the seconds produced is the only honest number here.
-                    let secs = Double(step) * 1920.0 / 24000.0
+                    let secs = request.model.generatedSeconds(frames: step)
                     let msg = total == 0 && step > 0
                         ? String(format: "%@ — ~%.1fs of audio", MediaSSE.stageLabel(stage), secs)
                         : MediaSSE.stageLabel(stage)
@@ -227,11 +219,20 @@ final class AudioGenService: ObservableObject {
 
     /// The `/v1/audio/speech` request body. Static + pure so tests pin the
     /// wire contract: model, text, speed, and the optional reference clip.
-    nonisolated static func requestBody(modelName: String, text: String, speed: Double,
-                                        refAudioB64: String?, voice: String? = nil) -> [String: Any] {
-        var json: [String: Any] = ["model": modelName, "input": text, "speed": speed]
-        if let voice { json["voice"] = voice }
-        else if let refAudioB64 { json["ref_audio"] = refAudioB64 }
+    nonisolated static func requestBody(modelName: String, request: AudioGenRequest,
+                                        refAudioB64: String?) throws -> [String: Any] {
+        var json: [String: Any] = ["model": modelName, "input": request.text, "speed": request.speed]
+        if let voice = request.voice {
+            json["voice"] = voice
+        } else if AudioGenRequest.clonableReference(request) != nil {
+            if request.model.requiresReferenceTranscript {
+                guard refAudioB64?.isEmpty == false else { throw MediaGenError.emptyInput("Reference audio") }
+                let transcript = request.refText.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !transcript.isEmpty else { throw MediaGenError.emptyInput("Reference transcript") }
+                json["ref_text"] = transcript
+            }
+            if let refAudioB64 { json["ref_audio"] = refAudioB64 }
+        }
         return json
     }
 

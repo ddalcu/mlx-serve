@@ -18,10 +18,25 @@ final class AudioSettingsSidecarTests: XCTestCase {
         XCTAssertEqual(AudioGenService.sidecarPath(forWav: "/a/clip.wav"), "/a/clip.txt")
     }
 
-    func testBuiltInVoiceIsSentAndRecordedWithoutAReferenceClip() {
+    func testDrama3ReferenceRequiresATranscriptAndOnlyTravelsWithThatClip() throws {
+        var req = AudioGenRequest(model: .drama3_4bit, text: "<|speaker:0|>[laughs] Hello.", refAudioPath: "clip.wav")
+        XCTAssertThrowsError(try AudioGenService.requestBody(modelName: "m", request: req, refAudioB64: "QUJD"))
+        req.refText = "  Words in the recording.  "
+        XCTAssertThrowsError(try AudioGenService.requestBody(modelName: "m", request: req, refAudioB64: nil))
+        let body = try AudioGenService.requestBody(modelName: "m", request: req, refAudioB64: "QUJD")
+        XCTAssertEqual(body["input"] as? String, req.text)
+        XCTAssertEqual(body["ref_audio"] as? String, "QUJD")
+        XCTAssertEqual(body["ref_text"] as? String, "Words in the recording.")
+        req.model = .mingTTS
+        XCTAssertNil(try AudioGenService.requestBody(modelName: "m", request: req, refAudioB64: "QUJD")["ref_text"])
+        req.model = .drama3
+        req.refAudioPath = nil
+        XCTAssertNil(try AudioGenService.requestBody(modelName: "m", request: req, refAudioB64: nil)["ref_text"])
+    }
+
+    func testBuiltInVoiceIsSentAndRecordedWithoutAReferenceClip() throws {
         let req = AudioGenRequest(model: .kokoro82M, text: "hello", voice: "af_bella")
-        let body = AudioGenService.requestBody(modelName: req.model.repo, text: req.text, speed: req.speed,
-                                               refAudioB64: "stale", voice: req.voice)
+        let body = try AudioGenService.requestBody(modelName: req.model.repo, request: req, refAudioB64: "stale")
         XCTAssertEqual(body["voice"] as? String, "af_bella")
         XCTAssertNil(body["ref_audio"])
         XCTAssertTrue(AudioGenService.settingsText(req, modelName: req.model.name).contains("voice: af_bella"))
@@ -35,16 +50,16 @@ final class AudioSettingsSidecarTests: XCTestCase {
 
     /// Both send paths build the body here: the request's speed (the agent
     /// tool's argument) reaches the server, the reference clip only when set.
-    func testSpeechRequestBodyCarriesSpeedAndOptionalReference() {
-        let withRef = AudioGenService.requestBody(
-            modelName: "qwen3-tts", text: "hello", speed: 1.25, refAudioB64: "QUJD")
+    func testSpeechRequestBodyCarriesSpeedAndOptionalReference() throws {
+        let req = AudioGenRequest(model: .qwen3TTS06B8bit, text: "hello", refAudioPath: "clip.wav", speed: 1.25)
+        let withRef = try AudioGenService.requestBody(modelName: "qwen3-tts", request: req, refAudioB64: "QUJD")
         XCTAssertEqual(withRef["model"] as? String, "qwen3-tts")
         XCTAssertEqual(withRef["input"] as? String, "hello")
         XCTAssertEqual(withRef["speed"] as? Double, 1.25)
         XCTAssertEqual(withRef["ref_audio"] as? String, "QUJD")
 
-        let withoutRef = AudioGenService.requestBody(
-            modelName: "m", text: "hi", speed: 1.0, refAudioB64: nil)
+        let withoutRef = try AudioGenService.requestBody(
+            modelName: "m", request: AudioGenRequest(model: .qwen3TTS06B8bit, text: "hi"), refAudioB64: nil)
         XCTAssertNil(withoutRef["ref_audio"])
         XCTAssertEqual(withoutRef["speed"] as? Double, 1.0)
     }

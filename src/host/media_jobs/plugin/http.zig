@@ -212,6 +212,8 @@ fn hookOf(t: *const abi.MediaTable, comptime name: []const u8) @FieldType(abi.Me
 
 fn finishPcm(job: *Job, conn: *Conn, model_id: []const u8) !void {
     if (!job.sink.began) return job.fail(.refuse(.failed, "no audio frames"));
+    // Live PCM headers already went out. Preserve chunk framing and the audio bytes.
+    if (job.sink.truncated) log.warn("[gen] {s} reached its speech limit during live PCM", .{model_id});
     try conn.writeAll("0\r\n\r\n");
     conn.length_framed = true;
     if (server_mod.g_metrics) |metrics| metrics.recordMediaJob(model_id, job.started.read());
@@ -523,7 +525,7 @@ const Job = struct {
         // Taken before the switch: a result that is not a WAV is a 500, never a served job.
         const samples = if (self.pcm) wav_mod.dataChunk(bytes) catch return gen.sendError(conn, 500, "the model's audio is not a WAV") else null;
         try switch (modality) {
-            .audio => if (samples) |pcm| gen.sendPcm(self.allocator, conn, pcm) else gen.sendWavWith(self.allocator, conn, bytes, stream, extra),
+            .audio => gen.sendAudioResult(self.allocator, conn, samples orelse bytes, samples != null, stream, extra, self.sink.truncated),
             .image => gen.sendPngResult(self.allocator, conn, bytes, stream),
             .mesh => gen.sendGlbResult(self.allocator, conn, bytes, stream),
             .video => gen.sendJsonMembers(self.allocator, conn, bytes, stream),
@@ -543,6 +545,7 @@ const Sink = struct {
     began: bool = false,
     left: bool = false,
     live: bool = false,
+    truncated: bool = false,
 
     fn progress(self: *Sink) abi.Progress {
         const o = self.prog.preview_opts;
@@ -586,6 +589,10 @@ const Sink = struct {
     /// from its first step reports its failures as SSE events from there on.
     fn report(ctx: ?*anyopaque, stage: abi.Str, n: u32, total: u32) callconv(.c) void {
         const self: *Sink = @ptrCast(@alignCast(ctx.?));
+        if (std.mem.eql(u8, stage.slice(), media_progress.truncated_stage)) {
+            self.truncated = true;
+            return;
+        }
         self.begin() catch {
             self.sctx.cancelled = true;
             return;
@@ -712,6 +719,10 @@ const Fake = struct {
         if (std.mem.indexOf(u8, req.body.slice(), "leaves_late") != null) {
             if (hang_up) |fd| _ = std.c.close(fd);
             return .ok;
+        }
+        if (std.mem.indexOf(u8, req.body.slice(), "cap_hit") != null) {
+            media_progress.markTruncated(p);
+            media_progress.markTruncated(p);
         }
         p.report(p.ctx, .of("denoise"), 0, 2);
         if (p.preview) |f| f(p.ctx, .of("denoise"), 1, 2, &.{ .bytes = .of(jpeg), .w = 4, .h = 2 });
@@ -1365,4 +1376,31 @@ test "plugin arm: reference images past the pack's count arrive empty" {
     try testing.expectEqual(@as(usize, 21), inputs.items.len);
     for (inputs.items[0..16]) |b| try testing.expectEqualStrings("hi", b);
     for (inputs.items[16..]) |b| try testing.expectEqual(@as(usize, 0), b.len);
+}
+
+test "speech frame limits survive later chunks and never change buffered samples" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const table = Fake.table(.audio, false);
+    const e = try fakeEngine(&tmp, &table);
+    defer e.deinit();
+    e.caps.routes.speech = true;
+    const wav = try wav_mod.encodePcm16Mono(a, &.{ 0, 0.5 }, 24000);
+    defer a.free(wav);
+    Fake.result = wav;
+    defer Fake.result = "";
+    for ([_][]const u8{ "{\"cap_hit\":true}", "{\"cap_hit\":true,\"response_format\":\"pcm\"}" }, 0..) |body, i| {
+        const got = try capture(a, audioRoute, .{ a, body, e });
+        defer a.free(got);
+        try testing.expectEqual(@as(usize, 1), std.mem.count(u8, got, "\r\nX-Audio-Truncated: true\r\n"));
+        try testing.expect(std.mem.endsWith(u8, got, if (i == 0) wav else wav[44..]));
+    }
+    const sse_bytes = try capture(a, audioRoute, .{ a, "{\"cap_hit\":true,\"stream\":true}", e });
+    defer a.free(sse_bytes);
+    try testing.expect(std.mem.indexOf(u8, sse_bytes, "\"type\":\"complete\",\"format\":\"wav\",\"truncated\":true,") != null);
+    try testing.expect(std.mem.indexOf(u8, sse_bytes, "audio_truncated") == null);
+    const next = try capture(a, audioRoute, .{ a, "{}", e });
+    defer a.free(next);
+    try testing.expect(std.mem.indexOf(u8, next, "X-Audio-Truncated") == null);
 }
