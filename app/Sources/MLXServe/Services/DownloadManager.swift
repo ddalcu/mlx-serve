@@ -1115,17 +1115,28 @@ class DownloadManager: ObservableObject {
         NSString(string: "~/.mlx-serve/drafters").expandingTildeInPath
     }
 
-    nonisolated static func gemDir(repo: String) -> String {
-        (draftersRoot as NSString).appendingPathComponent(repo)
+    nonisolated static func gemDir(repo: String, root: String = DownloadManager.draftersRoot) -> String {
+        (root as NSString).appendingPathComponent(repo)
     }
 
-    nonisolated static func downloadedGemRepos() -> [String] {
+    /// A drafter folder is ready only once its weights landed: config.json arrives
+    /// first, a quit mid-download leaves `.partial` files beside it, and a sharded
+    /// drafter can stop between shards with no partial.
+    nonisolated static func gemFolderReady(_ dir: String) -> Bool {
+        let files = (try? FileManager.default.contentsOfDirectory(atPath: dir)) ?? []
+        return files.contains("config.json")
+            && files.contains { $0.hasSuffix(".safetensors") }
+            && !files.contains { $0.hasSuffix(".partial") || $0.hasSuffix(".partial.parts") }
+            && missingIndexedShards(inDir: dir) != true
+    }
+
+    nonisolated static func downloadedGemRepos(draftersRoot: String = DownloadManager.draftersRoot) -> [String] {
         let fm = FileManager.default
         var out: [String] = []
         for org in (try? fm.contentsOfDirectory(atPath: draftersRoot)) ?? [] {
             for name in (try? fm.contentsOfDirectory(atPath: (draftersRoot as NSString).appendingPathComponent(org))) ?? [] {
                 let repo = "\(org)/\(name)"
-                if fm.fileExists(atPath: (gemDir(repo: repo) as NSString).appendingPathComponent("config.json")) { out.append(repo) }
+                if gemFolderReady(gemDir(repo: repo, root: draftersRoot)) { out.append(repo) }
             }
         }
         return out
@@ -1133,17 +1144,22 @@ class DownloadManager: ObservableObject {
 
     /// Where `gem`'s files sit for the model at `modelDir`, nil when not downloaded.
     /// A Gemma assistant fetched by an older build lives in a model root.
-    func gemPath(_ gem: DrafterGem, modelDir: String) -> String? {
+    func gemPath(_ gem: DrafterGem, modelDir: String, draftersRoot: String = DownloadManager.draftersRoot) -> String? {
         guard gem.needsDownload else { return nil }
-        let fm = FileManager.default
-        func ready(_ dir: String) -> Bool { fm.fileExists(atPath: (dir as NSString).appendingPathComponent("config.json")) }
         if let sub = gem.subfolder {
             let dir = (modelDir as NSString).appendingPathComponent(sub)
-            return ready(dir) ? dir : nil
+            return Self.gemFolderReady(dir) ? dir : nil
         }
-        let dir = Self.gemDir(repo: gem.repo)
-        if ready(dir) { return dir }
-        return existingModelDir(for: gem.repo).flatMap { ready($0) ? $0 : nil }
+        let dir = Self.gemDir(repo: gem.repo, root: draftersRoot)
+        if Self.gemFolderReady(dir) { return dir }
+        return existingModelDir(for: gem.repo).flatMap { Self.gemFolderReady($0) ? $0 : nil }
+    }
+
+    /// An interrupted fetch of `gem` that `startGem` would resume. Cancel deletes the partials.
+    func gemUnfinished(_ gem: DrafterGem, modelDir: String, draftersRoot: String = DownloadManager.draftersRoot) -> Bool {
+        guard gem.needsDownload, gemPath(gem, modelDir: modelDir, draftersRoot: draftersRoot) == nil else { return false }
+        let dir = gem.subfolder.map { (modelDir as NSString).appendingPathComponent($0) } ?? Self.gemDir(repo: gem.repo, root: draftersRoot)
+        return ((try? FileManager.default.contentsOfDirectory(atPath: dir)) ?? []).contains { $0.hasSuffix(".partial") }
     }
 
     /// Progress key of a gem fetch: a pack subfolder rides its model's row.

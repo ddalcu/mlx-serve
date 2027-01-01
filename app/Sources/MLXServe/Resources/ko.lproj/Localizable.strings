@@ -17,6 +17,7 @@
 "Installed" = "설치됨";
 "Optional" = "선택 사항";
 "Resume" = "재개";
+"%@ (unfinished, resume download)" = "%@ (미완료, 다운로드 재개)";
 "Delete this chat?" = "이 채팅을 삭제할까요?";
 "Enable thinking" = "사고 활성화";
 "Generating image" = "이미지 생성 중";

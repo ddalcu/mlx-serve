@@ -132,6 +132,7 @@ final class DrafterGemsTests: XCTestCase {
         XCTAssertEqual(SpeculationSocketRow.menuLabel(glm, onDisk: false, fits: true), "DFlash2 drafter (download 2.3 GB, non-commercial license)")
         XCTAssertEqual(SpeculationSocketRow.menuLabel(glm, onDisk: true, fits: true), "DFlash2 drafter")
         XCTAssertEqual(SpeculationSocketRow.menuLabel(glm, onDisk: false, fits: false), "DFlash2 drafter (2.3 GB, does not fit in memory)")
+        XCTAssertEqual(SpeculationSocketRow.menuLabel(glm, onDisk: false, fits: true, unfinished: true), "DFlash2 drafter (unfinished, resume download)")
         XCTAssertFalse(SpeculationSocketRow.menuLabel(zlab, onDisk: false, fits: true).contains("license"), "only the CC BY-NC-ND drafter carries a note")
         XCTAssertNil(DrafterGem(kind: .mtp, repo: "", subfolder: nil, sizeGB: 0).licenseNote)
     }
