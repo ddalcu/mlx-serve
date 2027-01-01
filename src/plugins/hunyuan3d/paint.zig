@@ -2012,6 +2012,8 @@ pub const PaintEngine = struct {
         defer rel_(dino.feats);
         defer rel_(dino.context);
         if (progress) |p| {
+            // Lazy DINO weights otherwise load together with both UNets before chat gets a turn.
+            try mlx.check(mlx.mlx_array_eval(dino.context));
             if (p.boundary()) return error.Cancelled;
             p.emit("paint-encode", 14, 14);
         }
@@ -2021,6 +2023,9 @@ pub const PaintEngine = struct {
         defer ropes.deinit();
         var ref_cache = try self.unet.buildRefCache(ref_latents);
         defer ref_cache.deinit();
+        if (progress) |p| {
+            if (p.boundary()) return error.Cancelled;
+        }
 
         // ── 5. DDIM denoise, 2-batch CFG (reference 3-batch collapses) ──
         var sch = try Scheduler.init(alloc, opts.steps);
@@ -2054,9 +2059,12 @@ pub const PaintEngine = struct {
             // Batch A: uncond (ref off, dino zeros). Batch B: full conditioning.
             const va = try self.unet.forward(lat_mx, tf, embeds_normal, embeds_position, null, &ref_cache, 0.0, &ropes);
             defer rel_(va);
+            try mlx.check(mlx.mlx_array_eval(va));
+            if (progress) |p| {
+                if (si == 0 and p.boundary()) return error.Cancelled;
+            }
             const vb = try self.unet.forward(lat_mx, tf, embeds_normal, embeds_position, dino.context, &ref_cache, 1.0, &ropes);
             defer rel_(vb);
-            try mlx.check(mlx.mlx_array_eval(va));
             try mlx.check(mlx.mlx_array_eval(vb));
             const da = mlx.mlx_array_data_float32(va) orelse return error.NoData;
             const db = mlx.mlx_array_data_float32(vb) orelse return error.NoData;
@@ -2365,4 +2373,47 @@ test "hy3d-paint: a tiny SD VAE's encode and decode are bit-equal to their golde
     const out = try vae.decode(z);
     defer _ = mlx.mlx_array_free(out);
     try @import("../../sdk/testing/golden.zig").expect("hunyuan3d_paint_vae", &.{ .{ .name = "latent", .array = z }, .{ .name = "image", .array = out } });
+}
+
+test "hy3d-paint: cancellation reaches the first denoise step before it reports completion" {
+    const env = @import("../../env.zig");
+    const dir = std.mem.span(env.get(.HY3DP_TEST_MODEL) orelse return error.SkipZigTest);
+    if (mlx.virtualGpu()) return error.SkipZigTest;
+    const a = testing.allocator;
+    const s = mlx.mlx_default_gpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    const engine = try PaintEngine.loadOn(testing.io, a, dir, s);
+    defer engine.deinit();
+
+    // One inside sample yields a closed octahedron.
+    var grid: [27]f32 = @splat(-1);
+    grid[13] = 1;
+    var mesh = try mc.extract(a, &grid, .{ 3, 3, 3 }, 0, .{ 1, 1, 1 }, .{ -1, -1, -1 });
+    defer mesh.deinit(a);
+
+    const Client = struct {
+        encoded: bool = false,
+        polls: u32 = 0,
+        denoised: bool = false,
+
+        fn report(ctx: *anyopaque, stage: []const u8, step: u32, total: u32) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (std.mem.eql(u8, stage, "paint-encode") and step == total) self.encoded = true;
+            if (std.mem.eql(u8, stage, "paint-denoise") and step > 0) self.denoised = true;
+        }
+
+        fn left(ctx: *anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (!self.encoded) return false;
+            // Allow the reference cache and the unconditioned pass, then disconnect.
+            self.polls += 1;
+            return self.polls == 3;
+        }
+    };
+    var client: Client = .{};
+    const progress: sse.Progress = .{ .ctx = &client, .cb = Client.report, .cancelled_cb = Client.left };
+    const rgba: [16]u8 = @splat(255);
+    try testing.expectError(error.Cancelled, engine.paintMesh(a, &mesh, &rgba, 2, 2, .{ .steps = 1 }, progress));
+    try testing.expectEqual(@as(u32, 3), client.polls);
+    try testing.expect(!client.denoised);
 }

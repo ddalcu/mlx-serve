@@ -2418,6 +2418,7 @@
 "Voice needs its speech model" = "语音需要它的语音识别模型";
 "Voice mode turns what you say into words on this Mac with Qwen3-ASR (about 1 GB). Download it, then enable Voice again." = "语音模式在这台 Mac 上用 Qwen3-ASR（约 1 GB）把你说的话转成文字。下载它，然后再次开启语音。";
 "Download Qwen3-ASR" = "下载 Qwen3-ASR";
+"Nemotron 3.5 Transcribe is unavailable on this Mac. Install the converted model or choose another transcription model in Settings → Voice & Transcribe." = "这台 Mac 上无法使用 Nemotron 3.5 Transcribe。请安装转换后的模型，或前往“设置 → 语音与转写”选择其他转写模型。";
 "Voice mode — talk to the model hands-free. What you say is transcribed on this Mac and the answer spoken in your chosen voice." = "语音模式 —— 免手与模型对话。你说的话在这台 Mac 上转写，回答用你选择的声音朗读。";
 "LFM3 (19 languages)" = "LFM3（19 种语言）";
 "LFM3 voice" = "LFM3 声音";

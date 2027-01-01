@@ -17,6 +17,13 @@ final class VoicePreflightTests: XCTestCase {
         XCTAssertTrue(VoicePreflight.asrReady(wantsWords: true, onDisk: true))
     }
 
+    func testNemotronStillChecksMicrophoneFirstAndAllowsDirectAudio() {
+        XCTAssertEqual(VoicePreflight.firstIssue(.init(micAuthorized: false, asrReady: false, engine: .nemotron)), .microphoneDenied)
+        let ready = VoicePreflight.asrReady(wantsWords: false, onDisk: false)
+        XCTAssertNil(VoicePreflight.firstIssue(.init(micAuthorized: true, asrReady: ready, engine: .nemotron)))
+        XCTAssertNil(VoicePreflight.settingsURLString(for: .nemotronMissing))
+    }
+
     func testTheMissingSpeechModelOffersItsDownloadNotASettingsPane() {
         XCTAssertNil(VoicePreflight.settingsURLString(for: .asrMissing))
         XCTAssertTrue(VoicePreflight.actionLabel(for: .asrMissing).contains("Download"))
