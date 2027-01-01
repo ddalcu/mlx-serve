@@ -478,6 +478,9 @@ final class TaskScheduler: ObservableObject {
         if let message = last.errorNotice?.message ?? last.serverError {
             return (.failed, String(message.prefix(280)))
         }
+        if last.unparsedToolCall == true {
+            return (.failed, L10n.text("The model ended on a tool call that could not be run."))
+        }
         if last.truncationNotice?.cause == .repetitionLoop {
             return (.failed, L10n.text("Stopped because the model kept repeating itself."))
         }

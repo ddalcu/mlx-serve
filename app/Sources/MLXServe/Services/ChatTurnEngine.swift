@@ -1461,15 +1461,23 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
                     lastContent.contains("<tool_call|>") ||
                     lastContent.contains("<tool name=") ||
                     lastContent.contains("<function=")
-                if looksLikeGhostToolCall && retry.allowGhostRetry() {
+                if looksLikeGhostToolCall {
+                    if retry.allowGhostRetry() {
+                        if let sIdx = appState.chatSessions.firstIndex(where: { $0.id == sessionId }),
+                           !appState.chatSessions[sIdx].messages.isEmpty {
+                            let mIdx = appState.chatSessions[sIdx].messages.count - 1
+                            appState.chatSessions[sIdx].messages[mIdx].failedRetry = true
+                        }
+                        let nudge = ChatMessage(role: .user, content: "[System: your last response contained a malformed tool-call tag. If you meant to call a tool, call it with proper JSON. If the task is complete, respond with a short plain-text summary of what you did — no tool tags, no JSON — just a sentence or two for the user.]")
+                        appState.appendMessage(to: sessionId, message: nudge)
+                        continue
+                    }
+                    // No visible row: a real answer can quote these tags.
                     if let sIdx = appState.chatSessions.firstIndex(where: { $0.id == sessionId }),
                        !appState.chatSessions[sIdx].messages.isEmpty {
                         let mIdx = appState.chatSessions[sIdx].messages.count - 1
-                        appState.chatSessions[sIdx].messages[mIdx].failedRetry = true
+                        appState.chatSessions[sIdx].messages[mIdx].unparsedToolCall = true
                     }
-                    let nudge = ChatMessage(role: .user, content: "[System: your last response contained a malformed tool-call tag. If you meant to call a tool, call it with proper JSON. If the task is complete, respond with a short plain-text summary of what you did — no tool tags, no JSON — just a sentence or two for the user.]")
-                    appState.appendMessage(to: sessionId, message: nudge)
-                    continue
                 }
                 // Terminal exit: a final answer with no more tool calls. If it
                 // was cut off by the cap, surface the truncation notice exactly

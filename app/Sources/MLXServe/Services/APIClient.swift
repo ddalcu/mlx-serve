@@ -16,7 +16,8 @@ enum SSEEvent {
     /// the server's sibling `finish_details` (a max_tokens cap and a
     /// degenerate-tail loop cut share the one OpenAI value).
     case truncated(TruncationNotice.Cause)
-    /// The server failed mid-stream. Its text also arrives as `.content`.
+    /// The reply broke off: a server error frame (its text also arrives as
+    /// `.content`) or a stream that stopped with no end signal.
     case serverError(String)
     case done
 }
@@ -900,6 +901,7 @@ class APIClient {
         var hasToolCalls = false
         var emittedToolCalls = false
         var loopCut = false
+        var sawEnd = false
         // Accumulated assistant content — used as last-resort source for tool-call
         // recovery when the server streams <tool_call> blocks as plain content
         // (e.g. some Qwen MoE outputs an older binary failed to parse).
@@ -909,6 +911,7 @@ class APIClient {
             guard line.hasPrefix("data: ") else { continue }
             let payload = String(line.dropFirst(6))
             if payload == "[DONE]" {
+                sawEnd = true
                 continuation.yield(.done)
                 break
             }
@@ -957,6 +960,7 @@ class APIClient {
             guard let choices = chunk["choices"] as? [[String: Any]] else { continue }
             // Explicit loop details identify an intentional cut even with
             // finish_reason "stop"; bare "length" identifies a max_tokens cap.
+            if choices.first?["finish_reason"] is String { sawEnd = true }
             if let cause = Self.truncationCause(fromChoice: choices.first) {
                 loopCut = loopCut || TruncationNotice.endsTurn(cause: cause)
                 continuation.yield(.truncated(cause))
@@ -1050,7 +1054,14 @@ class APIClient {
             if !recovered.isEmpty {
                 Self.appendToolLog("CONTENT_SCAN_RECOVER: count=\(recovered.count)")
                 continuation.yield(.toolCalls(recovered))
+                emittedToolCalls = true
             }
+        }
+
+        // Neither end signal: the server went away mid-reply. A cancelled
+        // read ends the same way, and is not a failure.
+        if !sawEnd && !emittedToolCalls && !Task.isCancelled {
+            continuation.yield(.serverError(L10n.text("The connection closed before the reply finished.")))
         }
 
         continuation.finish()

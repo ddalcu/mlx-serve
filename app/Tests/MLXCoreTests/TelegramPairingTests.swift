@@ -59,4 +59,50 @@ final class TelegramPairingTests: XCTestCase {
         XCTAssertNotEqual(bridge.pairingCode, code, "a spent code must not adopt the next chat")
         XCTAssertEqual(StubTelegram.sent.count, 2, "the code itself is not a prompt: \(StubTelegram.sent)")
     }
+
+    func testAFailedTaskSendsTheReasonAndThePartialAnswer() async throws {
+        _ = NSApplication.shared
+        let app = AppState(startServerAtLaunch: false)
+        let saved = app.serverOptions
+        defer { app.serverOptions = saved }
+        app.serverOptions.telegram = .init()
+        app.serverOptions.telegram.botToken = "1:x"
+        let bridge = TelegramBridge(appState: app)
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [StubTelegram.self]
+        bridge.session = URLSession(configuration: configuration)
+
+        let goal = ChatMessage(role: .user, content: "go")
+        let partial = ChatMessage(role: .assistant, content: "half an answer")
+        var looped = partial
+        looped.truncationNotice = .init(cause: .repetitionLoop, maxTokens: 16)
+        var card = ChatMessage(role: .assistant, content: "")
+        card.errorNotice = ChatErrorNotice(kind: .generic, message: "HTTP 500: boom")
+        let gaveUp = ChatMessage(role: .assistant, content: ChatTurnEngine.roundLimitText)
+        var toolResult = ChatMessage(role: .system, content: "file contents")
+        toolResult.toolCallId = "call-1"
+
+        for (transcript, extra) in [([goal, looped], "\n\nhalf an answer"),
+                                    ([goal, partial, card], "\n\nhalf an answer"),
+                                    ([goal, partial, gaveUp], ""),
+                                    ([goal, partial, toolResult], "")] {
+            let task = ScheduledTask(title: "Digest", goal: "go", trigger: .dailyAt(hour: 9, minute: 0))
+            var run = TaskRun(taskId: task.id, status: .failed)
+            run.summary = TaskScheduler.outcome(of: transcript).summary
+            let file = TaskPaths.transcriptFile(task.id, run.id)
+            try FileManager.default.createDirectory(atPath: TaskPaths.runDir(task.id, run.id),
+                                                    withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(atPath: TaskPaths.taskDir(task.id)) }
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .iso8601
+            try encoder.encode(transcript).write(to: URL(fileURLWithPath: file))
+
+            StubTelegram.sent = []
+            bridge.deliverTaskResult(chatId: 42, task: task, run: run)
+            for _ in 0..<100 where StubTelegram.sent.isEmpty {
+                try await Task.sleep(nanoseconds: 50_000_000)
+            }
+            XCTAssertEqual(StubTelegram.sent, ["⚠️ Task “Digest” failed\n\n\(run.summary ?? "")\(extra)"])
+        }
+    }
 }

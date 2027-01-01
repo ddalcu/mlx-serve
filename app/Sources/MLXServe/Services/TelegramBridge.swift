@@ -457,16 +457,29 @@ final class TelegramBridge: ObservableObject {
         // Send the FULL final answer, not `run.summary` — that field is capped at
         // 280 chars for the in-app timeline row, so relaying it is exactly the
         // truncation users see on the phone. `splitForTelegram` chunks the rest.
-        let full = TaskScheduler.fullLastAssistantText(
-            appState.taskScheduler.transcript(taskId: task.id, runId: run.id))
+        let transcript = appState.taskScheduler.transcript(taskId: task.id, runId: run.id)
+        let full = TaskScheduler.fullLastAssistantText(transcript)
         let text = Self.taskResultText(title: task.title, completed: run.status == .completed,
-                                       body: run.status == .failed ? run.summary : full ?? run.summary)
+                                       body: run.status == .failed
+                                           ? Self.failedTaskBody(reason: run.summary, transcript: transcript)
+                                           : full ?? run.summary)
         Task { [weak self] in
             guard let self else { return }
             for chunk in TelegramAPI.splitForTelegram(text) {
                 await self.send(token: token, chatId: chatId, text: chunk)
             }
         }
+    }
+
+    /// Why a run failed, then what it had answered. An error card has no text of
+    /// its own, so the reply it cut off is the row before it.
+    nonisolated static func failedTaskBody(reason: String?, transcript: [ChatMessage]) -> String? {
+        var rows = transcript[...]
+        if rows.last?.errorNotice != nil { rows = rows.dropLast() }
+        guard let last = rows.last, last.role == .assistant, !last.isAgentSummary else { return reason }
+        let text = last.content.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, text != reason else { return reason }
+        return [reason, text].compactMap { $0 }.joined(separator: "\n\n")
     }
 
     /// Format a finished task's report: status header + the full result body
