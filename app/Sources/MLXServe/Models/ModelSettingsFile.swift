@@ -449,4 +449,15 @@ enum ContextIncreaseTarget: Equatable {
     static func resolve(hasOverride: Bool) -> ContextIncreaseTarget {
         hasOverride ? .modelSettings : .appSettings
     }
+
+    /// The button's tooltip, spelled as a catalog key: it names the page the button
+    /// opens, since a model's own context size outranks the global one.
+    var help: String {
+        switch self {
+        case .modelSettings:
+            "Open Model Settings ▸ Context size. A larger window needs more memory and takes effect when the model loads."
+        case .appSettings:
+            "Open Settings ▸ Server ▸ Context size. A larger window needs more memory and takes effect when the server restarts."
+        }
+    }
 }

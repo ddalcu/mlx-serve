@@ -1206,6 +1206,7 @@
 "Not recommended on M5-family Macs yet: their GPU's neural accelerator (NAX) cores already speed up prompt processing, so this adds memory cost for little or no gain." = "아직 M5 계열 Mac에서는 권장하지 않습니다. 해당 GPU의 신경망 가속기(NAX) 코어가 이미 프롬프트 처리를 가속하므로, 메모리 비용만 늘고 이득은 거의 없습니다.";
 "Maximum RAM for the prefix cache. Accepts '2GB', '512MB', '0' (disable byte cap). Default 2GB." = "프리픽스 캐시의 최대 RAM입니다. '2GB', '512MB', '0'(바이트 한도 비활성화)을 입력할 수 있습니다. 기본값 2GB.";
 "Open Settings ▸ Server ▸ Context size. A larger window needs more memory and takes effect when the server restarts." = "설정 ▸ 서버 ▸ 컨텍스트 크기를 여세요. 창이 클수록 더 많은 메모리가 필요하며, 서버가 다시 시작될 때 적용됩니다.";
+"Open Model Settings ▸ Context size. A larger window needs more memory and takes effect when the model loads." = "모델 설정 ▸ 컨텍스트 크기를 여세요. 창이 클수록 더 많은 메모리가 필요하며, 모델을 불러올 때 적용됩니다.";
 "Multi" = "다중";
 "no chat yet (waiting for the pairing code)" = "아직 채팅 없음(페어링 코드를 기다리는 중)";
 "Connect from your terminal:" = "터미널에서 연결:";

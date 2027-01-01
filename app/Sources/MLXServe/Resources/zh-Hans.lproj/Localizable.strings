@@ -1187,6 +1187,7 @@
 "Open MLX Serve Folder" = "打开 MLX Serve 文件夹";
 "Open Memory File" = "打开记忆文件";
 "Open Model Browser" = "打开模型浏览器";
+"Open Model Settings ▸ Context size. A larger window needs more memory and takes effect when the model loads." = "打开模型设置 ▸ 上下文长度。窗口越大所需的内存越多，在模型加载时生效。";
 "Open Privacy Settings" = "打开隐私设置";
 "Open Server Log in a separate window (easier copy/paste)" = "在单独窗口中打开服务器日志（更便于复制/粘贴）";
 "Open Settings" = "打开设置";

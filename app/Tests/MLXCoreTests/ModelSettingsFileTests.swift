@@ -251,10 +251,28 @@ final class ModelSettingsFileTests: XCTestCase {
     }
 
     /// The overflow card's button goes to the per-model sheet only when that
-    /// model already has overrides; otherwise Settings, as before.
-    func testContextIncreaseTarget() {
+    /// model already has overrides; otherwise Settings, as before. Its tooltip
+    /// names the page the button opens, and both tooltips are translated.
+    func testContextIncreaseTarget() throws {
         XCTAssertEqual(ContextIncreaseTarget.resolve(hasOverride: true), .modelSettings)
         XCTAssertEqual(ContextIncreaseTarget.resolve(hasOverride: false), .appSettings)
+
+        XCTAssertNotEqual(ContextIncreaseTarget.modelSettings.help, ContextIncreaseTarget.appSettings.help)
+        XCTAssertTrue(ContextIncreaseTarget.modelSettings.help.hasPrefix("Open Model Settings"),
+                      ContextIncreaseTarget.modelSettings.help)
+        XCTAssertTrue(ContextIncreaseTarget.appSettings.help.hasPrefix("Open Settings ▸ Server"),
+                      ContextIncreaseTarget.appSettings.help)
+
+        let resources = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Sources/MLXServe/Resources")
+        for lang in ["zh-Hans", "ko"] {
+            let data = try Data(contentsOf: resources.appendingPathComponent("\(lang).lproj/Localizable.strings"))
+            let entries = try XCTUnwrap(PropertyListSerialization.propertyList(from: data, format: nil) as? [String: String])
+            for target in [ContextIncreaseTarget.modelSettings, .appSettings] {
+                XCTAssertNotNil(entries[target.help], "\(lang): \(target.help)")
+            }
+        }
     }
 }
 
