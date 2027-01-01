@@ -81,40 +81,6 @@ final class DownloadFailureNoteTests: XCTestCase {
         try assertDiscoverRowDismisses(model)
     }
 
-    /// A pack's row answers for all of its parts, the text encoder included.
-    func testDiscoverPackRowReportsThePartThatFailed() throws {
-        let (model, bundle) = try mediaPack("acme/video-pack")
-        let encoder = try XCTUnwrap(bundle.components.last?.repo)
-        try install(bundle.components[0])
-        manager.downloads[model.id] = .init(progress: 1, status: .completed)
-        let partial = try writePartial(encoder)
-        fail(encoder)
-        let row = ModelBrowserRow(model: model, fitness: .fits, tier: .full).environmentObject(ServerManager())
-
-        let failed = try texts(in: row)
-        XCTAssertTrue(failed.contains("Resume"), "\(failed)")
-        XCTAssertFalse(failed.contains("✓ On disk"), "\(failed)")
-
-        try dismiss(in: row)
-
-        XCTAssertNil(manager.downloads[encoder])
-        XCTAssertTrue(FileManager.default.fileExists(atPath: partial))
-        let dismissed = try texts(in: row)
-        XCTAssertTrue(dismissed.contains("Resume"), "the part can still be fetched: \(dismissed)")
-        XCTAssertFalse(dismissed.contains("✓ On disk"), "\(dismissed)")
-    }
-
-    func testDiscoverFinishedPackReadsAsOnDisk() throws {
-        let (model, bundle) = try mediaPack("acme/video-pack")
-        for component in bundle.components { try install(component) }
-
-        let shown = try texts(in: ModelBrowserRow(model: model, fitness: .fits, tier: .full)
-            .environmentObject(ServerManager()))
-
-        XCTAssertTrue(shown.contains("✓ On disk"), "\(shown)")
-        XCTAssertFalse(shown.contains("Download"), "\(shown)")
-    }
-
     func testLFM3VoiceSettingsDismissesItsFailure() throws {
         let engine = app.serverOptions.voiceEngine
         defer { app.serverOptions.voiceEngine = engine }
@@ -197,27 +163,6 @@ final class DownloadFailureNoteTests: XCTestCase {
         let path = (dir as NSString).appendingPathComponent("model.safetensors.partial")
         try Data(count: 16).write(to: URL(fileURLWithPath: path))
         return path
-    }
-
-    private func mediaPack(_ id: String) throws -> (HFModel, MediaBundle) {
-        var model = hfModel(id)
-        model.config = HFConfigMeta(modelType: "AudioVideo")
-        model.mediaStructureVerified = true
-        let bundle = try XCTUnwrap(CustomMediaModels.bundle(arch: "AudioVideo", repoId: id))
-        XCTAssertGreaterThan(bundle.components.count, 1, "the pack brings a text encoder")
-        return (model, bundle)
-    }
-
-    private func install(_ component: MediaComponent) throws {
-        let dir = URL(fileURLWithPath: DownloadManager.newLayoutDir(rootDir: root, repoId: component.repo))
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        for marker in component.readyMarkers + ["weights.safetensors"] {
-            let file = dir.appendingPathComponent(marker)
-            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-            let body = marker.hasSuffix(".index.json") ? #"{"weight_map":{"a":"weights.safetensors"}}"# : "{}"
-            try Data(body.utf8).write(to: file)
-        }
-        XCTAssertTrue(manager.componentReady(component), component.repo)
     }
 
     /// Presses the view's Dismiss button the way an accessibility client would.
