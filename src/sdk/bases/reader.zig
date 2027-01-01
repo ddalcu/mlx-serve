@@ -58,14 +58,18 @@ pub const Reader = struct {
 
     /// Opens the pack's quant format over `ctx.weights`; `close` when the load is done.
     pub fn open(ctx: *const abi.LoadCtx, block_json: []const u8, prefix: []const u8) !Reader {
-        const src = ctx.weights orelse return error.NoWeightSource;
+        return openSource(ctx.stream, ctx.weights orelse return error.NoWeightSource, block_json, prefix);
+    }
+
+    /// Sidecar weights use the load's stream without copying a possibly shorter host LoadCtx.
+    pub fn openSource(stream: abi.Stream, src: *const quant_abi.Source, block_json: []const u8, prefix: []const u8) !Reader {
         const fmt = (formats.claimant(block_json, "{}") catch null) orelse &native.affine;
         var r: Reader = .{
             .src = src,
             .fmt = fmt,
-            .qctx = .{ .block_json = abi.Str.of(block_json), .source = src, .stream = ctx.stream },
+            .qctx = .{ .block_json = abi.Str.of(block_json), .source = src, .stream = stream },
             .prefix = prefix,
-            .s = .{ .ctx = ctx.stream.ctx },
+            .s = .{ .ctx = stream.ctx },
         };
         if (!fmt.open(&r.qctx).isOk()) return error.QuantFormatRefused;
         return r;

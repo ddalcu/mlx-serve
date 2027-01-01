@@ -555,6 +555,15 @@ pub const LoadCtx = extern struct {
     /// The pack as it lies on disk leaves the served context bound by memory, under what the model is configured for:
     /// a load that can trade speed for resident bytes should. Read through `memoryBound()`.
     memory_bound: bool = false,
+    /// The host can decline an optional head file before the plugin reads its weights. Relative to the pack root.
+    head_ctx: ?*anyopaque = null,
+    admit_head: ?*const fn (ctx: ?*anyopaque, rel: Str) callconv(.c) bool = null,
+
+    pub fn admitHead(c: *const LoadCtx, rel: []const u8) bool {
+        if (c.size < @offsetOf(LoadCtx, "admit_head") + @sizeOf(@TypeOf(c.admit_head))) return true;
+        const admit = c.admit_head orelse return true;
+        return admit(c.head_ctx, .of(rel));
+    }
 
     /// The decode phase's room: `stream_room_decode`, or `stream_room` from a host that sets none or predates it.
     pub fn decodeRoom(c: *const LoadCtx) u64 {
@@ -674,6 +683,22 @@ test "abi plugin: the served context reads absent past an older host's LoadCtx, 
     // An older plugin on this host leaves the grant as the host set it; the host reads it only under the cap.
     try std.testing.expect(!(Caps{}).served_context);
     try std.testing.expectEqual(@as(usize, 32), @sizeOf(ContextGrant));
+}
+
+test "abi plugin: an MTP sidecar is admitted by default past an older LoadCtx" {
+    const T = struct {
+        fn admit(_: ?*anyopaque, rel: Str) callconv(.c) bool {
+            return !std.mem.eql(u8, rel.slice(), "mtp.safetensors");
+        }
+    };
+    const dir: PackDir = undefined;
+    const parsed: Parsed = .{};
+    var c: LoadCtx = .{ .model_dir = .{}, .dir = &dir, .parsed = &parsed };
+    try testing.expect(c.admitHead("mtp.safetensors"));
+    c.admit_head = &T.admit;
+    try testing.expect(!c.admitHead("mtp.safetensors"));
+    c.size = @offsetOf(LoadCtx, "head_ctx");
+    try testing.expect(c.admitHead("mtp.safetensors"));
 }
 
 test "abi plugin: memory_bound reads false past an older host's LoadCtx" {

@@ -3,7 +3,7 @@ import AVFoundation
 @preconcurrency import AVFAudio
 
 /// Speech-to-text for voice mode and dictation, on our own server: an energy VAD cuts the mic into utterances
-/// (silence ends one), and each utterance is transcribed by Qwen3-ASR (`VoiceASR`). Publishes a 0…1 mic `level` for
+/// (silence ends one), and `VoiceASR` transcribes each utterance with the selected model. Publishes a 0…1 mic `level` for
 /// the orb. The controller depends only on this protocol so it can be faked in tests.
 @MainActor
 protocol SpeechRecognizing: AnyObject {
@@ -95,7 +95,8 @@ final class ServerSpeechRecognizer: SpeechRecognizing {
 
     func preflight() async -> VoicePreflight.Snapshot {
         VoicePreflight.Snapshot(micAuthorized: await AudioRecorder.requestPermission(),
-                                asrReady: VoicePreflight.asrReady(wantsWords: wantsWords?() ?? true, onDisk: ready()))
+                                asrReady: VoicePreflight.asrReady(wantsWords: wantsWords?() ?? true, onDisk: ready()),
+                                engine: VoiceASR.selectedEngine)
     }
 
     /// Returns before the mic is open; a mic that cannot open is reported through `onError`.

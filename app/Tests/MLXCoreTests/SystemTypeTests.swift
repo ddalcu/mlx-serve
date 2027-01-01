@@ -424,7 +424,7 @@ final class SystemTypeTests: XCTestCase {
     /// — a new call site outside a menu fails here rather than quietly making
     /// the guard skip text that IS rendered by SwiftUI.
     func testTheMenuContentViewStaysInAMenu() throws {
-        let menus: Set<String> = ["Menu", "CommandMenu", "CommandGroup", "chipMenu"]
+        let menus: Set<String> = ["Menu", "CommandMenu", "CommandGroup", "chipMenu", "sidebarMenu"]
         var escaped: [String] = []
         for parsed in try parsedSwiftSources() {
             let lines = parsed.lines

@@ -168,6 +168,15 @@ final class AgentSandboxTests: XCTestCase {
 
     // MARK: command wrapping (cd into mapped dir, then run)
 
+    func testMissingGuestFolderStopsTheEntireCommand() throws {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/sh")
+        process.arguments = ["-c", AgentSandbox.wrap(command: "true; exit 0", guestCwd: "/missing-\(UUID())")]
+        try process.run()
+        process.waitUntilExit()
+        XCTAssertNotEqual(process.terminationStatus, 0)
+    }
+
     func testWrapCommandCdsIntoGuestPath() {
         let wrapped = AgentSandbox.wrap(command: "ls -la", guestCwd: "/workspace/src")
         XCTAssertTrue(wrapped.hasPrefix("cd '/workspace/src'"), "must cd into the mapped dir first")

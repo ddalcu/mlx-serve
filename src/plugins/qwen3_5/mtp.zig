@@ -65,8 +65,8 @@ pub const Head = struct {
 pub const Rope = struct { freqs: Array = .{ .ctx = null }, mscale: Array = .{ .ctx = null } };
 
 /// Loads the pack's head; `error.UnsupportedMtpHead` for a layout this port does not run.
-pub fn load(c: *const config.Config, embed: *const ld.Linear, rope_tables: Rope, model_dir: []const u8, s: mlx.mlx_stream) !Head {
-    var m = try mtp_mod.loadMtp(std.Io.Threaded.global_single_threaded.io(), ld.gpa, s, model_dir);
+pub fn load(c: *const config.Config, embed: *const ld.Linear, rope_tables: Rope, ctx: *const abi.LoadCtx) !Head {
+    var m = try mtp_mod.loadMtpFor(std.Io.Threaded.global_single_threaded.io(), ld.gpa, .{ .ctx = ctx.stream.ctx }, ctx.model_dir.slice(), ctx);
     errdefer m.deinit();
     if (m.layout != .qwen or m.eh_proj != null) return error.UnsupportedMtpHead;
     // The fc reads `[emb | hidden]` (2H wide) into H.

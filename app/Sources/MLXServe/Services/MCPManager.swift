@@ -10,7 +10,7 @@ import AppKit
 /// model-issued tool calls to the right server. Designed to live as an @EnvironmentObject so the
 /// chat view and the marketplace sheet share the same instance.
 @MainActor
-final class MCPManager: ObservableObject, MCPToolRouting {
+final class MCPManager: ObservableObject {
 
     /// One running server. Stdio sessions retain the child (a host `Process` or
     /// a `GuestMCPBridge`) and its stderr capture; HTTP sessions only retain the
@@ -20,6 +20,8 @@ final class MCPManager: ObservableObject, MCPToolRouting {
         /// nil for HTTP transport. `MCPChild` so a server running inside the
         /// Agent Sandbox guest satisfies the same contract as a host process.
         let child: MCPChild?
+        /// The actual host directory used to launch stdio, including any explicit override.
+        let launchDirectory: String?
         private let stderrBox: StderrBox?
         let client: Client
         var tools: [Tool]
@@ -30,9 +32,10 @@ final class MCPManager: ObservableObject, MCPToolRouting {
         var stderrTail: String { String((stderrBox?.snapshot() ?? "").suffix(4_000)) }
 
         /// Stdio transport — host process or guest bridge.
-        init(id: String, child: MCPChild, stderr: StderrBox, client: Client, tools: [Tool]) {
+        init(id: String, child: MCPChild, directory: String, stderr: StderrBox, client: Client, tools: [Tool]) {
             self.id = id
             self.child = child
+            self.launchDirectory = directory
             self.stderrBox = stderr
             self.client = client
             self.tools = tools
@@ -42,6 +45,7 @@ final class MCPManager: ObservableObject, MCPToolRouting {
         init(id: String, client: Client, tools: [Tool]) {
             self.id = id
             self.child = nil
+            self.launchDirectory = nil
             self.stderrBox = nil
             self.client = client
             self.tools = tools
@@ -60,11 +64,30 @@ final class MCPManager: ObservableObject, MCPToolRouting {
     /// True when at least one start-up attempt is in flight. Used to render a spinner in the UI.
     @Published private(set) var isStarting: Bool = false
 
-    /// Fallback cwd used when an mcp.json entry doesn't pin its own `cwd`. ChatView sets this from
-    /// the active chat session's `workingDirectory` before calling `startEnabled()`, so newly-spawned
-    /// MCP servers anchor at the same dir the agent is using. Already-running sessions are NOT
-    /// restarted when this changes — they'd need an off/on toggle (or app restart) to pick it up.
-    var defaultCwd: String?
+    struct Workspace {
+        let directory: String?
+        var isProject = false
+
+        func path(for entry: MCPServerEntry) -> String {
+            MCPManager.expandedDirectory(entry.cwd ?? directory)
+        }
+
+        func prepare(for entry: MCPServerEntry) throws -> String {
+            guard isProject, entry.cwd == nil else {
+                return MCPManager.resolveWorkingDirectory(entry.cwd ?? directory)
+            }
+            // A project is an existing user selection. Never create a replacement
+            // if it disappeared while waiting for the server to start.
+            let path = path(for: entry)
+            var directory: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: path, isDirectory: &directory),
+                  directory.boolValue else { throw MCPSpawnError.missingProject(path) }
+            return path
+        }
+    }
+
+    private var workspace = Workspace(directory: nil)
+    private var pendingStart: Task<Void, Never>?
 
     /// Sandbox-placement observer token (see `restartStdioForSandboxChange`).
     private var placementObserver: NSObjectProtocol?
@@ -109,9 +132,21 @@ final class MCPManager: ObservableObject, MCPToolRouting {
 
     // MARK: - Lifecycle
 
-    /// Spawn every enabled server. Idempotent — already-connected servers are skipped.
+    // Serialize reconciliations across awaits. Two simultaneous turns must not
+    // both spawn a server and race to publish it under the same server ID.
+    func startEnabled(in requested: Workspace? = nil) async {
+        if let requested { workspace = requested }
+        let previous = pendingStart
+        let task = Task { [workspace] in
+            await previous?.value
+            await reconcile(in: workspace)
+        }
+        pendingStart = task
+        await task.value
+    }
+
     /// Failures are recorded in `startErrors` and surfaced in the UI; one bad server does not abort the rest.
-    func startEnabled() async {
+    private func reconcile(in workspace: Workspace) async {
         reloadConfig()
         isStarting = true
         defer { isStarting = false }
@@ -124,12 +159,18 @@ final class MCPManager: ObservableObject, MCPToolRouting {
         }
 
         for (id, entry) in config.mcpServers where entry.isEnabled {
-            if sessions[id] != nil { continue }
+            if let running = sessions[id] {
+                switch entry.transport {
+                case .http where running.child == nil: continue
+                case .stdio where running.launchDirectory == workspace.path(for: entry): continue
+                default: await stop(id: id)
+                }
+            }
             do {
                 let session: Session
                 switch entry.transport {
                 case .stdio:
-                    session = try await spawnAndConnect(id: id, entry: entry)
+                    session = try await spawnAndConnect(id: id, entry: entry, workspace: workspace)
                 case .http:
                     session = try await connectHTTP(id: id, entry: entry)
                 case .malformed:
@@ -213,6 +254,25 @@ final class MCPManager: ObservableObject, MCPToolRouting {
 
     // MARK: - Tool dispatch
 
+    /// A turn keeps its original directory even if another chat starts while
+    /// the model is thinking. Never dispatch into a replacement in another folder.
+    @MainActor
+    struct TurnRouter: MCPToolRouting {
+        let manager: MCPManager
+        let directory: String?
+
+        func owns(toolName: String) -> Bool { manager.owns(toolName: toolName) }
+
+        func executeToolCall(name: String, arguments: [String: String], rawArguments: String) async -> String {
+            await manager.executeToolCall(name: name, arguments: arguments, rawArguments: rawArguments,
+                                          workspace: Workspace(directory: directory))
+        }
+    }
+
+    func router(for directory: String?) -> TurnRouter {
+        TurnRouter(manager: self, directory: directory)
+    }
+
     /// Returns true if the tool name uses our MCP namespace (i.e. contains `__` and a known server prefix).
     func owns(toolName: String) -> Bool {
         guard let (serverID, _) = Self.parseNamespacedName(toolName) else { return false }
@@ -242,12 +302,19 @@ final class MCPManager: ObservableObject, MCPToolRouting {
     /// every pending request with `MCPError.internalError("Client disconnected")` and releases the await.
     /// So we race a timer task against the call: if the timer wins, it disconnects the client, the call
     /// throws within milliseconds, we tear down the session, and the agent loop moves on.
-    func executeToolCall(name: String, arguments: [String: String], rawArguments: String) async -> String {
+    private func executeToolCall(name: String, arguments: [String: String], rawArguments: String,
+                                 workspace: Workspace) async -> String {
         guard let (serverID, toolName) = Self.parseNamespacedName(name) else {
             return "Error: malformed MCP tool name '\(name)'. Expected '<server>__<tool>'."
         }
         guard let session = sessions[serverID] else {
             return "Error: MCP server '\(serverID)' is not connected. Open the MCP marketplace and verify it's enabled."
+        }
+        if let launched = session.launchDirectory {
+            guard let entry = config.mcpServers[serverID], entry.isEnabled,
+                  entry.transport == .stdio, launched == workspace.path(for: entry) else {
+                return "Error: MCP working folder changed. Retry this turn to reconnect in its original folder."
+            }
         }
         let mcpArgs = Self.convertArguments(rawArguments: rawArguments, fallback: arguments)
         let timeout = Self.toolCallTimeoutSeconds
@@ -302,7 +369,7 @@ final class MCPManager: ObservableObject, MCPToolRouting {
                 let stderrTail = session.stderrTail.trimmingCharacters(in: .whitespacesAndNewlines)
                 let stderrSnippet = stderrTail.isEmpty ? "" : "\n\nServer stderr:\n\(String(stderrTail.suffix(600)))"
                 if let child = session.child, child.isRunning { child.terminate() }
-                sessions.removeValue(forKey: serverID)
+                if sessions[serverID] === session { sessions.removeValue(forKey: serverID) }
                 return "MCP tool '\(toolName)' timed out after \(Int(timeout))s. The '\(serverID)' server isn't responding — its upstream may be down (e.g. Docker daemon not running, kubeconfig context unreachable, network blocked).\(stderrSnippet)"
             }
             return "Error calling MCP tool '\(toolName)' on server '\(serverID)': \(error)"
@@ -392,7 +459,7 @@ final class MCPManager: ObservableObject, MCPToolRouting {
     /// in the Mac App Store build). Before that seam existed, a sandboxed
     /// session still ran its MCP servers on the host with the user's full
     /// filesystem permissions.
-    private func spawnAndConnect(id: String, entry: MCPServerEntry) async throws -> Session {
+    private func spawnAndConnect(id: String, entry: MCPServerEntry, workspace: Workspace) async throws -> Session {
         guard let command = entry.command, !command.isEmpty else {
             throw MCPSpawnError.malformedEntry
         }
@@ -407,10 +474,7 @@ final class MCPManager: ObservableObject, MCPToolRouting {
                                            inGuest: MCPSpawnerRouter.destination(sandboxEnabled: sandboxed) == .guest)
         }
 
-        // cwd resolution order: per-entry `cwd` in mcp.json > the active chat session's working dir
-        // (set by ChatView before each spawn) > ~/.mlx-serve/workspace. So filesystem/shell MCP
-        // servers automatically inherit the user's current chat cwd unless mcp.json pins one.
-        let resolvedCwd = Self.resolveWorkingDirectory(entry.cwd ?? defaultCwd)
+        let resolvedCwd = try workspace.prepare(for: entry)
 
         // Per-server env overrides ONLY. Each spawner lays them over the right
         // base: the host spawner over the app's macOS environment (as before),
@@ -453,7 +517,7 @@ final class MCPManager: ObservableObject, MCPToolRouting {
             throw error
         }
 
-        return Session(id: id, child: child, stderr: stderrBox, client: client, tools: listed)
+        return Session(id: id, child: child, directory: resolvedCwd, stderr: stderrBox, client: client, tools: listed)
     }
 
     /// Race `client.connect(transport:)` against process death. The first to finish wins; the loser
@@ -570,15 +634,19 @@ final class MCPManager: ObservableObject, MCPToolRouting {
     /// Resolve the cwd for a spawned MCP server. Honors the optional `cwd` field on the entry and falls
     /// back to `~/.mlx-serve/workspace`. Tilde-expands and creates the directory if it doesn't yet exist.
     nonisolated static func resolveWorkingDirectory(_ override: String?) -> String {
+        let path = expandedDirectory(override)
+        try? FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true)
+        return path
+    }
+
+    nonisolated private static func expandedDirectory(_ override: String?) -> String {
         let raw: String
         if let override, !override.trimmingCharacters(in: .whitespaces).isEmpty {
             raw = override
         } else {
             raw = "~/.mlx-serve/workspace"
         }
-        let path = NSString(string: raw).expandingTildeInPath
-        try? FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true)
-        return path
+        return NSString(string: raw).expandingTildeInPath
     }
 
     /// Command-line quoting moved to `MCPCommandLine.shellEscape`, shared by the
@@ -684,6 +752,7 @@ enum MCPManagerError: Error, LocalizedError {
 /// Errors thrown while spawning a curated MCP server. Distinct from generic timeouts so the marketplace
 /// UI can render an actionable hint (install Node, start Docker, etc.) instead of a wall of text.
 enum MCPSpawnError: LocalizedError {
+    case missingProject(String)
     case commandNotFound(command: String, hint: String)
     /// Sandbox on, but the command is a path on the Mac.
     case hostPathInSandbox(command: String)
@@ -697,6 +766,8 @@ enum MCPSpawnError: LocalizedError {
 
     var errorDescription: String? {
         switch self {
+        case .missingProject(let path):
+            return "Project folder unavailable: \(path). Choose an existing folder and retry."
         case .commandNotFound(let command, let hint):
             return "'\(command)' not found on PATH. \(hint)"
         case .hostPathInSandbox(let command):

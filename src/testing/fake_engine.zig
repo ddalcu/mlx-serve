@@ -38,6 +38,18 @@ pub const Flaw = enum {
 pub const own_thread = Fake(.own_thread, .none).engine;
 pub const host_gpu_thread = Fake(.host_gpu_thread, .none).engine;
 
+/// For registry tests where the handle points at the engine's current byte count.
+pub const memory_only = blk: {
+    var table = own_thread;
+    table.memory = struct {
+        fn read(handle: *anyopaque, out: *abi.Memory) callconv(.c) void {
+            const bytes: *const u64 = @ptrCast(@alignCast(handle));
+            out.* = .{ .active = bytes.* };
+        }
+    }.read;
+    break :blk table;
+};
+
 /// The fake's SSD tier: the prompts a closed `"ssd"` instance kept, read by the next one.
 var disk: std.ArrayList([]u32) = .empty;
 var disk_mu: std.Io.Mutex = .init;
