@@ -301,7 +301,11 @@ struct VoiceFallbackNotice: View {
                 return VoicePreflight.customTTSReady(
                     model: config.model,
                     bundleReady: { downloads.bundleReady($0) },
-                    lfm3Ready: { LFM3Voice.modelPath(app: appState) != nil },
+                    lfm3Ready: {
+                        // This exact pack: another LFM3 model cannot stand in for it here.
+                        downloads.isReady(config.model)
+                            || (appState.server.resolveModelDir(config.model) == nil && appState.server.hasLocalModel(config.model))
+                    },
                     otherwiseReady: {
                         appState.server.resolveModelDir(config.model) != nil || appState.server.hasLocalModel(config.model)
                     })
