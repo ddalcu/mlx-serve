@@ -478,7 +478,7 @@ final class MediaBundleTests: XCTestCase {
         let t = AudioModelPreset.qwen3TTS06B.bundle
         XCTAssertEqual(t.components.count, 1)
         XCTAssertTrue(t.components[0].selection.recursive)
-        XCTAssertTrue(t.components[0].readyMarkers.contains("speech_tokenizer"))
+        XCTAssertTrue(t.components[0].readyMarkers.contains("speech_tokenizer/model.safetensors"))
     }
 
     func testDefaultTtsPresetIsEightBitAndBundleRecursive() {
@@ -492,7 +492,7 @@ final class MediaBundleTests: XCTestCase {
         let b = AudioModelPreset.qwen3TTS06B8bit.bundle
         XCTAssertEqual(b.components.count, 1)
         XCTAssertTrue(b.components[0].selection.recursive)
-        XCTAssertTrue(b.components[0].readyMarkers.contains("speech_tokenizer"))
+        XCTAssertTrue(b.components[0].readyMarkers.contains("speech_tokenizer/model.safetensors"))
         XCTAssertEqual(AudioModelPreset.qwen3TTS17B8bit.repo, "mlx-community/Qwen3-TTS-12Hz-1.7B-Base-8bit")
     }
 
@@ -509,7 +509,7 @@ final class MediaBundleTests: XCTestCase {
         for marker in ["config.json", "model.safetensors", "voices.safetensors", "g2p"] {
             XCTAssertTrue(m.contains(marker), "missing readyMarker \(marker)")
         }
-        XCTAssertFalse(m.contains("speech_tokenizer"),
+        XCTAssertFalse(m.contains { $0.hasPrefix("speech_tokenizer") },
                        "Kokoro has no speech_tokenizer — requiring it makes a complete download read as incomplete forever")
         XCTAssertEqual(b.primaryRepo, "ddalcu/Kokoro-82M-MLX-Serve")
     }
@@ -524,9 +524,9 @@ final class MediaBundleTests: XCTestCase {
                 XCTAssertFalse(p.supportsCloning)
             } else if p.backend == .ming {
                 XCTAssertTrue(m.contains("campplus.safetensors"), "\(p.id) clones with CAM++")
-                XCTAssertFalse(m.contains("speech_tokenizer"), "\(p.id) has no codec tokenizer: it would never read as ready")
+                XCTAssertFalse(m.contains { $0.hasPrefix("speech_tokenizer") }, "\(p.id) has no codec tokenizer: it would never read as ready")
             } else if p.supportsCloning {
-                XCTAssertTrue(m.contains("speech_tokenizer"), "\(p.id) clones — it needs the codec tokenizer")
+                XCTAssertTrue(m.contains("speech_tokenizer/model.safetensors"), "\(p.id) clones — it needs the codec tokenizer")
             } else {
                 XCTAssertTrue(m.contains("g2p"), "\(p.id) can't clone — it needs the phonemizer dictionaries")
             }
@@ -580,7 +580,7 @@ final class MediaBundleTests: XCTestCase {
 
         let preset = AudioModelPreset.customSpeech(id: "ext/my-tts")
         let comp = preset.bundle.components[0]
-        XCTAssertFalse(comp.readyMarkers.contains("speech_tokenizer"))
+        XCTAssertFalse(comp.readyMarkers.contains { $0.hasPrefix("speech_tokenizer") })
         XCTAssertFalse(comp.readyMarkers.contains("campplus.safetensors"))
         XCTAssertFalse(DownloadManager.componentReady(comp, modelsRoot: root))
 

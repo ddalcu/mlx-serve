@@ -149,7 +149,7 @@ extension MediaBundle {
                 MediaComponent(
                     repo: repo,
                     selection: FileSelection(recursive: true),
-                    readyMarkers: ["config.json", "speech_tokenizer"]
+                    readyMarkers: ["config.json", "model.safetensors", "speech_tokenizer/model.safetensors"]
                 ),
             ],
             sizeEstimateGB: sizeGB

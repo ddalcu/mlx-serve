@@ -34,14 +34,28 @@ final class VideoSpeechVoiceTests: XCTestCase {
         let fm = FileManager.default
         let root = fm.temporaryDirectory.appendingPathComponent("VideoSpeech-\(UUID().uuidString)")
         defer { try? fm.removeItem(at: root) }
-        for preset in [AudioModelPreset.kokoro82M, .phonon31M] {
+        let packs: [(AudioModelPreset, [String])] = [
+            (.qwen3TTS06B8bit, ["config.json", "model.safetensors", "speech_tokenizer/model.safetensors"]),
+            (.kokoro82M, AudioModelPreset.kokoro82M.bundle.components[0].readyMarkers),
+            (.phonon31M, AudioModelPreset.phonon31M.bundle.components[0].readyMarkers),
+        ]
+        for (preset, files) in packs {
             let dir = root.appendingPathComponent(preset.repo)
-            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
-            try Data("{}".utf8).write(to: dir.appendingPathComponent("config.json"))
-            XCTAssertNil(VideoGenView.resolveSpeechPreset(roots: [root.path]), preset.name)
-            for marker in preset.bundle.components[0].readyMarkers {
-                try Data("{}".utf8).write(to: dir.appendingPathComponent(marker))
+            func write(_ names: [String]) throws {
+                try? fm.removeItem(at: dir)
+                try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+                if preset.backend == .qwen3 {
+                    // The codec's folder appears with its first small file.
+                    try fm.createDirectory(at: dir.appendingPathComponent("speech_tokenizer"),
+                                           withIntermediateDirectories: true)
+                }
+                for name in names { try Data("{}".utf8).write(to: dir.appendingPathComponent(name)) }
             }
+            for missing in files {
+                try write(files.filter { $0 != missing })
+                XCTAssertNil(VideoGenView.resolveSpeechPreset(roots: [root.path]), "\(preset.name) without \(missing)")
+            }
+            try write(files)
             XCTAssertEqual(VideoGenView.resolveSpeechPreset(roots: [root.path]), preset)
             try fm.removeItem(at: dir)
         }
