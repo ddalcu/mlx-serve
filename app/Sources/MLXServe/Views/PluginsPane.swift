@@ -410,24 +410,11 @@ private struct PluginPage: View {
                         Text(pack.repo == nil ? "" : pack.text).font(.app(.annotation)).foregroundStyle(.secondary)
                     }
                     Spacer()
-                    if let repo = pack.repo { packStatus(repo) }
+                    if let repo = pack.repo {
+                        PluginPackStatus(repo: repo, isOnDisk: onDisk.contains(repo), onFinish: refreshOnDisk)
+                    }
                 }
                 .padding(.vertical, 4)
-            }
-        }
-    }
-
-    @ViewBuilder private func packStatus(_ repo: String) -> some View {
-        if onDisk.contains(repo) {
-            Label { Text("On this Mac").font(.app(.value)) } icon: { Image(systemName: "checkmark.circle.fill").foregroundStyle(.green) }
-        } else if let d = downloads.downloads[repo], d.status == .downloading {
-            HStack(spacing: 8) {
-                ProgressView(value: d.progress).frame(width: 90)
-                Text("\(Int(d.progress * 100))%").font(.app(.value).monospacedDigit()).foregroundStyle(.secondary)
-            }
-        } else {
-            Button { downloads.start(repoId: repo) { refreshOnDisk() } } label: {
-                Label { Text("Download").font(.app(.value)) } icon: { Image(systemName: "arrow.down.circle") }
             }
         }
     }
@@ -486,6 +473,33 @@ private struct PluginPage: View {
             .disabled(item.entry == nil)
         }
         .padding(.top, 4)
+    }
+}
+
+struct PluginPackStatus: View {
+    let repo: String
+    let isOnDisk: Bool
+    let onFinish: () -> Void
+    @EnvironmentObject var downloads: DownloadManager
+
+    var body: some View {
+        if isOnDisk {
+            Label { Text("On this Mac").font(.app(.value)) } icon: { Image(systemName: "checkmark.circle.fill").foregroundStyle(.green) }
+        } else if let d = downloads.downloads[repo], d.status == .downloading {
+            HStack(spacing: 8) {
+                ProgressView(value: d.progress).frame(width: 90)
+                Text("\(Int(d.progress * 100))%").font(.app(.value).monospacedDigit()).foregroundStyle(.secondary)
+            }
+        } else {
+            VStack(alignment: .trailing, spacing: 2) {
+                Button { downloads.start(repoId: repo) { onFinish() } } label: {
+                    Label { Text("Download").font(.app(.value)) } icon: { Image(systemName: "arrow.down.circle") }
+                }
+                if let error = downloads.downloads[repo]?.error {
+                    DownloadFailureNote(repoId: repo, error: error)
+                }
+            }
+        }
     }
 }
 

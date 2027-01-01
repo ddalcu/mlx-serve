@@ -21,6 +21,8 @@ final class DownloadFailureNoteTests: XCTestCase {
         // SwiftUI builds its accessibility tree only once a client asks for it.
         NSApplication.shared.accessibilitySetValue(true, forAttribute: .init(rawValue: "AXEnhancedUserInterface"))
         app = AppState(startServerAtLaunch: false)
+        // The app's own model scan must read the test folder, not this Mac's library.
+        app.downloads = manager
     }
 
     override func tearDown() async throws {
@@ -79,6 +81,78 @@ final class DownloadFailureNoteTests: XCTestCase {
         try assertDiscoverRowDismisses(model)
     }
 
+    /// A pack's row answers for all of its parts, the text encoder included.
+    func testDiscoverPackRowReportsThePartThatFailed() throws {
+        let (model, bundle) = try mediaPack("acme/video-pack")
+        let encoder = try XCTUnwrap(bundle.components.last?.repo)
+        try install(bundle.components[0])
+        manager.downloads[model.id] = .init(progress: 1, status: .completed)
+        let partial = try writePartial(encoder)
+        fail(encoder)
+        let row = ModelBrowserRow(model: model, fitness: .fits, tier: .full).environmentObject(ServerManager())
+
+        let failed = try texts(in: row)
+        XCTAssertTrue(failed.contains("Resume"), "\(failed)")
+        XCTAssertFalse(failed.contains("✓ On disk"), "\(failed)")
+
+        try dismiss(in: row)
+
+        XCTAssertNil(manager.downloads[encoder])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: partial))
+        let dismissed = try texts(in: row)
+        XCTAssertTrue(dismissed.contains("Resume"), "the part can still be fetched: \(dismissed)")
+        XCTAssertFalse(dismissed.contains("✓ On disk"), "\(dismissed)")
+    }
+
+    func testDiscoverFinishedPackReadsAsOnDisk() throws {
+        let (model, bundle) = try mediaPack("acme/video-pack")
+        for component in bundle.components { try install(component) }
+
+        let shown = try texts(in: ModelBrowserRow(model: model, fitness: .fits, tier: .full)
+            .environmentObject(ServerManager()))
+
+        XCTAssertTrue(shown.contains("✓ On disk"), "\(shown)")
+        XCTAssertFalse(shown.contains("Download"), "\(shown)")
+    }
+
+    func testLFM3VoiceSettingsDismissesItsFailure() throws {
+        let engine = app.serverOptions.voiceEngine
+        defer { app.serverOptions.voiceEngine = engine }
+        app.serverOptions.voiceEngine = .lfm3
+        let partial = try writePartial(LFM3Voice.repo)
+        fail(LFM3Voice.repo)
+        let section = VStack { VoiceCloneSectionContent() }.environmentObject(SettingsFormState())
+        let shown = try texts(in: section)
+        XCTAssertTrue(shown.contains("Download"), "\(shown)")
+
+        try dismiss(in: section)
+
+        XCTAssertNil(manager.downloads[LFM3Voice.repo])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: partial))
+    }
+
+    func testPluginModelDismissesItsFailure() throws {
+        let partial = try writePartial("acme/plugin-pack")
+        fail("acme/plugin-pack")
+
+        try dismiss(in: PluginPackStatus(repo: "acme/plugin-pack", isOnDisk: false, onFinish: {}))
+
+        XCTAssertNil(manager.downloads["acme/plugin-pack"])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: partial))
+    }
+
+    func testWelcomeRowDismissesItsFailure() throws {
+        let pick = RecommendedModelPick.lfm3_1_7b
+        let partial = try writePartial(pick.repoId)
+        fail(pick.repoId)
+
+        try dismiss(in: WelcomeModelRow(entry: WelcomeModelPick(category: "Chat", pick: pick, strength: "Fast"),
+                                        isRecommended: false, onOpenChat: {}))
+
+        XCTAssertNil(manager.downloads[pick.repoId])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: partial))
+    }
+
     /// The narrowest hosts are a table column and the menu bar panel.
     func testALongErrorStaysBoundedAndAShortOneStaysSmall() {
         let long = String(repeating: "The server said no to this request. ", count: 60)
@@ -125,8 +199,50 @@ final class DownloadFailureNoteTests: XCTestCase {
         return path
     }
 
+    private func mediaPack(_ id: String) throws -> (HFModel, MediaBundle) {
+        var model = hfModel(id)
+        model.config = HFConfigMeta(modelType: "AudioVideo")
+        model.mediaStructureVerified = true
+        let bundle = try XCTUnwrap(CustomMediaModels.bundle(arch: "AudioVideo", repoId: id))
+        XCTAssertGreaterThan(bundle.components.count, 1, "the pack brings a text encoder")
+        return (model, bundle)
+    }
+
+    private func install(_ component: MediaComponent) throws {
+        let dir = URL(fileURLWithPath: DownloadManager.newLayoutDir(rootDir: root, repoId: component.repo))
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        for marker in component.readyMarkers + ["weights.safetensors"] {
+            let file = dir.appendingPathComponent(marker)
+            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let body = marker.hasSuffix(".index.json") ? #"{"weight_map":{"a":"weights.safetensors"}}"# : "{}"
+            try Data(body.utf8).write(to: file)
+        }
+        XCTAssertTrue(manager.componentReady(component), component.repo)
+    }
+
     /// Presses the view's Dismiss button the way an accessibility client would.
     private func dismiss(in view: some View) throws {
+        let button = try XCTUnwrap(element(helped: "Dismiss", under: host(view)), "no Dismiss button is shown")
+        _ = button.accessibilityPerformPress?()
+    }
+
+    /// Every label and value the view shows.
+    private func texts(in view: some View) throws -> [String] {
+        var out: [String] = []
+        func walk(_ node: AnyObject) {
+            // `accessibilityValue` has two declarations, so it is asked for by name.
+            let value = (node as? NSObject).flatMap { object in
+                object.responds(to: Selector(("accessibilityValue")))
+                    ? object.perform(Selector(("accessibilityValue")))?.takeUnretainedValue() as? String : nil
+            }
+            out += [node.accessibilityLabel?() ?? nil, node.accessibilityTitle?() ?? nil, value].compactMap { $0 }
+            for child in node.accessibilityChildren?() ?? [] { walk(child as AnyObject) }
+        }
+        walk(host(view))
+        return out
+    }
+
+    private func host(_ view: some View) -> NSView {
         let host = NSHostingView(rootView: view.environmentObject(manager).environmentObject(app).frame(width: 700))
         let window = NSWindow(contentRect: NSRect(x: -20000, y: -20000, width: 700, height: 300),
                               styleMask: [.borderless], backing: .buffered, defer: false)
@@ -134,8 +250,7 @@ final class DownloadFailureNoteTests: XCTestCase {
         window.orderFrontRegardless()
         addTeardownBlock { @MainActor in window.orderOut(nil) }
         RunLoop.main.run(until: Date().addingTimeInterval(0.2))
-        let button = try XCTUnwrap(element(helped: "Dismiss", under: host), "no Dismiss button is shown")
-        _ = button.accessibilityPerformPress?()
+        return host
     }
 
     /// SwiftUI's accessibility nodes answer the AppKit messages without declaring the protocol.

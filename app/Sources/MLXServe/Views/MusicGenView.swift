@@ -504,6 +504,9 @@ struct MusicGenView: View {
                             .font(.app(.caption))
                     }
                     .buttonStyle(.bordered)
+                    if let error = downloads.downloads[model.repo]?.error {
+                        DownloadFailureNote(repoId: model.repo, error: error)
+                    }
                 case .downloading:
                     HStack(spacing: 8) {
                         ProgressView(value: downloads.downloads[model.repo]?.progress ?? 0)

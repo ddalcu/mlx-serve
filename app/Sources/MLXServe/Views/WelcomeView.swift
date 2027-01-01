@@ -631,7 +631,7 @@ private struct WelcomeFeatureCard: View {
 /// One compact row in the welcome screen's "best models for your Mac" list: a
 /// type chip, the model name, a one-line strength, and a Get / progress / Use
 /// control. Every welcome pick is a safetensors repo (no GGUF quant to name).
-private struct WelcomeModelRow: View {
+struct WelcomeModelRow: View {
     let entry: WelcomeModelPick
     let isRecommended: Bool
     let onOpenChat: () -> Void
@@ -666,6 +666,9 @@ private struct WelcomeModelRow: View {
                     .font(.app(.caption))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
+                if !isReady, let error = state?.error {
+                    DownloadFailureNote(repoId: pick.repoId, error: error)
+                }
             }
             Spacer(minLength: 8)
             control

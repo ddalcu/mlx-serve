@@ -3519,7 +3519,7 @@ private struct TranscribeSectionContent: View {
 /// survives relaunch. An app-side setting like the sandbox — binds straight
 /// through `appState.serverOptions.voiceClonePath`, no restart banner, no CLI
 /// flag. Voice mode's `ClonedVoiceSynthesizer` re-reads the path per sentence.
-private struct VoiceCloneSectionContent: View {
+struct VoiceCloneSectionContent: View {
     @EnvironmentObject var appState: AppState
     /// The recorder is the store's, so a filter edit cannot stop a capture
     /// mid-recording; the store builds it on the first record.
@@ -3687,6 +3687,9 @@ private struct VoiceCloneSectionContent: View {
                         }
                     } label: { Text(L10n.text("Download")).font(.app(.body)) }
                     .disabled(downloads.downloads[LFM3Voice.repo]?.status == .downloading)
+                }
+                if let error = downloads.downloads[LFM3Voice.repo]?.error {
+                    DownloadFailureNote(repoId: LFM3Voice.repo, error: error)
                 }
             }
             HStack(spacing: 8) {

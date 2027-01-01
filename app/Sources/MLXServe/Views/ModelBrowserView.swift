@@ -1476,8 +1476,16 @@ struct ModelBrowserRow: View {
     @EnvironmentObject var appState: AppState
     @EnvironmentObject var server: ServerManager
 
-    private var isReady: Bool { downloads.isReady(model.id) }
-    private var state: DownloadManager.DownloadState? { downloads.downloads[model.id] }
+    // A pack is on disk only when every part is, and its row reports the part in flight or failed.
+    private var isReady: Bool { mediaBundle.map(downloads.bundleReady) ?? downloads.isReady(model.id) }
+    private var stateRepo: String { mediaBundle.flatMap(downloads.activeBundleComponent)?.repo ?? model.id }
+    private var state: DownloadManager.DownloadState? {
+        guard let bundle = mediaBundle else { return downloads.downloads[model.id] }
+        return downloads.activeBundleComponent(bundle)?.state
+    }
+    private var hasPartial: Bool {
+        (mediaBundle?.components.map(\.repo) ?? [model.id]).contains(where: downloads.hasPartialDownload)
+    }
     private var disabled: Bool { !model.isCompatible }
     @State private var card: ModelCardRequest?
 
@@ -1594,7 +1602,7 @@ struct ModelBrowserRow: View {
             isCompatible: model.isCompatible,
             isReady: isReady,
             status: state?.status,
-            hasPartial: downloads.hasPartialDownload(model.id),
+            hasPartial: hasPartial,
             progress: state?.progress ?? 0
         )
     }
@@ -1732,7 +1740,7 @@ struct ModelBrowserRow: View {
     @ViewBuilder
     private var failureNote: some View {
         if let error = state?.error {
-            DownloadFailureNote(repoId: model.id, error: error)
+            DownloadFailureNote(repoId: stateRepo, error: error)
         }
     }
 
