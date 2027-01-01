@@ -380,6 +380,7 @@ class DownloadManager: ObservableObject {
         case "AudioVideo": return "connector.safetensors"
         case "minimax_h3", "minimax_h3_image": return "transformer.safetensors"
         case "minimax_music3": return "vocoder.safetensors"
+        case "voxcpm2": return "tokenizer.json"
         case "yue2": return "vae.safetensors"
         case "heartmula": return "codec.safetensors"
         case "acemusic": return "dit/weights.safetensors"
@@ -402,6 +403,13 @@ class DownloadManager: ObservableObject {
             .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
         guard let mt = cfg?["model_type"] as? String ?? markerModelType(inDir: dir),
               let marker = requiredMediaMarker(modelType: mt) else { return true }
+        if mt == "voxcpm2" {
+            let path = URL(fileURLWithPath: dir)
+            let repo = PackSource.read(dir: dir)?.repo ?? path.deletingLastPathComponent().lastPathComponent + "/" + path.lastPathComponent
+            guard let component = CustomMediaModels.bundle(arch: mt, repoId: repo)?.components.first else { return false }
+            return component.readyMarkers.allSatisfy { fm.fileExists(atPath: path.appendingPathComponent($0).path) }
+                && component.weightsOnDisk(in: dir)
+        }
         return fm.fileExists(atPath: (dir as NSString).appendingPathComponent(marker))
     }
 
@@ -787,6 +795,16 @@ class DownloadManager: ObservableObject {
     /// MLX safetensors tree.
     func isReady(_ repoId: String) -> Bool {
         remembered(repoId) { readyOnDisk(repoId) }
+    }
+
+    /// Discover has the family information needed to distinguish checkpoint shards from sidecars.
+    func isReady(_ model: HFModel) -> Bool {
+        if let arch = model.mediaFamilyModelType,
+           let bundle = CustomMediaModels.bundle(arch: arch, repoId: model.id),
+           bundle.components.first?.requiresModelWeights == true {
+            return bundleReady(bundle)
+        }
+        return isReady(model.id)
     }
 
     private func readyOnDisk(_ repoId: String) -> Bool {
@@ -1533,8 +1551,14 @@ class DownloadManager: ObservableObject {
     private var readyCache: [String: (ready: Bool, at: Date)] = [:]
     private static let readyCacheSeconds: TimeInterval = 3
 
+    func hasManagedWeights(_ comp: MediaComponent) -> Bool {
+        comp.requiresModelWeights && remembered("managed|" + comp.repo) {
+            existingModelDir(for: comp.repo) != nil
+        }
+    }
+
     func componentReady(_ comp: MediaComponent) -> Bool {
-        remembered(comp.repo + "|" + comp.readyMarkers.joined(separator: ",")) {
+        remembered(comp.repo + "|" + String(comp.requiresModelWeights) + "|" + comp.readyMarkers.joined(separator: ",")) {
             Self.componentReady(comp, roots: readRoots)
         }
     }
@@ -1571,6 +1595,7 @@ class DownloadManager: ObservableObject {
         if comp.readyMarkers.contains("model.safetensors.index.json"), missingIndexedShards(inDir: dir) != false {
             return false
         }
+        if comp.requiresModelWeights { return comp.weightsOnDisk(in: dir) }
         return hasSafetensorsRecursive(dir)
     }
 

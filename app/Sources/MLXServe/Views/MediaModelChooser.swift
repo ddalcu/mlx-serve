@@ -136,8 +136,7 @@ struct MediaModelChooser<P: MediaModelSizing>: View {
             // and never beside Generate. Absent for a LAN pick: the pack is on
             // someone else's Mac.
             if let preset = cur.preset {
-                let onDisk = isDownloaded(preset) || onThisMac.contains { $0.id == preset.id }
-                if onDisk {
+                if isDownloaded(preset) {
                     Image(systemName: "checkmark.circle.fill")
                         .foregroundStyle(.green)
                         .help("Downloaded and ready to use")
@@ -174,11 +173,9 @@ struct MediaModelChooser<P: MediaModelSizing>: View {
                     ForEach(others) { menuRow($0) }
                 }
             }
-            // Yours, found on disk. No "not downloaded" suffix is possible
-            // here — discovery IS the evidence it's there.
             if !onThisMac.isEmpty {
                 Section("On This Mac") {
-                    ForEach(onThisMac) { menuRow($0, showDownloadState: false) }
+                    ForEach(onThisMac) { menuRow($0) }
                 }
             }
             if !lanModels.isEmpty {
@@ -204,8 +201,8 @@ struct MediaModelChooser<P: MediaModelSizing>: View {
     }
 
     @ViewBuilder
-    private func menuRow(_ preset: P, showDownloadState: Bool = true) -> some View {
-        let title = showDownloadState && !isDownloaded(preset)
+    private func menuRow(_ preset: P) -> some View {
+        let title = !isDownloaded(preset)
             ? "\(preset.name) — not downloaded"
             : preset.name
         Button {
@@ -248,7 +245,13 @@ extension MediaModelChooser {
             selectedId: selected.wrappedValue.id,
             lanModel: lanModel.wrappedValue,
             capabilityOf: capabilityOf,
-            isDownloaded: { downloads.bundleReady(bundleOf($0)) },
+            isDownloaded: { preset in
+                let bundle = bundleOf(preset)
+                // Discovery can see a managed pack's config before its weights arrive.
+                if onThisMac.contains(where: { $0.id == preset.id }),
+                   !bundle.components.contains(where: { downloads.hasManagedWeights($0) }) { return true }
+                return downloads.bundleReady(bundle)
+            },
             downloadLabel: { L10n.format("Download %@", bundleOf($0).approxSizeLabel) },
             onSelect: { preset in
                 lanModel.wrappedValue = nil

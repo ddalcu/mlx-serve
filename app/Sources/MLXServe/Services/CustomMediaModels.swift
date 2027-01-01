@@ -67,6 +67,7 @@ enum CustomMediaModels {
         switch arch {
         case "qwen3_tts": return .qwen3TTS06B8bit
         case "dense": return .mingTTS8bit
+        case "voxcpm2": return .voxcpm2
         case "kokoro": return .kokoro82M
         case "gradium_phonon_tts": return .phonon31M
         case "supertonic": return .supertonic

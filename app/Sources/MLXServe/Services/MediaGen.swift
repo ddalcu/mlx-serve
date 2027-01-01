@@ -1475,9 +1475,10 @@ struct AudioModelPreset: Identifiable, Hashable {
     /// Plain-English explanation shown under the model in the Media pane.
     let description: String
     /// A discovered pack keeps its backend when its ID and repo change.
-    enum Backend { case qwen3, ming, kokoro, phonon, supertonic, customSpeech }
+    enum Backend { case qwen3, ming, voxcpm2, kokoro, phonon, supertonic, customSpeech }
     var backend: Backend = .qwen3
-    var supportsCloning: Bool { backend == .qwen3 || backend == .ming }
+    var supportsCloning: Bool { backend == .qwen3 || backend == .ming || backend == .voxcpm2 }
+    var supportsDirection: Bool { backend == .voxcpm2 }
 
     static func == (lhs: Self, rhs: Self) -> Bool { lhs.id == rhs.id }
     func hash(into hasher: inout Hasher) { hasher.combine(id) }
@@ -1596,6 +1597,14 @@ struct AudioModelPreset: Identifiable, Hashable {
         backend: .kokoro
     )
 
+    static let voxcpm2 = AudioModelPreset(
+        id: "mlx-community/VoxCPM2-bf16", name: "VoxCPM2 bf16 (48 kHz)",
+        repo: "mlx-community/VoxCPM2-bf16",
+        approxDownloadGB: 5, approxRAMGB: 8, recommendedRefSeconds: 8,
+        description: "Describe the delivery, match a voice from a recording of up to 30 seconds, or use both.",
+        backend: .voxcpm2
+    )
+
     static let phonon31M = AudioModelPreset(
         id: "phonon/31m-en", name: "Phonon 31M (English)",
         repo: "gradium/phonon-31m-en",
@@ -1623,7 +1632,7 @@ struct AudioModelPreset: Identifiable, Hashable {
     ]
 
     /// Cloning-capable presets for reference clips and the video composer.
-    static let all: [AudioModelPreset] = [.qwen3TTS06B8bit, .qwen3TTS06B, .mingTTS8bit, .qwen3TTS17B8bit, .mingTTS, .qwen3TTS17B]
+    static let all: [AudioModelPreset] = [.qwen3TTS06B8bit, .qwen3TTS06B, .mingTTS8bit, .qwen3TTS17B8bit, .mingTTS, .qwen3TTS17B, .voxcpm2]
 
     /// The Voice pane and model browser also offer built-in speakers.
     static let allIncludingVoiceOnly: [AudioModelPreset] = all + [.kokoro82M, .phonon31M]
@@ -2948,6 +2957,11 @@ struct AudioGenRequest {
     /// Path to a normalized 24 kHz mono WAV of the voice to clone. `nil` falls
     /// back to the model's default voice (no cloning).
     var refAudioPath: String? = nil
+    var direction: String = ""
+    var instructions: String? {
+        let trimmed = direction.trimmingCharacters(in: .whitespacesAndNewlines)
+        return model.supportsDirection && !trimmed.isEmpty ? trimmed : nil
+    }
     /// Playback speed multiplier.
     var speed: Double = 1.0
     /// Keep the model resident after this generation (default off → unload).

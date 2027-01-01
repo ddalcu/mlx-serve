@@ -318,11 +318,11 @@ final class VoiceCloneTTS {
 
     init(server: ServerManager) { self.server = server }
 
-    private func resolvedCloneDir() -> String? {
-        VoiceCloneMenuModel.resolvedCloneModel(models: server.allModels).flatMap { preset in
-            ServerManager.resolveModelDir(repo: preset.repo)
-                ?? (server.hasLocalModel(preset.id) ? preset.repo : nil)
-        }
+    private func resolvedCloneDir(forWarmup: Bool = false) -> String? {
+        guard let preset = VoiceCloneMenuModel.resolvedCloneModel(models: server.allModels),
+              !forWarmup || preset.backend != .voxcpm2 else { return nil }
+        return ServerManager.resolveModelDir(repo: preset.repo)
+            ?? (server.hasLocalModel(preset.id) ? preset.repo : nil)
     }
 
     func synthesize(text: String, voice sel: NeuralVoice, onPCM: ((Data) -> Void)? = nil) async -> Data? {
@@ -410,7 +410,7 @@ final class VoiceCloneTTS {
     /// sentence's synthesis starts from a cache hit. Best-effort.
     func prewarm(voice sel: NeuralVoice) async {
         guard case .clone = sel else { return }
-        guard let dir = resolvedCloneDir() else { return }
+        guard let dir = resolvedCloneDir(forWarmup: true) else { return }
         do {
             let port = try await server.ensureRunning(forGenModelDir: dir)
             if loadedModelId == nil || loadedDir != dir {

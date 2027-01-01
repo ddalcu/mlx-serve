@@ -66,6 +66,21 @@ final class MediaModalityParityTests: XCTestCase {
         XCTAssertEqual(DownloadManager.requiredMediaMarker(modelType: "minimax_h3_image"), "transformer.safetensors")
     }
 
+    func testVoxCPM2MediaPackRequiresItsJSONTokenizer() throws {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: dir) }
+        try Data(#"{"model_type":"voxcpm2"}"#.utf8).write(to: dir.appendingPathComponent("config.json"))
+        try Data([1]).write(to: dir.appendingPathComponent("model.safetensors"))
+        try Data([1]).write(to: dir.appendingPathComponent("tokenizer.model"))
+        XCTAssertFalse(DownloadManager.holdsCompleteMediaPack(dir.path))
+        try Data("{}".utf8).write(to: dir.appendingPathComponent("tokenizer.json"))
+        XCTAssertTrue(DownloadManager.holdsCompleteMediaPack(dir.path))
+        try fm.removeItem(at: dir.appendingPathComponent("model.safetensors"))
+        XCTAssertFalse(DownloadManager.holdsCompleteMediaPack(dir.path))
+    }
+
     func testChatArchitecturesStillDoNotReadAsMedia() {
         for t in ["qwen3", "llama", "gemma3", "bailing_hybrid", "bert", "minimax_text"] {
             XCTAssertFalse(isMediaModelType(t), "\(t) must not read as media")
@@ -97,7 +112,7 @@ final class MediaModalityRoutingTests: XCTestCase {
         let cases: [(String, MediaModality)] = [
             ("flux2-klein-4b", .image), ("krea2_turbo", .image),
             ("mage_flow", .image), ("mageflow", .image),
-            ("qwen3_tts", .voice), ("kokoro", .voice), ("dense", .voice),
+            ("qwen3_tts", .voice), ("voxcpm2", .voice), ("kokoro", .voice), ("dense", .voice),
             ("acestep", .music), ("minimax_music3", .music),
             ("AudioVideo", .video), ("minimax_h3", .video),
             ("hunyuan3d_2_1", .mesh), ("hunyuan3d_2_1_paint", .mesh),

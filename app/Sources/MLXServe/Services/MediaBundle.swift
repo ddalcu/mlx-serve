@@ -59,6 +59,42 @@ struct MediaComponent: Equatable {
     /// "ready". Combined with a generic "has at least one .safetensors" check
     /// so a config-only partial download never reads as ready.
     let readyMarkers: [String]
+    /// A codec or an adapter can never substitute for the speech model itself.
+    var requiresModelWeights = false
+
+    static let weightIndices = ["model.safetensors.index.json", "consolidated.safetensors.index.json"]
+
+    func weightsPresent(files: Set<String>, index: Data?) -> Bool {
+        if Self.weightIndices.contains(where: files.contains) {
+            guard let index, let names = DownloadManager.indexedShardNames(fromIndexData: index),
+                  names.allSatisfy({ !$0.contains("/") && $0.hasSuffix(".safetensors") }),
+                  names.contains(where: { $0 != "codec.safetensors" }) else { return false }
+            return names.isSubset(of: files)
+        }
+        if files.contains("model.safetensors") { return true }
+        for first in files where first.hasPrefix("model-00001-of-") && first.hasSuffix(".safetensors") {
+            let digits = first.dropFirst("model-00001-of-".count).dropLast(".safetensors".count)
+            guard digits.count == 5, let count = Int(digits), count > 0, count <= files.count else { continue }
+            if (1...count).allSatisfy({ files.contains(String(format: "model-%05d-of-%05d.safetensors", $0, count)) }) {
+                return true
+            }
+        }
+        return false
+    }
+
+    func weightsOnDisk(in dir: String) -> Bool {
+        let fm = FileManager.default
+        guard let entries = try? fm.contentsOfDirectory(atPath: dir) else { return false }
+        let files = Set(entries.filter { name in
+            let path = (dir as NSString).appendingPathComponent(name)
+            var directory: ObjCBool = false
+            guard fm.fileExists(atPath: path, isDirectory: &directory), !directory.boolValue else { return false }
+            return !name.hasSuffix(".safetensors") || DownloadManager.resolvedFileSize(path) > 0
+        })
+        let index = Self.weightIndices.first(where: files.contains)
+            .flatMap { fm.contents(atPath: (dir as NSString).appendingPathComponent($0)) }
+        return weightsPresent(files: files, index: index)
+    }
 
     static func == (l: MediaComponent, r: MediaComponent) -> Bool { l.repo == r.repo }
 }
@@ -799,6 +835,14 @@ extension AudioModelPreset {
                 components: [MediaComponent(
                     repo: repo, selection: FileSelection(excludeSubstrings: [".gguf"]),
                     readyMarkers: ["config.json", "model.safetensors", "tokenizer.json", "default-voice.safetensors"]
+                )], sizeEstimateGB: approxDownloadGB
+            )
+        case .voxcpm2:
+            return MediaBundle(
+                id: "voxcpm2:\(repo)", displayName: name,
+                components: [MediaComponent(
+                    repo: repo, selection: FileSelection(excludeSubstrings: [".gguf"]),
+                    readyMarkers: ["config.json", "tokenizer.json"], requiresModelWeights: true
                 )], sizeEstimateGB: approxDownloadGB
             )
         case .ming: return .ming(repo: repo, displayName: name, sizeGB: approxDownloadGB)

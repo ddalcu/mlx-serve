@@ -1,3 +1,4 @@
+import SwiftUI
 import XCTest
 @testable import MLXCore
 
@@ -31,6 +32,39 @@ final class DownloadManagerReadyTests: XCTestCase {
         for name in extraFiles {
             try Data("{}".utf8).write(to: URL(fileURLWithPath: (dir as NSString).appendingPathComponent(name)))
         }
+    }
+
+    func testDiscoverRequiresCompleteVoxCPM2Weights() throws {
+        let repo = "other/narrator"
+        var model = HFModel(id: repo, downloads: 1, likes: 1, lastModified: nil,
+                            tags: ["mlx"], safetensors: nil, pipelineTag: "text-to-speech")
+        model.config = HFConfigMeta(modelType: "voxcpm2")
+        model.mediaStructureVerified = true
+        let manager = DownloadManager(modelsRoot: tempRoot)
+        let preset = AudioModelPreset.voxcpm2.asCustom(id: repo)
+        let pane = MediaModelChooser.pane(
+            all: AudioModelPreset.all, onThisMac: [preset], capability: "speech",
+            selected: .constant(preset), lanModel: .constant(nil),
+            capabilityOf: { _ in "" }, resolveCustom: { _ in nil }, bundleOf: { $0.bundle },
+            downloads: manager, onDownloadFinished: {}, persist: {})
+        XCTAssertTrue(pane.isDownloaded(preset), "A server-discovered external pack is available")
+        manager.downloads = [:]  // Invalidate the external lookup before creating a managed pack.
+        let dir = URL(fileURLWithPath: DownloadManager.newLayoutDir(rootDir: tempRoot, repoId: repo))
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try Data(#"{"model_type":"voxcpm2"}"#.utf8).write(to: dir.appendingPathComponent("config.json"))
+        try Data("{}".utf8).write(to: dir.appendingPathComponent("tokenizer.json"))
+        let weight = Data(repeating: 1, count: 1_100_000)
+        try weight.write(to: dir.appendingPathComponent("model-00001-of-00002.safetensors"))
+        XCTAssertFalse(manager.isReady(model))
+        XCTAssertFalse(pane.isDownloaded(preset))
+        manager.downloads[repo] = DownloadManager.DownloadState(status: .downloading)
+        let last = dir.appendingPathComponent("model-00002-of-00002.safetensors")
+        try Data().write(to: last)
+        XCTAssertFalse(manager.isReady(model))
+        try weight.write(to: last)
+        manager.downloads[repo]?.status = .completed
+        XCTAssertTrue(manager.isReady(model))
+        XCTAssertTrue(pane.isDownloaded(preset))
     }
 
     func testQwen4TiktokenPackIsReady() throws {

@@ -522,6 +522,10 @@ final class MediaBundleTests: XCTestCase {
                 XCTAssertEqual(p.repo, "gradium/phonon-31m-en")
                 XCTAssertEqual(m, ["config.json", "model.safetensors", "tokenizer.json", "default-voice.safetensors"])
                 XCTAssertFalse(p.supportsCloning)
+            } else if p.backend == .voxcpm2 {
+                XCTAssertEqual(m, ["config.json", "tokenizer.json"])
+                XCTAssertTrue(p.bundle.components[0].requiresModelWeights)
+                XCTAssertTrue(p.supportsCloning)
             } else if p.backend == .ming {
                 XCTAssertTrue(m.contains("campplus.safetensors"), "\(p.id) clones with CAM++")
                 XCTAssertFalse(m.contains("speech_tokenizer"), "\(p.id) has no codec tokenizer: it would never read as ready")

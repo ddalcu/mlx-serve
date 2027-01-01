@@ -44,6 +44,16 @@ final class VoicePaneInputsTests: XCTestCase {
         XCTAssertNil(AudioGenRequest.clonableReference(request(.supertonic, path: "/tmp/voice.wav")))
     }
 
+    func testIncompleteManagedVoxCPM2PackDoesNotBecomeReadyViaAServerStub() {
+        let model = AudioModelPreset.voxcpm2
+        let row = ModelInfo(name: model.id, quantBits: 0, layers: 0, hiddenSize: 0,
+                            vocabSize: 0, contextLength: 0, modelMaxTokens: 0, loaded: false)
+        XCTAssertFalse(VoiceGenInputs.isReady(model: model, lanModel: nil, bundleReady: false,
+                                             serverModels: [row], managed: true))
+        XCTAssertTrue(VoiceGenInputs.isReady(model: model, lanModel: nil, bundleReady: false,
+                                            serverModels: [row], managed: false))
+    }
+
     func testVoicePaneReadinessAcceptsDiscoveredServerModels() {
         let custom = AudioModelPreset.customSpeech(id: "ext/my-tts")
         let row = ModelInfo(name: "ext/my-tts", quantBits: 0, layers: 0, hiddenSize: 0,

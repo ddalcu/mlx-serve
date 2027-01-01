@@ -115,13 +115,14 @@ enum ModelRowAction: Equatable {
         isReady: Bool,
         status: DownloadManager.DownloadState.Status?,
         hasPartial: Bool,
-        progress: Double = 0
+        progress: Double = 0,
+        requiresModelWeights: Bool = false
     ) -> ModelRowAction {
         if !isCompatible { return .unsupported }
         if isReady { return .onDisk }
         guard let status else { return .notDownloaded(resumable: hasPartial) }
         switch status {
-        case .completed:   return .onDisk
+        case .completed:   return requiresModelWeights ? .notDownloaded(resumable: hasPartial) : .onDisk
         case .downloading: return .downloading(progress: progress)
         case .failed:      return .failed(resumable: hasPartial)
         case .idle:        return .notDownloaded(resumable: hasPartial)
