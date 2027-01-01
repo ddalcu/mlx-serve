@@ -206,6 +206,23 @@ final class DownloadManagerTransferTests: XCTestCase {
         XCTAssertTrue(Self.strays(in: dir).isEmpty, "left behind: \(Self.strays(in: dir))")
     }
 
+    /// The stub serves an empty listing, so no folder is made under the real drafters root.
+    func testTheAutomaticDrafterFetchIsTrackedSoAPickCannotStartItTwice() async {
+        let gem = DrafterGem(kind: .dflash2, repo: "acme/fixture-drafter", subfolder: nil, sizeGB: 1)
+        let manager = DownloadManager(modelsRoot: tempRoot)
+        let automatic = Task { await manager.fetchDefaultGem(gem, modelDir: tempRoot) }
+        for _ in 0..<100 where !manager.isFetchingGem(gem) { await Task.yield() }
+        XCTAssertTrue(manager.isFetchingGem(gem), "Settings shows its progress instead of the menu")
+
+        manager.startGem(gem, modelDir: tempRoot) { _ in XCTFail("a second fetch of the same files started") }
+        manager.cancelGem(gem)
+
+        let landed = await automatic.value
+        XCTAssertFalse(landed)
+        XCTAssertFalse(manager.isFetchingGem(gem))
+        XCTAssertNil(manager.downloads[gem.repo])
+    }
+
     private func writeModel(_ repo: String, _ files: [(String, Data)]) throws -> String {
         let dir = DownloadManager.newLayoutDir(rootDir: tempRoot, repoId: repo)
         try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)

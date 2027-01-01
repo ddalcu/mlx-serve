@@ -1171,13 +1171,13 @@ class DownloadManager: ObservableObject {
 
     /// Fetch a gem's files: a pack's `drafter/` into the model dir (prefix kept),
     /// a separate repo into `draftersRoot`. `onFinish(ok)` runs on the main actor.
-    func startGem(_ gem: DrafterGem, modelDir: String, onFinish: @escaping @MainActor (Bool) -> Void = { _ in }) {
+    func startGem(_ gem: DrafterGem, modelDir: String, alertOnFailure: Bool = true, onFinish: @escaping @MainActor (Bool) -> Void = { _ in }) {
         let key = Self.gemKey(gem)
         guard activeTasks[key] == nil else { return }
         gemFetches.insert(key)
         let task = Task { @MainActor [weak self] in
             guard let self else { return }
-            let ok = await self.fetchGem(gem, modelDir: modelDir, alertOnFailure: true)
+            let ok = await self.fetchGem(gem, modelDir: modelDir, alertOnFailure: alertOnFailure)
             if Task.isCancelled { self.removeGemPartials(gem, modelDir: modelDir) }
             self.gemFetches.remove(key)
             self.activeTasks.removeValue(forKey: key)
@@ -1205,6 +1205,20 @@ class DownloadManager: ObservableObject {
                        selection: gem.subfolder.map { .packFolder($0) } ?? .chatDefault,
                        alertOnFailure: alertOnFailure, destDirOverride: dest)
         return downloads[gem.repo]?.status == .completed
+    }
+
+    /// The silent fetch after a model download. A separate repo runs as a gem fetch, so the
+    /// Drafter row shows and cancels it and a pick can't start it twice.
+    func fetchDefaultGem(_ gem: DrafterGem, modelDir: String) async -> Bool {
+        guard gem.subfolder == nil else { return await fetchGem(gem, modelDir: modelDir, alertOnFailure: false) }
+        guard activeTasks[Self.gemKey(gem)] == nil else { return false }
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { done in
+                startGem(gem, modelDir: modelDir, alertOnFailure: false) { done.resume(returning: $0) }
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in self?.cancelGem(gem) }
+        }
     }
 
     private func removeGemPartials(_ gem: DrafterGem, modelDir: String) {
@@ -1238,7 +1252,7 @@ class DownloadManager: ObservableObject {
         guard let gem = DrafterGems.defaultGem(gems),
               DrafterGems.fits(gem, modelGB: modelGB, memory: .current()) else { return }
         if gemPath(gem, modelDir: modelDir) == nil {
-            guard await fetchGem(gem, modelDir: modelDir, alertOnFailure: false) else { return }
+            guard await fetchDefaultGem(gem, modelDir: modelDir) else { return }
         }
         guard gem.subfolder == nil, let path = gemPath(gem, modelDir: modelDir) else { return }
         var file = ModelSettingsFile.load()
