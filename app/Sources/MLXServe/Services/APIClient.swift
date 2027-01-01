@@ -62,8 +62,12 @@ enum APIError: LocalizedError {
     static func errorType(fromBody data: Data) -> String? {
         guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let err = obj["error"] as? [String: Any] else { return nil }
-        // The prefill memory refusal is typed as a plain bad request; its reason says what it is.
-        if err["reason"] as? String == "memory_refused" { return "insufficient_memory" }
+        // A memory failure is typed as a bad request or a server error; its reason says what it is.
+        switch err["reason"] as? String {
+        case "memory_refused": return "insufficient_memory"
+        case "out_of_memory": return "out_of_memory"
+        default: break
+        }
         if let type = err["type"] as? String, !type.isEmpty { return type }
         if let code = err["code"] as? String, !code.isEmpty { return code }
         return nil
@@ -113,6 +117,9 @@ class APIClient {
 
     /// The key a coding agent the app launches sends: the launch key, else a placeholder loopback ignores.
     static var agentKey: String { localKey.isEmpty ? "mlx-serve" : localKey }
+
+    /// Where a failed chat request is written down; tests point it elsewhere.
+    nonisolated(unsafe) static var debugLogPath = NSString(string: "~/.mlx-serve/debug.log").expandingTildeInPath
 
     /// A request to this app's server, carrying `localKey` when one is set.
     static func request(_ url: URL) -> URLRequest {
@@ -880,7 +887,7 @@ class APIClient {
             } catch {}
             let snippet = body.trimmingCharacters(in: .whitespacesAndNewlines)
             print("[APIClient] Bad response: HTTP \(statusCode) body=\(snippet.prefix(400))")
-            try? "Bad response: HTTP \(statusCode)\nBody: \(snippet)\n".write(toFile: NSString(string: "~/.mlx-serve/debug.log").expandingTildeInPath, atomically: true, encoding: .utf8)
+            try? "Bad response: HTTP \(statusCode)\nBody: \(snippet)\n".write(toFile: APIClient.debugLogPath, atomically: true, encoding: .utf8)
             continuation.finish(throwing: APIError.fromHTTP(code: statusCode, body: Data(snippet.utf8)))
             return
         }

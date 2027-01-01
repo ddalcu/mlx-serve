@@ -74,7 +74,7 @@ private struct ChatMemoryRecovery: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text(failure ?? found?.displayMessage ?? message)
+            Text(failure ?? found?.chatMessage ?? message)
                 .font(.app(.callout))
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -99,10 +99,9 @@ private struct ChatMemoryRecovery: View {
         let path = appState.agents.agent(id: session?.agentId)?.modelPath ?? appState.selectedModelPath
         let model = server.chatRequestModelId(selectedPath: path) ?? ""
         let live = (try? await server.api.fetchAllModels(port: server.port)) ?? []
-        return MediaErrorNotice.resolve(
-            message: message, isMemoryFailure: true, models: live,
-            requestedRepo: model, requestedDirBasename: URL(fileURLWithPath: model).lastPathComponent,
-            loadedModelId: model, isRemote: !server.chatIsLocal)
+        return MediaErrorNotice.resolveChat(
+            message: message, path: path, name: appState.localModels.first { $0.path == path }?.name,
+            requestModelId: model, models: live, isRemote: !server.chatIsLocal)
     }
 
     private func unload(_ ids: [String]) {

@@ -1440,6 +1440,13 @@ class AppState: ObservableObject {
         let result = MessageRevisions.finishing(seed: seed, existing: msg.revisions, finished: finished)
         chatSessions[sIdx].messages[mIdx].revisions = result.revisions
         chatSessions[sIdx].messages[mIdx].activeRevision = result.index
+        // A try that wrote no answer shows the one it was replacing, so that
+        // answer stays readable and the next try carries it on.
+        if msg.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           msg.toolCalls == nil, msg.media == nil, result.revisions.indices.contains(result.index) {
+            chatSessions[sIdx].messages[mIdx].content = result.revisions[result.index].content
+            chatSessions[sIdx].messages[mIdx].reasoningContent = result.revisions[result.index].reasoningContent
+        }
     }
 
     /// Rewrite the model's own reply in place.

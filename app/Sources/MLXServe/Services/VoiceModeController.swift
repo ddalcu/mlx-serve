@@ -335,7 +335,9 @@ final class VoiceModeController: ObservableObject {
                 let sid = self.boundSessionId ?? appState.activeChatId
                 guard let session = sessions.first(where: { $0.id == sid }),
                       let last = Self.messageToVoice(in: session.messages) else { return }
-                self.observeAssistant(messageId: last.id, content: last.content,
+                // A failure row has no content; its message is what there is to say.
+                self.observeAssistant(messageId: last.id,
+                                      content: last.errorNotice.map { L10n.text($0.detail) } ?? last.content,
                                       generating: activeTurns.contains(session.id))
             }
             .store(in: &cancellables)
