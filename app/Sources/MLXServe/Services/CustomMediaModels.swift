@@ -80,6 +80,7 @@ enum CustomMediaModels {
     }
 
     private static func audioFamily(for info: ModelInfo) -> AudioModelPreset? {
+        if info.architecture == "dots_tts" { return nil }
         if let modality = info.modality, modality != "speech" { return nil }
         if let known = audioFamily(arch: info.architecture) { return known }
         guard info.modality == "speech" else { return nil }

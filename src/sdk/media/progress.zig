@@ -5,6 +5,14 @@ const std = @import("std");
 const shared = @import("../util/shared.zig");
 const preview = @import("preview.zig");
 
+/// Sticky per request, including multi-chunk speech. Use the existing stage channel
+/// because growing ABI Progress would also move fields inside SpeechJob.
+pub const truncated_stage = "audio_truncated";
+
+pub fn markTruncated(p: *const @import("../../abi/media.zig").Progress) void {
+    p.report(p.ctx, .of(truncated_stage), 0, 0);
+}
+
 /// Erased progress callback handed into the model code (flux/tts/ltx) so the
 /// inner loops can report step/total without importing the HTTP layer.
 pub const Progress = struct {

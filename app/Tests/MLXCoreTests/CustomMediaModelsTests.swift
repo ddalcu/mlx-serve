@@ -17,6 +17,16 @@ final class CustomMediaModelsTests: XCTestCase {
                   lanPeer: lan, modality: modality)
     }
 
+    func testDotsEditorIsMediaButCannotServePlainSpeech() {
+        let row = info("zealerx/dots.tts.edit-mlx", arch: "dots_tts", caps: ["audio"], modality: "speech")
+        XCTAssertTrue(isMediaModelType(row.architecture))
+        XCTAssertFalse(discoverableMediaModelType(row.architecture))
+        XCTAssertEqual(DownloadManager.requiredMediaMarker(modelType: row.architecture), "source.json")
+        XCTAssertFalse(CustomMediaModels.isSpeechModel(row))
+        XCTAssertNil(MediaModality.of(modelType: row.architecture, path: row.name, rows: [row]))
+        XCTAssertTrue(CustomMediaModels.audioPresets(from: [row]).isEmpty)
+    }
+
     func testLocalPhononPacksAppearOnceAndRestoreTheirOwnBundle() throws {
         let ids = ["gradium/phonon-40m-en", "gradium/phonon-40m-multilingual"]
         let models = (ids + [AudioModelPreset.phonon31M.repo]).map {
