@@ -137,6 +137,25 @@ final class DownloadFailureNoteTests: XCTestCase {
         manager.downloads[repo] = .init(status: .completed)
         shown = try texts(in: view)
         XCTAssertTrue(shown.contains("On this Mac"), "\(shown)")
+
+        manager.downloads[repo] = nil
+        let sub = (dir as NSString).appendingPathComponent("mtp")
+        try FileManager.default.createDirectory(atPath: sub, withIntermediateDirectories: true)
+        try Data([1]).write(to: URL(fileURLWithPath: (sub as NSString).appendingPathComponent("x.partial")))
+        shown = try texts(in: view)
+        XCTAssertFalse(shown.contains("On this Mac"), "\(shown)")
+    }
+
+    func testAFailedUpdateLeavesAWorkingPluginModelOnThisMac() throws {
+        let repo = "acme/plugin-whole"
+        let dir = (try writePartial(repo) as NSString).deletingLastPathComponent
+        for (name, size) in [("config.json", 2), ("tokenizer.json", 2), ("model.safetensors", 1_000_001)] {
+            try Data(count: size).write(to: URL(fileURLWithPath: (dir as NSString).appendingPathComponent(name)))
+        }
+        fail(repo)
+        let shown = try texts(in: PluginPackStatus(repo: repo, isOnDisk: true, onFinish: {}))
+        XCTAssertTrue(shown.contains("On this Mac"), "\(shown)")
+        XCTAssertFalse(shown.contains("Download"), "\(shown)")
     }
 
     func testWelcomeRowDismissesItsFailure() throws {

@@ -2060,8 +2060,7 @@ class DownloadManager: ObservableObject {
         let candidates = [newLayoutDir(for: repoId),
                           Self.existingModelDir(rootDir: modelsDir, repoId: repoId)].compactMap { $0 }
         for dir in candidates {
-            if let entries = try? FileManager.default.contentsOfDirectory(atPath: dir),
-               entries.contains(where: { $0.hasSuffix(".partial") }) {
+            if FileManager.default.enumerator(atPath: dir)?.contains(where: { ($0 as? String)?.hasSuffix(".partial") == true }) == true {
                 return true
             }
         }

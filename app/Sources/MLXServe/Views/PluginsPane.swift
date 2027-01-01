@@ -486,12 +486,13 @@ struct PluginPackStatus: View {
     var body: some View {
         let state = downloads.downloads[repo]
         Group {
-            if isOnDisk,
-               state?.status != .failed,
-               state?.status != .downloading,
-               state?.status != .paused,
-               hasPartialDownload == false {
-                Label { Text("On this Mac").font(.app(.value)) } icon: { Image(systemName: "checkmark.circle.fill").foregroundStyle(.green) }
+            if isOnDisk, isWhole(state) {
+                VStack(alignment: .trailing, spacing: 2) {
+                    Label { Text("On this Mac").font(.app(.value)) } icon: { Image(systemName: "checkmark.circle.fill").foregroundStyle(.green) }
+                    if let error = state?.error {
+                        DownloadFailureNote(repoId: repo, error: error)
+                    }
+                }
             } else if let d = state, d.status == .downloading {
                 HStack(spacing: 8) {
                     ProgressView(value: d.progress).frame(width: 90)
@@ -499,7 +500,7 @@ struct PluginPackStatus: View {
                 }
             } else {
                 VStack(alignment: .trailing, spacing: 2) {
-                    Button { downloads.start(repoId: repo) { onFinish() } } label: {
+                    Button { downloads.retry(repoId: repo) { onFinish() } } label: {
                         Label { Text("Download").font(.app(.value)) } icon: { Image(systemName: "arrow.down.circle") }
                     }
                     if let error = state?.error {
@@ -510,6 +511,15 @@ struct PluginPackStatus: View {
         }
         .task(id: repo) { hasPartialDownload = downloads.hasPartialDownload(repo) }
         .onChange(of: state?.status) { _, _ in hasPartialDownload = downloads.hasPartialDownload(repo) }
+    }
+
+    /// A model whose update failed or is paused still works; a first download cut short does not.
+    private func isWhole(_ state: DownloadManager.DownloadState?) -> Bool {
+        switch state?.status {
+        case .downloading: false
+        case .failed, .paused: downloads.isReady(repo)
+        default: hasPartialDownload == false || downloads.isReady(repo)
+        }
     }
 }
 
