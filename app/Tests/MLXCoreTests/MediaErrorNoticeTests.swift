@@ -580,4 +580,37 @@ final class MediaErrorNoticeTests: XCTestCase {
         XCTAssertTrue(localNotice.canUnloadAndRetry)
         XCTAssertEqual(localNotice.otherModelIds, ["chat-a"])
     }
+
+    // MARK: - Two copies of one repo
+
+    @MainActor
+    func testUsingTheSecondCopyOfARepoLoadsThatFolder() async throws {
+        let root = NSTemporaryDirectory() + "two-copies-\(UUID().uuidString)"
+        defer { try? FileManager.default.removeItem(atPath: root) }
+        let preset = try XCTUnwrap(ImageModelPreset.all.first)
+        let dirs = ["first", "second"].map { root + "/" + $0 + "/" + preset.repo }
+        for dir in dirs {
+            try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+            try Data("{}".utf8).write(to: URL(fileURLWithPath: dir + "/config.json"))
+        }
+        let lock = NSLock()
+        var asked: [String] = []
+        let stub = try StubHTTPServer { request in
+            if request.path == "/v1/load-model", let id = request.jsonBody?["model"] as? String ?? request.jsonBody?["id"] as? String {
+                lock.withLock { asked.append(id) }
+                return .json(["model": ["id": preset.repo]])
+            }
+            return .json(["data": [[String: Any]]()])
+        }
+        defer { stub.stop() }
+
+        let app = AppState(startServerAtLaunch: false)
+        app.server.status = .running
+        app.server.port = stub.port
+        app.pickMediaModel(.image, id: preset.repo, path: dirs[1])
+        XCTAssertNotNil(app.takeMediaPick(.image, catalog: ImageModelPreset.all,
+                                          custom: CustomMediaModels.imagePreset(for:from:)))
+        _ = try await app.server.prepareGenModel(lanModelId: nil, repo: preset.repo)
+        XCTAssertEqual(lock.withLock { asked }, [dirs[1]])
+    }
 }

@@ -3101,11 +3101,8 @@ enum RAMChecker {
     /// Total physical memory in GB. Used for the rough "do you have enough
     /// RAM for this model" gate shown before generation starts.
     static var totalGB: Int {
-        totalGBOverride ?? Int(ProcessInfo.processInfo.physicalMemory / (1024 * 1024 * 1024))
+        Int(ProcessInfo.processInfo.physicalMemory / (1024 * 1024 * 1024))
     }
-
-    /// Set by tests so they do not depend on the memory of the Mac running them.
-    static var totalGBOverride: Int?
 
     /// Free + inactive memory in GB (pages we can reclaim without paging).
     /// Close enough for the "do you have headroom" gate before kicking a

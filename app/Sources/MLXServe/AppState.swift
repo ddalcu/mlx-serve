@@ -606,6 +606,9 @@ class AppState: ObservableObject {
     /// The model a "Use" click named, until its pane selects it.
     var mediaPick: (modality: MediaModality, id: String, path: String?)?
 
+    /// What the media panes warn against. Per instance so a test can set it.
+    var ramGB = RAMChecker.totalGB
+
     /// An id the server lists is used as is. Otherwise its own id for the pack at `path` wins over the folder's name.
     func pickMediaModel(_ modality: MediaModality, id: String, path: String? = nil) {
         let served = server.hasLocalModel(id) ? nil : path.flatMap { ModelSettingsApply.row(for: $0, in: server.allModels.filter { $0.lanPeer == nil })?.name }
@@ -621,6 +624,7 @@ class AppState: ObservableObject {
         guard let preset = catalog.first(where: { $0.repo == id || (!id.contains("/") && $0.repo.hasSuffix("/" + id)) })
                 ?? custom(id, mediaRows(preferring: pick.path)) else { return nil }
         mediaPick = nil
+        server.pickedModelDirs[preset.repo] = pick.path
         return preset
     }
 

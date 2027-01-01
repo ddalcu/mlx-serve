@@ -81,7 +81,7 @@ struct SoundGenView: View {
             }
         } message: {
             Text(L10n.format("This model needs about %d GB of RAM, but your Mac has %d GB total. It may run very slowly or fail. Continue?",
-                             model.approxRAMGB, RAMChecker.totalGB)).font(.app(.body))
+                             model.approxRAMGB, appState.ramGB)).font(.app(.body))
         }
     }
 
@@ -249,7 +249,7 @@ struct SoundGenView: View {
 
     private func generate() {
         appState.mediaPick = nil
-        if RAMChecker.totalGB < model.approxRAMGB {
+        if appState.ramGB < model.approxRAMGB {
             showRAMWarning = true
             return
         }

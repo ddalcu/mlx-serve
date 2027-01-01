@@ -16,15 +16,19 @@ final class UseMediaModelTests: XCTestCase {
         setAccessibility(true)
         saved = keys.reduce(into: [:]) { $0[$1] = UserDefaults.standard.object(forKey: $1) }
         keys.forEach { UserDefaults.standard.removeObject(forKey: $0) }
-        // Enough for any pack, so Generate starts on a small Mac too.
-        RAMChecker.totalGBOverride = 512
     }
 
     override func tearDown() {
-        RAMChecker.totalGBOverride = nil
         setAccessibility(false)
         keys.forEach { UserDefaults.standard.set(saved[$0], forKey: $0) }
         super.tearDown()
+    }
+
+    /// Enough memory for any pack, so Generate starts on a small Mac too.
+    private func makeApp() -> AppState {
+        let app = AppState(startServerAtLaunch: false)
+        app.ramGB = 512
+        return app
     }
 
     private func setAccessibility(_ on: Bool) {
@@ -80,7 +84,7 @@ final class UseMediaModelTests: XCTestCase {
 
     /// With the server stopped there is no row: the folder on disk says what the model is.
     func testCustomCheckpointIsSelectedWithTheServerStopped() throws {
-        let app = AppState(startServerAtLaunch: false)
+        let app = makeApp()
 
         let root = try use(.image, "me/my-krea", "krea2_turbo", app)
         mount(ImageGenView().environmentObject(app.imageGen), app)
@@ -115,7 +119,7 @@ final class UseMediaModelTests: XCTestCase {
     /// Presets the pane does not list by name are still the family of the folder on disk.
     func testAnUnlistedCatalogPackIsSelectedWithTheServerStopped() throws {
         let preset = ImageModelPreset.krea2Raw
-        let app = AppState(startServerAtLaunch: false)
+        let app = makeApp()
         _ = try use(.image, preset.repo, "krea2_raw", app)
         mount(ImageGenView().environmentObject(app.imageGen), app)
 
@@ -128,7 +132,7 @@ final class UseMediaModelTests: XCTestCase {
     func testAPackWithNoConfigIsSelectedOnceTheServerListsIt() throws {
         for preset in [ImageModelPreset.mageFlowTurbo, .mageFlowEditTurbo] {
             UserDefaults.standard.removeObject(forKey: "imageGenSettings")
-            let app = AppState(startServerAtLaunch: false)
+            let app = makeApp()
             let root = NSTemporaryDirectory() + "use-media-" + UUID().uuidString
             addTeardownBlock { try? FileManager.default.removeItem(atPath: root) }
             let dir = root + "/" + preset.repo
@@ -185,7 +189,7 @@ final class UseMediaModelTests: XCTestCase {
     }
 
     func testAnUnknownSavedModelIsKeptAndSelectedWhenItArrives() throws {
-        let app = AppState(startServerAtLaunch: false)
+        let app = makeApp()
 
         var image = ImageGenSettings()
         image.modelId = "me/late-image"
@@ -250,7 +254,7 @@ final class UseMediaModelTests: XCTestCase {
 
     /// An edit's typed canvas is not restored from disk, so selecting the late model must not restore again.
     func testSelectingALateModelKeepsTypedCanvasAndPrompt() throws {
-        let app = AppState(startServerAtLaunch: false)
+        let app = makeApp()
         let source = NSTemporaryDirectory() + "use-media-" + UUID().uuidString + ".png"
         addTeardownBlock { try? FileManager.default.removeItem(atPath: source) }
         let bitmap = try XCTUnwrap(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 640, pixelsHigh: 640,
@@ -286,7 +290,7 @@ final class UseMediaModelTests: XCTestCase {
 
     /// Generate ran with the default, so the row must not switch to the saved model until it ends.
     func testARunningGenerationKeepsItsModelOnScreen() throws {
-        let app = AppState(startServerAtLaunch: false)
+        let app = makeApp()
         // "Starting" makes a generation wait instead of launching a server.
         app.server.status = .starting
         func check<V: View, S: Encodable>(_ view: V, _ key: String, _ settings: S, _ id: String, _ architecture: String,
@@ -359,7 +363,7 @@ final class UseMediaModelTests: XCTestCase {
 
     /// A deleted model must not hold the page, even when the choice is the default already shown.
     func testUsingAnotherModelReplacesADeletedOne() throws {
-        let app = AppState(startServerAtLaunch: false)
+        let app = makeApp()
         func replace<V: View, S: Codable>(_ view: V, _ modality: MediaModality, _ key: String,
                                           _ settings: S, _ repo: String, saved: () -> String, _ id: String) throws {
             UserDefaults.standard.set(try JSONEncoder().encode(settings), forKey: key)
@@ -430,7 +434,7 @@ final class UseMediaModelTests: XCTestCase {
     }
 
     func testASavedCustomModelSurvivesReturningToItsPane() throws {
-        let app = AppState(startServerAtLaunch: false)
+        let app = makeApp()
 
         _ = try onDisk("me/my-krea", "krea2_turbo", app)
         var image = ImageGenSettings()
@@ -483,7 +487,7 @@ final class UseMediaModelTests: XCTestCase {
     }
 
     func testTheServersRowWinsAndAPeersCopyNeverStandsIn() throws {
-        let app = AppState(startServerAtLaunch: false)
+        let app = makeApp()
         _ = try onDisk("me/my-krea", "krea2_turbo", app)
         var peer = row("me/my-krea@studio", "krea2_turbo")
         peer.lanPeer = "studio"
@@ -501,7 +505,7 @@ final class UseMediaModelTests: XCTestCase {
     }
 
     func testAChoiceMadeInThePaneDropsThePendingPick() throws {
-        let app = AppState(startServerAtLaunch: false)
+        let app = makeApp()
         let root = NSTemporaryDirectory() + "use-media-" + UUID().uuidString
         let downloads = DownloadManager(modelsRoot: root)
         var model = ImageModelPreset.flux2Klein4B_Q4
@@ -549,7 +553,7 @@ final class UseMediaModelTests: XCTestCase {
     }
 
     func testStartingAGenerationDropsThePendingPick() throws {
-        let app = AppState(startServerAtLaunch: false)
+        let app = makeApp()
         // "Starting" makes a generation wait instead of launching a server.
         app.server.status = .starting
         let lan = "lan:peer/model@studio"
@@ -608,7 +612,7 @@ final class UseMediaModelTests: XCTestCase {
     }
 
     func testImagePaneSelectsTheClickedModelWithItsDefaults() throws {
-        let app = AppState(startServerAtLaunch: false)
+        let app = makeApp()
         let clicked = ImageModelPreset.krea2Turbo
         app.pickMediaModel(.image, id: clicked.repo)
         mount(ImageGenView().environmentObject(app.imageGen), app)
@@ -619,7 +623,7 @@ final class UseMediaModelTests: XCTestCase {
     }
 
     func testEveryOtherPaneSelectsTheClickedModel() throws {
-        let app = AppState(startServerAtLaunch: false)
+        let app = makeApp()
 
         let video = VideoModelPreset.minimaxH3
         app.pickMediaModel(.video, id: video.repo)
@@ -652,7 +656,7 @@ final class UseMediaModelTests: XCTestCase {
 
     /// A user's own checkpoint is named by the server's id for its folder.
     func testCustomCheckpointIsSelectedByTheServersIdForItsFolder() throws {
-        let app = AppState(startServerAtLaunch: false)
+        let app = makeApp()
         app.server.allModels = [ModelInfo(name: "me/my-krea", quantBits: 4, layers: 0, hiddenSize: 0,
                                           vocabSize: 0, contextLength: 0, modelMaxTokens: 0, architecture: "krea2")]
         app.pickMediaModel(.image, id: "my-krea", path: "/models/me/my-krea")
