@@ -4,6 +4,8 @@ const attn256 = @import("attn256.zig");
 const std = @import("std");
 const mlx = @import("../../../mlx/ffi.zig");
 const sdpa = @import("sdpa.zig");
+const Device = @import("../../../mlx/device.zig").Device;
+const device = @import("../../../mlx/device.zig").device;
 const FUSED256_DEFAULT_DISPATCH_BUDGET = attn256.FUSED256_DEFAULT_DISPATCH_BUDGET;
 const attn256MaxDiff = attn256.attn256MaxDiff;
 const attn256RandBf16 = attn256.attn256RandBf16;
@@ -195,6 +197,76 @@ test "fusedSdpa256Prefill: sliding-band parity vs composed 'array' mask (Gemma l
 
     const max_diff = try attn256MaxDiff(fused, ref, s);
     try std.testing.expect(max_diff < 0.02);
+}
+
+test "bandNaxServes: wide 128/128 bands on the M5 Ultra only" {
+    const ultra: Device = .{ .gen = 17, .dies = 2, .nax = true };
+    const serves = attn256.bandNaxServes;
+    try std.testing.expect(serves(ultra, 128, 128, 8192, 8192, 2048));
+    try std.testing.expect(serves(ultra, 128, 128, 8192, 10239, 2048));
+    try std.testing.expect(serves(ultra, 128, 128, 4096, 4096, 2048));
+    try std.testing.expect(serves(ultra, 128, 128, 4096, 6143, 2048));
+
+    try std.testing.expect(!serves(ultra, 128, 128, 4095, 6142, 2048));
+    try std.testing.expect(!serves(ultra, 128, 128, 976, 3023, 2048));
+    try std.testing.expect(!serves(ultra, 128, 128, 16, 2063, 2048));
+    try std.testing.expect(!serves(ultra, 128, 128, 4096, 4096, 2049));
+    try std.testing.expect(!serves(ultra, 128, 128, 8192, 8192, 0));
+    try std.testing.expect(!serves(ultra, 256, 256, 8192, 8192, 2048));
+    try std.testing.expect(!serves(ultra, 192, 128, 8192, 8192, 2048));
+    try std.testing.expect(!serves(ultra, 64, 64, 8192, 8192, 2048));
+
+    for ([_]Device{
+        .{},
+        .{ .gen = 17, .dies = 1, .nax = true },
+        .{ .gen = 18, .dies = 2, .nax = true },
+        .{ .gen = 16, .dies = 2 },
+        .{ .gen = 17, .dies = 2, .nax = false },
+    }) |other| try std.testing.expect(!serves(other, 128, 128, 8192, 8192, 2048));
+}
+
+test "fusedSdpa256Prefill: a wide 128/128 band without sinks equals MLX's masked sdpa bit for bit" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const window: c_int = 2048;
+    if (!attn256.bandNaxServes(device(), 128, 128, 4096, 6143, window)) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    var prng = std.Random.DefaultPrng.init(0x128128);
+    const rnd = prng.random();
+    const scale: f32 = 3.87 / @sqrt(128.0);
+    for ([_][2]c_int{ .{ 4096, 4096 }, .{ 4096, 6143 }, .{ 4133, 6180 } }) |shape| {
+        const q = try attn256RandBf16Scaled(rnd, &.{ 1, 4, shape[0], 128 }, 3.0, s);
+        defer _ = mlx.mlx_array_free(q);
+        const k = try attn256RandBf16Scaled(rnd, &.{ 1, 2, shape[1], 128 }, 3.0, s);
+        defer _ = mlx.mlx_array_free(k);
+        const v = try attn256RandBf16(rnd, &.{ 1, 2, shape[1], 128 }, s);
+        defer _ = mlx.mlx_array_free(v);
+
+        const ql: usize = @intCast(shape[0]);
+        const kl: usize = @intCast(shape[1]);
+        const mask_data = try std.testing.allocator.alloc(f32, ql * kl);
+        defer std.testing.allocator.free(mask_data);
+        for (0..ql) |r| for (0..kl) |col| {
+            const row = kl - ql + r;
+            mask_data[r * kl + col] = if (col > row or row - col >= window) -std.math.inf(f32) else 0.0;
+        };
+        const mask_f32 = mlx.mlx_array_new_data(mask_data.ptr, &[_]c_int{ 1, 1, shape[0], shape[1] }, 4, .float32);
+        defer _ = mlx.mlx_array_free(mask_f32);
+        var mask = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(mask);
+        try mlx.check(mlx.mlx_astype(&mask, mask_f32, .bfloat16, s));
+
+        const banded = (try fusedSdpa256Prefill(s, q, k, v, scale, window)) orelse return error.FusedDeclined;
+        defer _ = mlx.mlx_array_free(banded);
+        const ref = try attn256Reference(q, k, v, scale, "array", mask, s);
+        defer _ = mlx.mlx_array_free(ref);
+        var same = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(same);
+        try mlx.check(mlx.mlx_array_equal(&same, banded, ref, false, s));
+        try mlx.check(mlx.mlx_array_eval(same));
+        var equal = false;
+        try mlx.check(mlx.mlx_array_item_bool(&equal, same));
+        try std.testing.expect(equal);
+    }
 }
 
 test "fusedSinkAttnPrefill: q/k 192, v 128 with sinks matches MLX sdpa (causal and band, with a cache prefix)" {

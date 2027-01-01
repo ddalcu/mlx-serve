@@ -7,6 +7,8 @@ const kernelSource = @import("../../../mlx/kernels.zig").source;
 const mlx = @import("../../../mlx/ffi.zig");
 const log = @import("../../util/log.zig");
 const naxSdpaPreferred = @import("sdpa.zig").naxSdpaPreferred;
+const Device = @import("../../../mlx/device.zig").Device;
+const device = @import("../../../mlx/device.zig").device;
 
 // ── Fused head_dim-256 prefill attention (flash-style Metal kernel) ──
 //
@@ -157,6 +159,20 @@ pub fn prefillHeadDimFused(head_dim: u32) bool {
 /// decline can never drift.
 pub const FUSED256_MIN_Q_LEN: c_int = 16;
 
+const BAND_NAX_MIN_ROWS: c_int = 4096;
+
+pub fn bandNaxServes(dev: Device, head_dim: c_int, value_dim: c_int, q_len: c_int, k_len: c_int, window: c_int) bool {
+    return dev.gen == 17 and dev.dies == 2 and dev.nax and head_dim == 128 and value_dim == 128 and
+        q_len >= BAND_NAX_MIN_ROWS and window > 0 and @divTrunc(k_len, 2) >= window;
+}
+
+fn bandNaxPrefill(s: mlx.mlx_stream, q: mlx.mlx_array, k: mlx.mlx_array, v: mlx.mlx_array, scale: f32, window: c_int) !?mlx.mlx_array {
+    if (mlx.mlx_array_ndim(q) != 4 or mlx.mlx_array_ndim(k) != 4 or mlx.mlx_array_ndim(v) != 4) return null;
+    const qs = mlx.getShape(q);
+    if (!bandNaxServes(device(), qs[3], mlx.getShape(v)[3], qs[2], mlx.getShape(k)[2], window)) return null;
+    return @import("nax_attention.zig").attention(s, q, k, v, scale, window, null);
+}
+
 /// Try the fused hd-256 flash prefill kernel (msv_attn_p256). Returns null
 /// when a precondition doesn't hold — the caller falls back to the composed
 /// path. `window` > 0 adds the sliding-band mask (Gemma local layers,
@@ -180,6 +196,7 @@ pub fn fusedSdpa256Prefill(
     // fused256CausalMode — composed wins live on qwen chunked prefill).
     if (window > 0) {
         if (!fused256Enabled()) return null;
+        if (try bandNaxPrefill(s, q, k, v, scale, window)) |out| return out;
     } else {
         // Opt-in int8 Q/K causal arm on NAX (lossy); null when off or ineligible.
         if (try @import("nax_attention.zig").attention256Int8(s, q, k, v, scale)) |q8| return q8;

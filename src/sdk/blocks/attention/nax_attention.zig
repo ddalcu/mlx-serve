@@ -354,6 +354,7 @@ test "nax attention q/k 192 (MiMo) or 128 (Flint), v 128: causal, windowed and s
         .{ .h = 4, .hk = 4, .ql = 64, .kl = 64, .window = 16, .sinks = false },
         .{ .h = 4, .hk = 4, .ql = 40, .kl = 40, .window = 8, .sinks = true },
         .{ .h = 32, .hk = 4, .ql = 700, .kl = 1300, .window = 513, .sinks = true },
+        .{ .h = 4, .hk = 2, .ql = 2300, .kl = 4347, .window = 2048, .sinks = false },
     };
     for ([_]c_int{ 192, 128 }) |dk| for (cases) |cs| {
         const q = try randBf16(rnd, &.{ 1, cs.h, cs.ql, dk }, s);

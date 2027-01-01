@@ -33,11 +33,15 @@ pub fn prefillDqGemmMinRows(bits: u32) usize {
     return if (bits == 2) 384 else PREFILL_DQ_GEMM_MIN_M;
 }
 
+const NEVER_ROWS: usize = std.math.maxInt(usize);
+const STOCK_QMM_MIN_DIM: usize = 6144;
+
 /// Rows from which one [M,K] x [N,K]^T call takes the route. Pure over its inputs.
 /// `prefillDqGemmMinRows` stays the smallest floor any shape gets, which is what the
 /// admission bill needs.
-pub fn prefillDqGemmRowFloor(bits: u32, ultra_nax: bool, n: usize, k: usize) usize {
+pub fn prefillDqGemmRowFloor(bits: u32, group_size: u32, ultra_nax: bool, n: usize, k: usize) usize {
     const base = prefillDqGemmMinRows(bits);
+    if (ultra_nax and bits == 4 and group_size == 64 and @min(n, k) >= STOCK_QMM_MIN_DIM and n % 64 == 0) return NEVER_ROWS;
     // Off NAX stock qmm is the 32x32 steel tile the base floors were tuned against. On the Ultra's NAX
     // stock qmm is the fused kernel, which holds out to ~0.9 * min(N, K) rows once both N and K are
     // 4096 or more. Below that (Flash-Next's K 640, K 2560 and N 2560 shapes) and at K >= 3N, where
@@ -49,9 +53,9 @@ pub fn prefillDqGemmRowFloor(bits: u32, ultra_nax: bool, n: usize, k: usize) usi
 /// The shape-aware floor is measured on the M5 Ultra only. The M5 Max crosses the other way on
 /// K 5120 (dequant+GEMM wins from 2048 rows; MLX picks different GEMM tiles per arch suffix), so
 /// every other chip keeps the base floor.
-fn prefillDqGemmRowFloorNow(bits: u32, n: usize, k: usize) usize {
+fn prefillDqGemmRowFloorNow(bits: u32, group_size: u32, n: usize, k: usize) usize {
     const ultra_nax = naxAvailable() and dualDieArch(verifyArch() orelse "");
-    return prefillDqGemmRowFloor(bits, ultra_nax, n, k);
+    return prefillDqGemmRowFloor(bits, group_size, ultra_nax, n, k);
 }
 
 /// Off on CUDA: there it measured slower than stock qmm (3845 vs 4400 tok/s, Llama 3.2 3B, RTX 5060 Ti) and its
@@ -75,7 +79,7 @@ pub fn prefillDqGemm(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: 
     if (last == 0) return null;
     const rows = mlx.mlx_array_size(x) / @as(usize, @intCast(last));
     const n: usize = @intCast(mlx.getShape(w)[0]);
-    if (rows < prefillDqGemmRowFloorNow(bits, n, @intCast(last))) return null;
+    if (rows < prefillDqGemmRowFloorNow(bits, group_size, n, @intCast(last))) return null;
     const xd = mlx.mlx_array_dtype(x);
     if (xd != .bfloat16 and xd != .float16) return null;
     const cd = prefillComputeDtype(xd, mode, bi.ctx != null);
@@ -144,21 +148,42 @@ const maxAbsDiffF32 = @import("../../testing/parity.zig").maxAbsDiffF32;
 test "prefillDqGemmRowFloor: on the Ultra the floor follows min(N, K) from 4096, the rest keep theirs" {
     // M5 Ultra crossovers, stock NAX qmm vs dequant+GEMM: K 640 and 2560 win from 2048
     // (Flash-Next, including the 2048-row company chunk), K 5120 from ~4608 (Qwen3.8-27B).
-    try std.testing.expectEqual(PREFILL_DQ_GEMM_MIN_M, prefillDqGemmRowFloor(4, true, 10240, 2560));
-    try std.testing.expectEqual(PREFILL_DQ_GEMM_MIN_M, prefillDqGemmRowFloor(4, true, 2560, 640));
-    try std.testing.expectEqual(@as(usize, 4608), prefillDqGemmRowFloor(4, true, 17408, 5120));
+    try std.testing.expectEqual(PREFILL_DQ_GEMM_MIN_M, prefillDqGemmRowFloor(4, 64, true, 10240, 2560));
+    try std.testing.expectEqual(PREFILL_DQ_GEMM_MIN_M, prefillDqGemmRowFloor(4, 64, true, 2560, 640));
+    try std.testing.expectEqual(@as(usize, 4608), prefillDqGemmRowFloor(4, 64, true, 17408, 5120));
     // At K 6144 the smaller dimension sets it. N 2560 (Flash-Next GDN out, attn o) keeps the base
     // floor: the Python sweep had stock qmm ahead there, but the server's forward reads 0.9% slower
     // with stock below 2304 rows (4+4 A/B at 2,247 tokens), so only N >= 4096 gets a raised floor.
-    try std.testing.expectEqual(PREFILL_DQ_GEMM_MIN_M, prefillDqGemmRowFloor(4, true, 2560, 6144));
-    try std.testing.expectEqual(@as(usize, 4608), prefillDqGemmRowFloor(4, true, 5120, 6144));
+    try std.testing.expectEqual(PREFILL_DQ_GEMM_MIN_M, prefillDqGemmRowFloor(4, 64, true, 2560, 6144));
+    try std.testing.expectEqual(@as(usize, 4608), prefillDqGemmRowFloor(4, 64, true, 5120, 6144));
     // K >= 3N runs MLX's split-K GEMM, which wins from 2048 (27B down, 5120x17408).
-    try std.testing.expectEqual(PREFILL_DQ_GEMM_MIN_M, prefillDqGemmRowFloor(4, true, 5120, 17408));
+    try std.testing.expectEqual(PREFILL_DQ_GEMM_MIN_M, prefillDqGemmRowFloor(4, 64, true, 5120, 17408));
     // Off the Ultra and at 2 bits the M4 Max floors stand.
-    try std.testing.expectEqual(PREFILL_DQ_GEMM_MIN_M, prefillDqGemmRowFloor(4, false, 17408, 5120));
-    try std.testing.expectEqual(@as(usize, 384), prefillDqGemmRowFloor(2, true, 17408, 5120));
+    try std.testing.expectEqual(PREFILL_DQ_GEMM_MIN_M, prefillDqGemmRowFloor(4, 64, false, 17408, 5120));
+    try std.testing.expectEqual(@as(usize, 384), prefillDqGemmRowFloor(2, 64, true, 17408, 5120));
     // The admission bill's floor is never above any shape's.
-    try std.testing.expect(prefillDqGemmMinRows(4) <= prefillDqGemmRowFloor(4, true, 10240, 2560));
+    try std.testing.expect(prefillDqGemmMinRows(4) <= prefillDqGemmRowFloor(4, 64, true, 10240, 2560));
+}
+
+test "prefillDqGemmRowFloor: 4-bit g64 with both sides from 6144 stays on stock qmm at every width on the Ultra" {
+    const never = std.math.maxInt(usize);
+    for ([_][2]usize{ .{ 19968, 6656 }, .{ 6656, 19968 }, .{ 6656, 33280 }, .{ 6144, 6144 }, .{ 202048, 6656 } }) |p| {
+        try testing.expectEqual(never, prefillDqGemmRowFloor(4, 64, true, p[0], p[1]));
+    }
+    try testing.expectEqual(@as(usize, 5990), prefillDqGemmRowFloor(4, 64, true, 19968 + 32, 6656));
+    try testing.expectEqual(PREFILL_DQ_GEMM_MIN_M, prefillDqGemmRowFloor(4, 64, false, 19968, 6656));
+    for ([_]u32{ 32, 128 }) |gs| {
+        try testing.expectEqual(@as(usize, 5990), prefillDqGemmRowFloor(4, gs, true, 19968, 6656));
+        try testing.expectEqual(PREFILL_DQ_GEMM_MIN_M, prefillDqGemmRowFloor(4, gs, true, 6656, 19968));
+    }
+    for ([_]u32{ 3, 5, 6, 8 }) |bits| {
+        try testing.expectEqual(@as(usize, 5990), prefillDqGemmRowFloor(bits, 64, true, 19968, 6656));
+        try testing.expectEqual(PREFILL_DQ_GEMM_MIN_M, prefillDqGemmRowFloor(bits, 64, true, 6656, 19968));
+    }
+    try testing.expectEqual(@as(usize, 384), prefillDqGemmRowFloor(2, 64, true, 19968, 6656));
+    try testing.expectEqual(@as(usize, 3686), prefillDqGemmRowFloor(4, 64, true, 4096, 6656));
+    try testing.expectEqual(@as(usize, 3686), prefillDqGemmRowFloor(4, 64, true, 6656, 4096));
+    try testing.expectEqual(PREFILL_DQ_GEMM_MIN_M, prefillDqGemmRowFloor(4, 64, true, 256, 6656));
 }
 
 test "prefillDqGemm defaults on where it was measured a win, off on CUDA" {
@@ -337,6 +362,10 @@ test "prefill qmm µbench: stock qmm vs dequant+GEMM at 27B prefill shapes (diag
         .{ .name = "gate/up-q4", .k = 5120, .n = 17408, .bits = 4 },
         .{ .name = "down-q5", .k = 17408, .n = 5120, .bits = 5 },
         .{ .name = "qkvz-q4", .k = 5120, .n = 16384, .bits = 4 },
+        .{ .name = "wide-up", .k = 6656, .n = 19968, .bits = 4 },
+        .{ .name = "wide-down", .k = 19968, .n = 6656, .bits = 4 },
+        .{ .name = "wide-q", .k = 6656, .n = 4096, .bits = 4 },
+        .{ .name = "wide-o", .k = 4096, .n = 6656, .bits = 4 },
     };
     std.debug.print("\n[pqmm-ubench] {s:>10} {s:>5} {s:>9} {s:>12} {s:>12}\n", .{ "shape", "M", "stock_ms", "dq+gemm_ms", "gemm_ms" });
     for (shapes) |sh| {
@@ -365,7 +394,7 @@ test "prefill qmm µbench: stock qmm vs dequant+GEMM at 27B prefill shapes (diag
         try mlx.check(mlx.mlx_transpose(&wdq_t, wdq, s));
         try mlx.check(mlx.mlx_array_eval(wdq_t));
 
-        for ([_]c_int{ 2048, 4096 }) |m| {
+        for ([_]c_int{ 2048, 4096, 8192 }) |m| {
             const xn: usize = @intCast(m * sh.k);
             const xbuf = try allocator.alloc(f32, xn);
             for (xbuf) |*v| v.* = rnd.float(f32) - 0.5;
@@ -380,6 +409,9 @@ test "prefill qmm µbench: stock qmm vs dequant+GEMM at 27B prefill shapes (diag
 
             var stock_ms: f64 = 0;
             {
+                const saved_route = prefill_dq_gemm_override;
+                defer prefill_dq_gemm_override = saved_route;
+                prefill_dq_gemm_override = false;
                 var it: usize = 0;
                 var sw = io_util.Stopwatch.init(tio);
                 while (it < WARM + ITERS) : (it += 1) {
