@@ -73,6 +73,8 @@ struct MediaBundle: Identifiable, Equatable {
     /// Primary model first, then dependencies.
     let components: [MediaComponent]
     let sizeEstimateGB: Double
+    /// The add-ons serve this bundle alone, so its row cancels and deletes them with it.
+    var ownsParts = false
 
     var primaryRepo: String { components.first!.repo }
     var dependencyRepos: [String] { Array(components.dropFirst().map(\.repo)) }

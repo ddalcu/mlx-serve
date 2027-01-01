@@ -2693,3 +2693,4 @@
 "Speech to text" = "음성을 텍스트로";
 "For dictation, voice mode and tray transcripts." = "받아쓰기, 음성 모드, 트레이 전사에 사용합니다.";
 "Turns speech into text, with timestamps and speaker names." = "음성을 타임스탬프와 화자 이름이 있는 텍스트로 바꿉니다.";
+"Delete %@ and its add-ons? This will remove the downloaded files." = "%@와(과) 추가 구성 요소를 삭제할까요? 다운로드한 파일이 제거됩니다.";

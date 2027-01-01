@@ -1050,6 +1050,8 @@ class DownloadManager: ObservableObject {
     /// runs after the inner work returns (whether completion, failure, or
     /// cancellation) so the caller can refresh model lists exactly once.
     func start(repoId: String, onFinish: @escaping @MainActor () -> Void) {
+        // A second writer would share the running one's `.partial` files.
+        if downloads[repoId]?.status == .downloading, activeTasks[repoId]?.isCancelled != true { return }
         lastRequest[repoId] = .repo
         activeTasks[repoId]?.cancel()
         let task = Task { @MainActor [weak self] in
@@ -1254,9 +1256,18 @@ class DownloadManager: ObservableObject {
     private func fetchCompanions(for repoId: String) async {
         guard !Task.isCancelled, downloads[repoId]?.status == .completed,
               let dir = existingModelDir(for: repoId), Self.qwen3AsrThinker(dir) == "qwen3_asr" else { return }
-        for repo in [Self.alignerRepo, Self.diarizerRepo] where existingModelDir(for: repo) == nil {
+        for repo in [Self.alignerRepo, Self.diarizerRepo] where existingModelDir(for: repo) == nil && !isSpokenFor(repo) {
+            if Task.isCancelled { return }
             await download(repoId: repo, alertOnFailure: false)
+            finalizeIfCancelled(repoId: repo)
         }
+    }
+
+    /// Another transfer has this repo: one writing it now, or a running bundle that will.
+    private func isSpokenFor(_ repoId: String) -> Bool {
+        if downloads[repoId]?.status == .downloading { return true }
+        guard case .bundle(let bundle) = lastRequest[repoId] else { return false }
+        return activeTasks[bundle.id] != nil
     }
 
     // MARK: - Turbo LoRA (on demand)
@@ -1503,8 +1514,10 @@ class DownloadManager: ObservableObject {
 
     /// Cancel a bundle download. A live task cleans up once it has stopped writing.
     func cancelBundle(_ bundle: MediaBundle) {
-        guard let task = activeTasks[bundle.id] else { return discardUnfinished(bundle) }
-        task.cancel()
+        if let task = activeTasks[bundle.id] { return task.cancel() }
+        // Parts only this row uses may be arriving under their own tasks (tray, voice setup).
+        if bundle.ownsParts { bundle.components.forEach { activeTasks[$0.repo]?.cancel() } }
+        discardUnfinished(bundle)
     }
 
     /// A component already on disk is an installed model and stays. Of what the bundle was
@@ -1520,6 +1533,12 @@ class DownloadManager: ObservableObject {
                 Self.removePartials(under: dir)
             }
         }
+    }
+
+    /// What a Media row's trash removes: its model, and the parts nothing else shares.
+    func deleteBundle(_ bundle: MediaBundle) {
+        let repos = bundle.ownsParts ? bundle.components.map(\.repo) : [bundle.primaryRepo]
+        repos.forEach { deleteModel(repoId: $0) }
     }
 
     /// True when every component of the bundle is present + complete on disk.

@@ -881,11 +881,11 @@ final class HuggingFaceStubProtocol: URLProtocol {
 
     /// Several repos at once — for a download that pulls a companion (a Gemma 4
     /// model and its assistant drafter).
-    static func serve(repos: [String: [(String, Data)]]) {
+    static func serve(repos: [String: [(String, Data)]], throttle: Bool = false) {
         lock.lock(); defer { lock.unlock() }
         self.generation &+= 1
         self.repos = repos
-        self.throttle = false
+        self.throttle = throttle
         self.shardChunkFailuresLeft = 0
         self.listingsLeft = nil
         self.recorded = []
@@ -1044,30 +1044,180 @@ final class HuggingFaceStubProtocol: URLProtocol {
     }
 }
 
-/// Models ▸ Media's speech-to-text row fetches what the tray's Transcript switch needs.
+/// Models ▸ Media's speech-to-text row: its parts are what the tray's Transcript switch needs.
 @MainActor
 final class SpeechToTextRowTests: XCTestCase {
-    func testDownloadingTheRowLandsEveryPackTheTranscriptNeeds() async throws {
-        let root = NSTemporaryDirectory() + "mlx-serve-stt-\(UUID().uuidString)"
-        let saved = DownloadSession.shared
+    private var root: String!
+    private var savedSession: URLSession!
+    private let bundle = SpeechToTextPreset().bundle
+    private var asr: String { bundle.components[0].repo }
+    private var aligner: String { bundle.components[1].repo }
+    private var diarizer: String { bundle.components[2].repo }
+    private let files = [("config.json", Data(#"{"model_type":"qwen3_asr","thinker_config":{"model_type":"qwen3_asr"}}"#.utf8)),
+                         ("model.safetensors", Data(count: 8 << 20))]
+
+    override func setUpWithError() throws {
+        root = NSTemporaryDirectory() + "mlx-serve-stt-\(UUID().uuidString)"
+        savedSession = DownloadSession.shared
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [HuggingFaceStubProtocol.self]
         DownloadSession.shared = URLSession(configuration: config)
-        defer {
-            DownloadSession.shared.invalidateAndCancel()
-            DownloadSession.shared = saved
-            HuggingFaceStubProtocol.reset()
-            try? FileManager.default.removeItem(atPath: root)
+    }
+
+    override func tearDownWithError() throws {
+        DownloadSession.shared.invalidateAndCancel()
+        DownloadSession.shared = savedSession
+        HuggingFaceStubProtocol.reset()
+        try? FileManager.default.removeItem(atPath: root)
+    }
+
+    private func serve(_ repos: [String], throttle: Bool = false) {
+        HuggingFaceStubProtocol.serve(repos: Dictionary(uniqueKeysWithValues: repos.map { ($0, files) }), throttle: throttle)
+    }
+
+    private func dir(_ repo: String) -> String { DownloadManager.newLayoutDir(rootDir: root, repoId: repo) }
+
+    private func exists(_ repo: String) -> Bool { FileManager.default.fileExists(atPath: dir(repo)) }
+
+    private func install(_ repo: String) throws {
+        try FileManager.default.createDirectory(atPath: dir(repo), withIntermediateDirectories: true)
+        for (name, body) in files { try body.write(to: URL(fileURLWithPath: dir(repo) + "/" + name)) }
+    }
+
+    private func listings(of repo: String) -> Int {
+        HuggingFaceStubProtocol.requests.filter { $0.path.hasPrefix("/api/models/\(repo)/") }.count
+    }
+
+    private func waitForTransfer(of repo: String) async throws {
+        let deadline = Date().addingTimeInterval(20)
+        while !FileManager.default.fileExists(atPath: dir(repo) + "/model.safetensors.partial") {
+            guard Date() < deadline else { return XCTFail("\(repo) never started") }
+            try await Task.sleep(nanoseconds: 10_000_000)
         }
-        let files = [("config.json", Data("{}".utf8)), ("model.safetensors", Data(count: 1024))]
+    }
+
+    private func settle(_ manager: DownloadManager) async throws {
+        let deadline = Date().addingTimeInterval(60)
+        while manager.downloads.values.contains(where: { $0.status == .downloading }) {
+            guard Date() < deadline else { return XCTFail("downloads never settled") }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+    }
+
+    func testDownloadingTheRowLandsEveryPackTheTranscriptNeeds() async throws {
         let repos = TrayTranscript.requiredPacks(for: .combo).map(\.repo)
-        HuggingFaceStubProtocol.serve(repos: Dictionary(uniqueKeysWithValues: repos.map { ($0, files) }))
+        serve(repos)
         let manager = DownloadManager(modelsRoot: root)
 
-        await withCheckedContinuation { done in manager.startBundle(SpeechToTextPreset().bundle) { done.resume() } }
+        await withCheckedContinuation { done in manager.startBundle(bundle) { done.resume() } }
 
         for repo in repos {
             XCTAssertEqual(manager.downloads[repo]?.status, .completed, repo)
         }
+    }
+
+    /// Voice setup's Download while the row is already fetching the same repo: one writer per `.partial`.
+    func testARepoTheRowIsFetchingIsNotStartedAgain() async throws {
+        serve([asr, aligner, diarizer], throttle: true)
+        let manager = DownloadManager(modelsRoot: root)
+        let finished = expectation(description: "bundle")
+        manager.startBundle(bundle) { finished.fulfill() }
+        try await waitForTransfer(of: asr)
+
+        manager.start(repoId: asr) {}
+        await fulfillment(of: [finished], timeout: 60)
+        try await settle(manager)
+
+        XCTAssertEqual(listings(of: asr), 1)
+    }
+
+    func testCompanionsTheRowIsFetchingAreLeftToIt() async throws {
+        try install(asr)
+        serve([asr, aligner, diarizer], throttle: true)
+        let manager = DownloadManager(modelsRoot: root)
+        let finished = expectation(description: "bundle")
+        manager.startBundle(bundle) { finished.fulfill() }
+        try await waitForTransfer(of: aligner)
+        let again = expectation(description: "asr")
+
+        manager.start(repoId: asr) { again.fulfill() }
+        await fulfillment(of: [finished, again], timeout: 60)
+
+        XCTAssertEqual(listings(of: aligner), 1)
+        XCTAssertEqual(listings(of: diarizer), 1)
+    }
+
+    func testCancelStopsAPartStartedOutsideTheRow() async throws {
+        serve([aligner], throttle: true)
+        let manager = DownloadManager(modelsRoot: root)
+        let finished = expectation(description: "aligner")
+        manager.start(repoId: aligner) { finished.fulfill() }
+        try await waitForTransfer(of: aligner)
+
+        manager.cancelBundle(bundle)
+        await fulfillment(of: [finished], timeout: 60)
+
+        XCTAssertNil(manager.downloads[aligner])
+        XCTAssertFalse(exists(aligner))
+    }
+
+    func testCancelStopsTheCompanionsAnAsrDownloadIsFetching() async throws {
+        serve([asr, aligner, diarizer], throttle: true)
+        let manager = DownloadManager(modelsRoot: root)
+        let finished = expectation(description: "asr and companions")
+        manager.start(repoId: asr) { finished.fulfill() }
+        try await waitForTransfer(of: aligner)
+
+        manager.cancelBundle(bundle)
+        await fulfillment(of: [finished], timeout: 60)
+
+        XCTAssertNil(manager.downloads[aligner])
+        XCTAssertNil(manager.downloads[diarizer])
+        XCTAssertFalse(exists(aligner))
+        XCTAssertFalse(exists(diarizer))
+        XCTAssertTrue(exists(asr), "a part already landed stays")
+    }
+
+    func testCancellingAnotherBundleLeavesAPartsOwnDownloadRunning() async throws {
+        serve(["acme/model", "acme/encoder"], throttle: true)
+        let other = MediaBundle(id: "test:other", displayName: "other", components: ["acme/model", "acme/encoder"].map {
+            MediaComponent(repo: $0, selection: .chatDefault, readyMarkers: ["config.json"])
+        }, sizeEstimateGB: 0)
+        let manager = DownloadManager(modelsRoot: root)
+        let finished = expectation(description: "encoder")
+        manager.start(repoId: "acme/encoder") { finished.fulfill() }
+        try await waitForTransfer(of: "acme/encoder")
+
+        manager.cancelBundle(other)
+        await fulfillment(of: [finished], timeout: 60)
+
+        XCTAssertEqual(manager.downloads["acme/encoder"]?.status, .completed)
+    }
+
+    func testDeletingTheRowRemovesEveryPart() throws {
+        for repo in [asr, aligner, diarizer] { try install(repo) }
+
+        DownloadManager(modelsRoot: root).deleteBundle(bundle)
+
+        XCTAssertFalse(exists(asr))
+        XCTAssertFalse(exists(aligner))
+        XCTAssertFalse(exists(diarizer))
+    }
+
+    func testDeletingAnotherBundleKeepsItsDependencies() throws {
+        try install("acme/model")
+        try install("acme/encoder")
+        let other = MediaBundle(id: "test:other", displayName: "other", components: ["acme/model", "acme/encoder"].map {
+            MediaComponent(repo: $0, selection: .chatDefault, readyMarkers: ["config.json"])
+        }, sizeEstimateGB: 0)
+
+        DownloadManager(modelsRoot: root).deleteBundle(other)
+
+        XCTAssertFalse(exists("acme/model"))
+        XCTAssertTrue(exists("acme/encoder"))
+    }
+
+    func testTheMediaCountIncludesTheRow() {
+        XCTAssertEqual(ModelBrowserPane.mediaReadyCount { $0.id == bundle.id }, 1)
     }
 }

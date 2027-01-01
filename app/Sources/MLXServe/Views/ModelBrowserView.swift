@@ -25,18 +25,22 @@ struct ModelBrowserPane: View {
     /// Counts beside the section names, from the ONE shared builder so they
     /// cannot drift from what the panes list.
     private var badges: ModelBrowserBadgeCounts {
+        .live(localModelCount: appState.localModels.count,
+              activeDownloadCount: activeDownloads.count,
+              mediaReadyCount: Self.mediaReadyCount { downloads.bundleReady($0) })
+    }
+
+    static func mediaReadyCount(_ isReady: (MediaBundle) -> Bool) -> Int {
         func readyCount<P: MediaModelPreset>(_ presets: [P]) -> Int {
-            presets.filter { downloads.bundleReady($0.bundle) }.count
+            presets.filter { isReady($0.bundle) }.count
         }
-        let media = readyCount(ImageModelPreset.all)
+        return readyCount(ImageModelPreset.all)
             + readyCount(AudioModelPreset.allIncludingVoiceOnly)
             + readyCount(VideoModelPreset.all)
             + readyCount(MusicModelPreset.all)
             + readyCount(SoundModelPreset.all)
             + readyCount(Model3DModelPreset.modelBrowserCatalog)
-        return .live(localModelCount: appState.localModels.count,
-                     activeDownloadCount: activeDownloads.count,
-                     mediaReadyCount: media)
+            + readyCount([SpeechToTextPreset()])
     }
 
     var body: some View {
@@ -1227,13 +1231,15 @@ private struct MediaModelRow<Preset: MediaModelPreset>: View {
                     Button(role: .cancel) {} label: { Text("Cancel")
                         .font(.app(.body)) }
                     Button(role: .destructive) {
-                        downloads.deleteModel(repoId: bundle.primaryRepo)
+                        downloads.deleteBundle(bundle)
                         appState.refreshModels()
                     } label: { Text("Delete")
                         .font(.app(.body)) }
                     .keyboardShortcut(.defaultAction)
                 } message: {
-                    Text(L10n.format("Delete %@? This will remove the downloaded files.", preset.name)).font(.app(.body))
+                    Text(bundle.ownsParts
+                        ? L10n.format("Delete %@ and its add-ons? This will remove the downloaded files.", preset.name)
+                        : L10n.format("Delete %@? This will remove the downloaded files.", preset.name)).font(.app(.body))
                 }
             }
         } else if let active, active.state.status == .downloading {
@@ -1266,7 +1272,10 @@ private struct MediaModelRow<Preset: MediaModelPreset>: View {
     }
 
     private func startDownload() {
-        downloads.startBundle(bundle) { appState.refreshModels() }
+        downloads.startBundle(bundle) {
+            appState.refreshModels()
+            appState.server.rescanModels()
+        }
     }
 }
 
