@@ -410,24 +410,11 @@ private struct PluginPage: View {
                         Text(pack.repo == nil ? "" : pack.text).font(.app(.annotation)).foregroundStyle(.secondary)
                     }
                     Spacer()
-                    if let repo = pack.repo { packStatus(repo) }
+                    if let repo = pack.repo {
+                        PluginPackStatus(repo: repo, kind: item.kind, isOnDisk: onDisk.contains(repo), onFinish: refreshOnDisk)
+                    }
                 }
                 .padding(.vertical, 4)
-            }
-        }
-    }
-
-    @ViewBuilder private func packStatus(_ repo: String) -> some View {
-        if onDisk.contains(repo) {
-            Label { Text("On this Mac").font(.app(.value)) } icon: { Image(systemName: "checkmark.circle.fill").foregroundStyle(.green) }
-        } else if let d = downloads.downloads[repo], d.status == .downloading {
-            HStack(spacing: 8) {
-                ProgressView(value: d.progress).frame(width: 90)
-                Text("\(Int(d.progress * 100))%").font(.app(.value).monospacedDigit()).foregroundStyle(.secondary)
-            }
-        } else {
-            Button { downloads.start(repoId: repo) { refreshOnDisk() } } label: {
-                Label { Text("Download").font(.app(.value)) } icon: { Image(systemName: "arrow.down.circle") }
             }
         }
     }
@@ -486,6 +473,63 @@ private struct PluginPage: View {
             .disabled(item.entry == nil)
         }
         .padding(.top, 4)
+    }
+}
+
+struct PluginPackStatus: View {
+    let repo: String
+    var kind = ""
+    let isOnDisk: Bool
+    let onFinish: () -> Void
+    @EnvironmentObject var downloads: DownloadManager
+    @State private var looksWhole = false
+
+    var body: some View {
+        let state = downloads.downloads[repo]
+        Group {
+            if isOnDisk, isWhole(state) {
+                VStack(alignment: .trailing, spacing: 2) {
+                    Label { Text("On this Mac").font(.app(.value)) } icon: { Image(systemName: "checkmark.circle.fill").foregroundStyle(.green) }
+                    if let error = state?.error {
+                        DownloadFailureNote(repoId: repo, error: error)
+                    }
+                }
+            } else if let d = state, d.status == .downloading {
+                HStack(spacing: 8) {
+                    ProgressView(value: d.progress).frame(width: 90)
+                    Text("\(Int(d.progress * 100))%").font(.app(.value).monospacedDigit()).foregroundStyle(.secondary)
+                }
+            } else {
+                VStack(alignment: .trailing, spacing: 2) {
+                    Button { downloads.retry(repoId: repo) { onFinish() } } label: {
+                        Label { Text("Download").font(.app(.value)) } icon: { Image(systemName: "arrow.down.circle") }
+                    }
+                    if let error = state?.error {
+                        DownloadFailureNote(repoId: repo, error: error)
+                    }
+                }
+            }
+        }
+        .task(id: repo) { looksWhole = filesLookWhole }
+        .onChange(of: state?.status) { _, _ in looksWhole = filesLookWhole }
+    }
+
+    /// A model whose update failed or is paused still works; a first download cut short does not.
+    private func isWhole(_ state: DownloadManager.DownloadState?) -> Bool {
+        switch state?.status {
+        case .downloading: false
+        case .failed, .paused: downloads.isReady(repo)
+        case .completed: true
+        default: downloads.isReady(repo) || (kind == "media" && looksWhole)
+        }
+    }
+
+    /// Weaker than `isReady`, which wants a tokenizer: a voice or image pack ships none.
+    /// Only a media pack is judged by it; a chat pack missing its tokenizer is not whole.
+    private var filesLookWhole: Bool {
+        guard !downloads.hasPartialDownload(repo), let dir = downloads.existingModelDir(for: repo),
+              let entries = try? FileManager.default.contentsOfDirectory(atPath: dir) else { return false }
+        return DownloadManager.weightDefect(inDir: dir, entries: entries) == nil
     }
 }
 

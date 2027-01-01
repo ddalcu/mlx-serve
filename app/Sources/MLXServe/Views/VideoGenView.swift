@@ -2171,6 +2171,10 @@ struct VideoGenView: View {
                 if turboFetchDecision == .fetch {
                     Text("Turbo needs a \(TurboLoraFetch.approxMB) MB adapter this pack predates — it downloads once, and Generate waits for it.")
                         .font(.app(.caption2)).foregroundStyle(.secondary)
+                    // A pack that is not there yet reports its own failure in the download bar.
+                    if downloads.bundleReady(model.bundle), let error = downloads.downloads[model.repo]?.error {
+                        DownloadFailureNote(repoId: model.repo, error: error)
+                    }
                 } else if turboFetchDecision == .unavailableRemotely {
                     Text("Turbo runs on the Mac hosting this model; it needs the adapter in ITS copy of the pack.")
                         .font(.app(.caption2)).foregroundStyle(.secondary)

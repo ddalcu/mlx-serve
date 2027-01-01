@@ -582,10 +582,7 @@ private struct RecommendedModelTableRow: View {
                     .font(.app(.body)) }
                     .controlSize(.small)
                 if let error = state.error {
-                    Text(error)
-                        .font(.app(.caption2))
-                        .foregroundStyle(.red)
-                        .lineLimit(1)
+                    DownloadFailureNote(repoId: pick.repoId, error: error)
                 }
             }
         } else {
@@ -1145,6 +1142,7 @@ private struct MediaModelRow<Preset: MediaModelPreset>: View {
 
     var body: some View {
         HStack(alignment: .top, spacing: 12) {
+            VStack(alignment: .leading, spacing: 3) {
             Button { card = ModelCardRequest(repoId: bundle.primaryRepo, title: preset.name) } label: {
             VStack(alignment: .leading, spacing: 3) {
                 Text(L10n.text(preset.name))
@@ -1169,17 +1167,15 @@ private struct MediaModelRow<Preset: MediaModelPreset>: View {
                     .font(.app(.caption2).weight(.medium))
                     .foregroundStyle(.orange)
                 }
-
-                if let active, active.state.status == .failed, let error = active.state.error {
-                    Text(error)
-                        .font(.app(.caption2))
-                        .foregroundStyle(.red)
-                        .lineLimit(1)
-                }
             }
             .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+
+            if let active, active.state.status == .failed, let error = active.state.error {
+                DownloadFailureNote(repoId: active.repo, error: error)
+            }
+            }
             .frame(maxWidth: .infinity, alignment: .leading)
 
             VStack(alignment: .trailing, spacing: 4) {
@@ -1472,7 +1468,7 @@ private struct SortableHeader: View {
 
 // MARK: - Model Row
 
-private struct ModelBrowserRow: View {
+struct ModelBrowserRow: View {
     let model: HFModel
     let fitness: RAMFitness
     let tier: ModelBrowserMetrics.Tier
@@ -1657,7 +1653,10 @@ private struct ModelBrowserRow: View {
             if case .downloading(let progress) = action {
                 downloadingCell(progress: progress)
             } else {
-                MlxVariantMenu(repoId: model.id, variants: model.mlxVariants, state: state)
+                VStack(alignment: .trailing, spacing: 2) {
+                    MlxVariantMenu(repoId: model.id, variants: model.mlxVariants, state: state)
+                    failureNote
+                }
             }
         }
         // A GGUF repo is a FOLDER OF QUANTS, not a model, so it never reaches a
@@ -1669,7 +1668,10 @@ private struct ModelBrowserRow: View {
             if case .downloading(let progress) = action {
                 downloadingCell(progress: progress)
             } else {
-                GgufQuantMenu(repoId: model.id, state: state)
+                VStack(alignment: .trailing, spacing: 2) {
+                    GgufQuantMenu(repoId: model.id, state: state)
+                    failureNote
+                }
             }
         } else {
             switch action {
@@ -1706,12 +1708,15 @@ private struct ModelBrowserRow: View {
                 downloadingCell(progress: progress)
 
             case .failed(let resumable):
-                Button {
-                    startDownload()
-                } label: { Text(L10n.text(resumable ? "Resume" : "Retry"))
-                    .font(.app(.body)) }
-                .font(.app(.callout))
-                .controlSize(.small)
+                VStack(alignment: .trailing, spacing: 2) {
+                    Button {
+                        startDownload()
+                    } label: { Text(L10n.text(resumable ? "Resume" : "Retry"))
+                        .font(.app(.body)) }
+                    .font(.app(.callout))
+                    .controlSize(.small)
+                    failureNote
+                }
 
             case .notDownloaded(let resumable):
                 Button {
@@ -1721,6 +1726,13 @@ private struct ModelBrowserRow: View {
                 .font(.app(.callout))
                 .controlSize(.small)
             }
+        }
+    }
+
+    @ViewBuilder
+    private var failureNote: some View {
+        if let error = state?.error {
+            DownloadFailureNote(repoId: model.id, error: error)
         }
     }
 
@@ -2522,10 +2534,7 @@ private struct ActiveDownloadRow: View {
                         .lineLimit(1)
                         .truncationMode(.middle)
                 } else if state.status == .failed, let error = state.error {
-                    Text(error)
-                        .font(.app(.caption))
-                        .foregroundStyle(.red)
-                        .lineLimit(1)
+                    DownloadFailureNote(repoId: repoId, error: error)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)

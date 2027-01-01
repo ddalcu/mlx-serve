@@ -1707,6 +1707,12 @@ class DownloadManager: ObservableObject {
         }
     }
 
+    /// Put a failed row away. Unlike `cancel` it deletes nothing, so what arrived can still be resumed.
+    func dismissFailure(_ repoId: String) {
+        guard downloads[repoId]?.status == .failed else { return }
+        downloads.removeValue(forKey: repoId)
+    }
+
     /// Post-await cleanup for the start() wrappers. When the task was cancelled
     /// mid-flight, drop the (possibly `.failed`) row and wipe the whole download
     /// dir. Runs after `download()` has fully returned, so the file handle is
@@ -2054,8 +2060,7 @@ class DownloadManager: ObservableObject {
         let candidates = [newLayoutDir(for: repoId),
                           Self.existingModelDir(rootDir: modelsDir, repoId: repoId)].compactMap { $0 }
         for dir in candidates {
-            if let entries = try? FileManager.default.contentsOfDirectory(atPath: dir),
-               entries.contains(where: { $0.hasSuffix(".partial") }) {
+            if FileManager.default.enumerator(atPath: dir)?.contains(where: { ($0 as? String)?.hasSuffix(".partial") == true }) == true {
                 return true
             }
         }
