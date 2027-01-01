@@ -749,7 +749,7 @@ final class LocalizationTests: XCTestCase {
         assertResolves("Answers carry the chosen value and per-option `probabilities`; choice and score add a `confidence`.",
                        "answer note", keys: keys)
         assertResolves("**choice** picks one of your options.\n`%@`", "choice example", keys: keys)
-        assertResolves("Pick a decision model in Models → Downloaded and press Use.", "empty state", keys: keys)
+        assertResolves("Pick a decision model in Models → My Models and press Use.", "empty state", keys: keys)
     }
 
     /// The app menu's own Quit item replaces the system one, which macOS localized for us.

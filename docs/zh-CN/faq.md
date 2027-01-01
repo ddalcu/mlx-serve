@@ -26,7 +26,7 @@
 
 ## 我的多台 Mac 能通过网络共享模型吗？
 
-能 —— 局域网共享，默认关闭。在模型所在的 Mac 上打开共享（设置 ▸ 局域网共享，或 `mlx-serve --serve --lan-share all`），在想用模型的 Mac 上打开发现（`--lan-discover`）。它们通过 Bonjour 互相发现 —— 不用 IP，不用配置 —— 共享模型会以“model · peer”出现在每个模型选择器中，并以 `model@peer` 出现在 `/v1/models` 里，所以即便 Claude Code 指向 `localhost` 也能跑在另一台 Mac 的模型上。聊天以及图像/语音/音乐/视频/3D 生成都适用；模型在主机上按需冷加载；只暴露推理（模型管理、指标与状态页对每台 Mac 保持私有）。
+能 —— 局域网共享，默认关闭。在模型所在的 Mac 上打开共享（设置 ▸ 集群，或 `mlx-serve --serve --lan-share all`），在想用模型的 Mac 上打开发现（`--lan-discover`）。它们通过 Bonjour 互相发现 —— 不用 IP，不用配置 —— 共享模型会以“model · peer”出现在每个模型选择器中，并以 `model@peer` 出现在 `/v1/models` 里，所以即便 Claude Code 指向 `localhost` 也能跑在另一台 Mac 的模型上。聊天以及图像/语音/音乐/视频/3D 生成都适用；模型在主机上按需冷加载；只暴露推理（模型管理、指标与状态页对每台 Mac 保持私有）。
 
 ## OpenAI SDK、Continue、Cursor、Open WebUI 呢？
 

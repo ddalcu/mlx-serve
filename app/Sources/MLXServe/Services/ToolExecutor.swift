@@ -986,7 +986,7 @@ private func resolvePath(_ path: String, workingDirectory: String?) -> String {
 /// lever), which meant "sandbox on" never confined file tools for a nil-wd
 /// run. Yolo task runs now anchor at the default agent workspace instead
 /// (TaskScheduler.workDir); yolo keeps its meaning at the APPROVAL layer only.
-let workspaceRequiredMessage = "no working folder is set for this session — the agent's file tools always run confined to one, in every mode. Set a working folder (the folder icon on the Agent pill, or Settings → Agent Sandbox) and retry."
+let workspaceRequiredMessage = "no working folder is set for this session — the agent's file tools always run confined to one, in every mode. Set a working folder (right-click the wrench ▸ Workspace…, or Settings → Agent Sandbox) and retry."
 
 /// Resolve a path and verify it stays within the working directory.
 /// Returns the resolved absolute path, or throws if it escapes the workspace

@@ -333,7 +333,7 @@ pub const gpu_timeout_load_message =
 /// the fix is unloading a model or moving the cap.
 pub const not_enough_memory_message =
     "Not enough memory to load model: it would exceed the resident-model budget and no loaded model can be evicted. " ++
-    "Unload the model you are chatting with (tray > Models > eject), " ++
+    "Unload the model you are chatting with (tray > In Memory > eject), " ++
     "or raise a cap: --max-resident-models <n>, --max-resident-mem <size>|0. " ++
     "The server log names the exact figures and the current cap.";
 

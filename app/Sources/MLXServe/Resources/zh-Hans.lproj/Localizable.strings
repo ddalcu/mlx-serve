@@ -1231,7 +1231,7 @@
 "Personal Access Token (PAT) — optional" = "个人访问令牌（PAT）—— 可选";
 "Photo" = "照片";
 "Photographic portrait" = "摄影人像";
-"Pick a decision model in Models → Downloaded and press Use." = "在「模型 → 已下载」中选一个决策模型，然后点「使用」。";
+"Pick a decision model in Models → My Models and press Use." = "在「模型 → 我的模型」中选一个决策模型，然后点「使用」。";
 "Pick a task to see its runs, or create a new one." = "选择一个任务查看其运行记录，或新建一个。";
 "Pick an agent, or create one from a type." = "选择一个 Agent，或按类型创建一个。";
 "Pick exactly which tools this agent may call. Turning this on freezes the coarse switches above." = "精确指定此 Agent 可以调用哪些工具。开启后会冻结上方的粗粒度开关。";
@@ -1965,7 +1965,7 @@
 "no" = "否";
 "no chat yet (waiting for the pairing code)" = "还没有会话（等待配对码）";
 "no model is loaded — start the server before opening a %@ session" = "未加载任何模型 —— 请先启动服务器，再打开 %@ 会话";
-"no working folder is set for this session — the agent's file tools always run confined to one, in every mode. Set a working folder (the folder icon on the Agent pill, or Settings → Agent Sandbox) and retry." = "本次会话没有设置工作文件夹 —— 无论哪种模式，Agent 的文件工具始终被限制在一个文件夹内运行。请设置一个工作文件夹（Agent 胶囊上的文件夹图标，或设置 → Agent 沙盒），然后重试。";
+"no working folder is set for this session — the agent's file tools always run confined to one, in every mode. Set a working folder (right-click the wrench ▸ Workspace…, or Settings → Agent Sandbox) and retry." = "本次会话没有设置工作文件夹 —— 无论哪种模式，Agent 的文件工具始终被限制在一个文件夹内运行。请设置一个工作文件夹（右键点按扳手 ▸ 工作区…，或设置 → Agent 沙盒），然后重试。";
 "none" = "无";
 "noodling" = "随手乱弹";
 "not measured" = "未测量";

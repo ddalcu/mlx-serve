@@ -604,7 +604,7 @@
 "Same seed + same settings reproduces the image. Paste one to rerun someone else's; leave it empty for a new one each time." = "같은 시드 + 같은 설정으로 이미지를 재현합니다. 다른 사람의 시드를 붙여넣어 다시 실행하거나, 비워 두면 매번 새로운 시드를 사용합니다.";
 "PLD draft len" = "PLD 초안 길이";
 "Guidance scale" = "가이던스 스케일";
-"no working folder is set for this session — the agent's file tools always run confined to one, in every mode. Set a working folder (the folder icon on the Agent pill, or Settings → Agent Sandbox) and retry." = "이 세션에 작업 폴더가 설정되지 않았습니다 — 에이전트의 파일 도구는 모든 모드에서 항상 하나의 폴더 안에서만 실행됩니다. 작업 폴더를 설정한 후(에이전트 표시의 폴더 아이콘 또는 설정 → 에이전트 샌드박스) 다시 시도하세요.";
+"no working folder is set for this session — the agent's file tools always run confined to one, in every mode. Set a working folder (right-click the wrench ▸ Workspace…, or Settings → Agent Sandbox) and retry." = "이 세션에 작업 폴더가 설정되지 않았습니다 — 에이전트의 파일 도구는 모든 모드에서 항상 하나의 폴더 안에서만 실행됩니다. 작업 폴더를 설정한 후(렌치를 오른쪽 클릭 ▸ 작업 공간… 또는 설정 → 에이전트 샌드박스) 다시 시도하세요.";
 "api key" = "API 키";
 "Composing music" = "음악 작곡 중";
 "Remove the source image (back to text-to-image)" = "소스 이미지 제거(텍스트-이미지로 돌아가기)";
