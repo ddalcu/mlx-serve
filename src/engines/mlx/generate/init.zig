@@ -106,6 +106,44 @@ fn qwen4WholePromptGated(
             (has_prefill_rows and prompt_len <= chunk_size + 1));
 }
 
+// Short Qwen4 checkpoint prefixes can cross the native row-QMV/NAX-MMA projection boundary
+// when restored (for example, cold M=6 versus warm M=2 + M=4). Their BF16 arithmetic then
+// differs even though the token prefix is identical. Canonicalize the tiny prefix that is
+// actually checkpointed, not the full prefill: each absolute position executes one token.
+// The held-back suffix and the normal high-throughput chunk grid are unchanged.
+const QWEN4_CANONICAL_SHORT_CP_MAX = @import("prefill_chunk.zig").QWEN4_CANONICAL_SHORT_CP_MAX;
+
+fn groupedWarmOneSpan(want_state_cp: bool, prefix_len: usize, restored: usize, has_prefill_rows: bool) bool {
+    return has_prefill_rows and restored > 0 and want_state_cp and prefix_len <= SSM_ROWS_ONE_SPAN_MAX;
+}
+
+/// Absolute last position that must use one-token microsteps, or zero if there is no
+/// short checkpoint on this path. A deliberately tiny user stride may also file short
+/// grid checkpoints during a long prompt; canonicalize only that initial grid region.
+fn canonicalQwen4ShortCheckpointEnd(
+    is_qwen4: bool,
+    want_state_cp: bool,
+    prompt_len: usize,
+    restored: usize,
+    has_prefill_rows: bool,
+    stride: usize,
+) usize {
+    if (!is_qwen4 or !want_state_cp or prompt_len <= 1) return 0;
+    const prefix_len = prompt_len - 1;
+    // Mirror the engine loop's short restored-tail no-checkpoint policy.
+    const backoff = if (groupedWarmOneSpan(want_state_cp, prefix_len, restored, has_prefill_rows))
+        prefix_len
+    else
+        ssmSnapshotBackoff(true, prefix_len, restored > 0);
+    const end = prefix_len - backoff;
+    if (end == 0 or restored >= QWEN4_CANONICAL_SHORT_CP_MAX) return 0;
+    const abs_end = restored + end;
+    if (abs_end <= QWEN4_CANONICAL_SHORT_CP_MAX) return abs_end;
+    if (stride == 0 or stride > QWEN4_CANONICAL_SHORT_CP_MAX) return 0;
+    const last_short_grid = (QWEN4_CANONICAL_SHORT_CP_MAX / stride) * stride;
+    return if (last_short_grid > restored) last_short_grid else 0;
+}
+
 pub fn initWithOptions(
     io: std.Io,
     allocator: std.mem.Allocator,
@@ -437,7 +475,19 @@ pub fn initWithOptions(
         prompt_ids.len,
         PREFILL_CHUNK,
     );
-    var final_start: usize = if (xfm.prefillsWholePrompt() and !qwen4_whole_gated) 0 else prompt_ids.len - 1;
+    const grouped_warm_one_span = groupedWarmOneSpan(want_state_cp, prompt_ids.len -| 1, ssm_cp_offset, options.prefill_rows != null);
+    const qwen4_grouped_one_span = xfm.qwen4Trunk() != null and grouped_warm_one_span;
+    const canonical_short_end = canonicalQwen4ShortCheckpointEnd(
+        xfm.qwen4Trunk() != null,
+        want_state_cp,
+        prompt_ids.len,
+        ssm_cp_offset,
+        options.prefill_rows != null,
+        ssm_cp_stride,
+    );
+    // The layer-major path plans its own spans; route canonical short checkpoints
+    // and grouped one-span tails through the engine loop, including its reservation.
+    var final_start: usize = if (xfm.prefillsWholePrompt() and !qwen4_whole_gated and canonical_short_end == 0 and !qwen4_grouped_one_span) 0 else prompt_ids.len - 1;
     // A `Caps.folds_prompt_tail` model forwards the loop's last chunk with the final span, and files the backoff
     // checkpoint from inside that forward.
     const fold_tail = xfm.foldsPromptTail();
@@ -470,7 +520,7 @@ pub fn initWithOptions(
 
     if (final_start > 0) {
         const prefix_len = prompt_ids.len - 1;
-        const snapshot_backoff = if (options.prefill_rows != null and ssm_cp_offset > 0 and want_state_cp and prefix_len <= SSM_ROWS_ONE_SPAN_MAX)
+        const snapshot_backoff = if (grouped_warm_one_span)
             prefix_len
         else
             ssmSnapshotBackoff(want_state_cp, prefix_len, ssm_cp_offset > 0);
@@ -520,7 +570,7 @@ pub fn initWithOptions(
         );
 
         // A one-chunk prompt joins the batched prefill: its forwards and snapshot come back as rows.
-        if (options.prefill_rows) |group| if (options.write_through_hook == null and
+        if (options.prefill_rows) |group| if (canonical_short_end == 0 and options.write_through_hook == null and
             (loop_end == 0 or nextChunkEnd(0, loop_end, cur_chunk, want_ssm_cp, ssm_cp_stride, ssm_cp_offset, width_is_adaptive, dense_low_grid) == loop_end))
             try group.arrive(xfm, allocator, &ctx, ids_i32[0..loop_end], ids_i32[loop_end..], if (want_ssm_cp and loop_end > 0) ssm_cp_offset + loop_end else null);
 
@@ -558,8 +608,9 @@ pub fn initWithOptions(
             // chunk-locally. Boundary alignment is in ABSOLUTE position
             // (pos + offset), so the saved snapshot list is correct for
             // the full prompt, not the truncated tail.
-            const end = nextChunkEnd(pos, loop_end, cur_chunk, want_ssm_cp, ssm_cp_stride, ssm_cp_offset, width_is_adaptive, dense_low_grid);
-            if (fold_tail and end == loop_end) {
+            const canonical_step = ssm_cp_offset + pos < canonical_short_end;
+            const end = if (canonical_step) pos + 1 else nextChunkEnd(pos, loop_end, cur_chunk, want_ssm_cp, ssm_cp_stride, ssm_cp_offset, width_is_adaptive, dense_low_grid);
+            if (fold_tail and !canonical_step and end == loop_end) {
                 folded_at = loop_end;
                 break;
             }
@@ -936,7 +987,9 @@ pub fn initWithOptions(
             ctx.ssm_cp_positions = fold_spans[0..1];
             ctx.cp_sink = &prompt_cp_sink;
         }
-    } else if (final_start == 0 and tail_len > 1) {
+    // A grouped warm Qwen4 tail is already reserved for one span, with no new
+    // checkpoint. Do not re-plan it if too few rows arrived to batch.
+    } else if (final_start == 0 and tail_len > 1 and !qwen4_grouped_one_span) {
         whole_plan = try wholePromptPlan(allocator, prompt_ids.len, PREFILL_CHUNK, want_ssm_cp, ssm_cp_stride, ssm_cp_offset, options.adaptive_chunk_width, dense_low_grid, .{
             .max = options.ssm_checkpoint_max,
             .thin = cp_thin,
@@ -1490,4 +1543,25 @@ test "qwen4WholePromptGated: concurrent decode, media, echo, spec, write-through
     try testing.expect(qwen4WholePromptGated(true, false, false, false, false, false, false, true, 4097, 4096));
     // Non-Qwen4 whole-prompt models (e.g. deepseek_v41) keep their existing dispatch.
     try testing.expect(!qwen4WholePromptGated(false, true, true, true, true, true, true, true, 16, 4096));
+}
+
+test "Qwen4 canonical short checkpoint: same absolute microstep policy cold and warm" {
+    const f = canonicalQwen4ShortCheckpointEnd;
+    // A's cold 33-token prompt files cp2. B's 37-token prompt files cp6 cold or after restoring 2.
+    try testing.expectEqual(@as(usize, 2), f(true, true, 33, 0, false, 8192));
+    try testing.expectEqual(@as(usize, 6), f(true, true, 37, 0, false, 8192));
+    try testing.expectEqual(@as(usize, 6), f(true, true, 35, 2, false, 8192));
+    // The sixteen-token narrow projection region, then the normal prefill chunk grid.
+    try testing.expectEqual(@as(usize, 16), f(true, true, 47, 0, false, 8192));
+    try testing.expectEqual(@as(usize, 0), f(true, true, 48, 0, false, 8192));
+    // An explicitly tiny stride can file short checkpoints even on a long prompt.
+    try testing.expectEqual(@as(usize, 16), f(true, true, 1000, 0, false, 8));
+    try testing.expectEqual(@as(usize, 16), f(true, true, 998, 2, false, 8));
+    try testing.expectEqual(@as(usize, 15), f(true, true, 1000, 0, false, 5));
+    try testing.expectEqual(@as(usize, 0), f(true, true, 984, 16, false, 8));
+    // Existing restored short-tail batched policy files no checkpoint; no change.
+    try testing.expectEqual(@as(usize, 0), f(true, true, 35, 2, true, 8192));
+    try testing.expectEqual(@as(usize, 0), f(true, false, 37, 0, false, 8192));
+    try testing.expectEqual(@as(usize, 0), f(false, true, 37, 0, false, 8192));
+    try testing.expectEqual(@as(usize, 0), f(true, true, 1, 0, false, 8192));
 }

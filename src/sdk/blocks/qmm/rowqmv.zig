@@ -689,3 +689,51 @@ test "nemochonk rowqmv solo latent down matches native 8-bit GEMV bit for bit" {
     try mlx.check(mlx.mlx_quantized_matmul(&want, x, q.w, q.sc, q.bi, true, .some(64), .some(8), "affine", s));
     try expectBitEqual(got, want, s);
 }
+
+// Exact Qwen4 layer-0 QKV geometry, generated input/weights only. Detect stock NAX width dependence and
+// demonstrate the row-exact alternative independently of any cache, model, tokenizer or sampler.
+test "Qwen4 short 8-bit QKV M2 plus M4 versus M6 projection" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !@import("../../../mlx/device.zig").naxAvailable()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const qm = @import("../linear/qmatmul.zig");
+    const maxDiff = @import("../attention/attn256.zig").attn256MaxDiff;
+    var prng = std.Random.DefaultPrng.init(0x123456);
+    const wf = try randBf16(testing.allocator, &.{ 8192, 2048 }, 0.02, prng.random(), s);
+    defer _ = mlx.mlx_array_free(wf);
+    const q = try quantize(wf, 64, 8, s);
+    defer q.deinit();
+    const x = try randBf16(testing.allocator, &.{ 6, 2048 }, 1.0, prng.random(), s);
+    defer _ = mlx.mlx_array_free(x);
+    const x2 = try sliceRows(x, 0, 2, s);
+    defer _ = mlx.mlx_array_free(x2);
+    const x4 = try sliceRows(x, 2, 6, s);
+    defer _ = mlx.mlx_array_free(x4);
+    const y6 = try qm.qmatmulFor(x, q.w, q.sc, q.bi, 8, 64, .affine, .standard, s);
+    defer _ = mlx.mlx_array_free(y6);
+    const y2 = try qm.qmatmulFor(x2, q.w, q.sc, q.bi, 8, 64, .affine, .standard, s);
+    defer _ = mlx.mlx_array_free(y2);
+    const y4 = try qm.qmatmulFor(x4, q.w, q.sc, q.bi, 8, 64, .affine, .standard, s);
+    defer _ = mlx.mlx_array_free(y4);
+    const want2 = try sliceRows(y6, 0, 2, s);
+    defer _ = mlx.mlx_array_free(want2);
+    const want4 = try sliceRows(y6, 2, 6, s);
+    defer _ = mlx.mlx_array_free(want4);
+    const d2 = try maxDiff(y2, want2, s);
+    const d4 = try maxDiff(y4, want4, s);
+    std.debug.print("[Qwen4 width] stock M2/M6 maxdiff={d}; M4/M6 maxdiff={d}\n", .{ d2, d4 });
+    // A future native kernel may eliminate this drift. The row-exact contract must still hold.
+    try testing.expect(std.math.isFinite(d2) and std.math.isFinite(d4));
+    const e6 = (try qm.rowExactQmm(true, x, q.w, q.sc, q.bi, 8, 64, s)) orelse return error.Declined;
+    defer _ = mlx.mlx_array_free(e6);
+    const e2 = (try qm.rowExactQmm(true, x2, q.w, q.sc, q.bi, 8, 64, s)) orelse return error.Declined;
+    defer _ = mlx.mlx_array_free(e2);
+    const e4 = (try qm.rowExactQmm(true, x4, q.w, q.sc, q.bi, 8, 64, s)) orelse return error.Declined;
+    defer _ = mlx.mlx_array_free(e4);
+    const want_e2 = try sliceRows(e6, 0, 2, s);
+    defer _ = mlx.mlx_array_free(want_e2);
+    const want_e4 = try sliceRows(e6, 2, 6, s);
+    defer _ = mlx.mlx_array_free(want_e4);
+    try expectBitEqual(e2, want_e2, s);
+    try expectBitEqual(e4, want_e4, s);
+    std.debug.print("[Qwen4 width] row-exact M2/M6 and M4/M6 both bit-equal\n", .{});
+}

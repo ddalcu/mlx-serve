@@ -75,6 +75,11 @@ fn appendDecodeEndCheckpoint(
     const newest: ?usize = if (cps.len > 0) cps[cps.len - 1].pos else null;
     // A plain pipelined step that met its stop already forwarded the stop token and a lookahead.
     if (slot.moe_seq_offset > total_len) _ = gen.rollbackSsmTo(total_len);
+    // A short Qwen4 decode-end checkpoint may have traversed grouped/speculative
+    // projection widths, not the canonical one-token prefill path. Do not let
+    // that unproven state become an alternative restore for the same short prefix.
+    // Existing prefill checkpoints and every longer decode-end remain cacheable.
+    if (!decodeEndCheckpointReusable(xfm.qwen4Trunk() != null, total_len)) return cps;
     if (!decodeEndCheckpointWanted(slot.full_prompt.len, total_len, slot.moe_seq_offset, newest)) {
         if (slot.moe_seq_offset != total_len) log.debug("[hot-cache] decode-end checkpoint skipped: live position {d}, committed {d}\n", .{ slot.moe_seq_offset, total_len });
         return cps;
@@ -98,6 +103,10 @@ fn logDecodeEndCheckpoint(total_len: usize, prompt_len: usize) void {
 
 /// PURE: the live state must describe exactly the committed tokens, past every prefill snapshot.
 /// `live_pos` counts tokens on media slots too: the M-RoPE shift is `mrope_delta`, kept apart.
+fn decodeEndCheckpointReusable(is_qwen4: bool, total_len: usize) bool {
+    return !is_qwen4 or total_len > @import("generate/prefill_chunk.zig").QWEN4_CANONICAL_SHORT_CP_MAX;
+}
+
 fn decodeEndCheckpointWanted(prompt_len: usize, total_len: usize, live_pos: usize, newest_cp: ?usize) bool {
     if (total_len <= prompt_len or live_pos != total_len) return false;
     if (newest_cp) |pos| return pos < total_len;
@@ -436,7 +445,7 @@ pub fn commitSlotIfApplicable(sch: *Scheduler, slot: *Slot) void {
             .tail_hidden = if (mtp_tail.ctx != null) mtp_tail else null,
         };
     };
-    const finish_st = hc.commitWithMediaState(&slot.cache, total_tokens, slot.has_tools, slot.media, slot.cache_key, ssm_cps_opt, dflash_commit, mtp_commit, slot.full_prompt.len, gen_ptr.takeRingTail()) catch |err| {
+    const finish_st = hc.commitWithMediaStateRestored(&slot.cache, total_tokens, slot.has_tools, slot.media, slot.cache_key, ssm_cps_opt, dflash_commit, mtp_commit, slot.full_prompt.len, gen_ptr.takeRingTail(), .{ .entry_id = slot.restored_entry, .matched = slot.cached_tokens }) catch |err| {
         // Ownership of the checkpoints transferred to the cache regardless of
         // the outcome — its error paths free them (#330 adjacent: freeing
         // here too was a double free, with a different allocator).
@@ -500,7 +509,7 @@ fn commitCancelledPrefillSlot(slot: *Slot, hc: *prefix_cache_mod.HotPrefixCache)
     // its error paths free them (#330 adjacent) — so detach from the slot
     // BEFORE the call or Slot.deinit frees them a second time.
     slot.cancelled_prefill = .{};
-    const st = hc.commitWithMediaState(&slot.cache, slot.full_prompt[0..len], slot.has_tools, slot.media, slot.cache_key, cps, null, null, len, null) catch |err| {
+    const st = hc.commitWithMediaStateRestored(&slot.cache, slot.full_prompt[0..len], slot.has_tools, slot.media, slot.cache_key, cps, null, null, len, null, .{ .entry_id = slot.restored_entry, .matched = slot.cached_tokens }) catch |err| {
         log.warn("[hot-cache] cancelled-prefill commit failed: {s}\n", .{@errorName(err)});
         return;
     };
@@ -1225,4 +1234,12 @@ test "commitSlotIfApplicable: a variant's KV is reused under that variant only" 
             try testing.expectEqual(c.hit, restored.matched > 0);
         }
     }
+}
+
+test "Qwen4 canonical short checkpoint: generated-tail states cannot substitute" {
+    try std.testing.expect(!decodeEndCheckpointReusable(true, 1));
+    try std.testing.expect(!decodeEndCheckpointReusable(true, 16));
+    try std.testing.expect(decodeEndCheckpointReusable(true, 17));
+    try std.testing.expect(decodeEndCheckpointReusable(false, 1));
+    try std.testing.expect(decodeEndCheckpointReusable(false, 16));
 }
