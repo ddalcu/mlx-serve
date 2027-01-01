@@ -2700,3 +2700,17 @@
 "DeepSeek's newest frontier model, packed to 2.7 bits per weight for the Sushi engine so its weights stay in memory on a Mac with 256 GB, for top-tier reasoning, coding and agent work. A 400 GB download, about half of it a lookup table read from disk as it runs. Text only: no image input on this engine yet." = "DeepSeek의 최신 프런티어 모델을 Sushi 엔진용 2.7비트로 압축해 256 GB Mac에서 가중치가 메모리에 상주합니다. 최상급 추론, 코딩, 에이전트 작업용입니다. 다운로드 400 GB 중 약 절반은 실행 중 디스크에서 읽는 조회 테이블입니다. 텍스트 전용으로, 이 엔진에서는 아직 이미지를 입력할 수 없습니다.";
 "The full weights, for 512 GB" = "전체 가중치, 512 GB용";
 "DeepSeek's newest frontier model exactly as released, with nothing squeezed: the best answers this app can give. About 290 GB stays in memory and the download is 512 GB, so it wants a Mac with 512 GB of memory and a fast internal SSD." = "DeepSeek의 최신 프런티어 모델을 압축 없이 출시된 그대로 제공합니다. 이 앱이 낼 수 있는 가장 좋은 답변입니다. 약 290 GB가 메모리에 상주하고 다운로드는 512 GB이므로, 512 GB 메모리와 빠른 내장 SSD를 갖춘 Mac이 필요합니다.";
+
+"Checking for updates…" = "업데이트 확인 중…";
+"v%@ is up to date" = "v%@이 최신 버전입니다";
+"Update check failed" = "업데이트 확인 실패";
+"Downloading update…" = "업데이트 다운로드 중…";
+"Installing update…" = "업데이트 설치 중…";
+"Downloading MLX-Serve v%@…" = "MLX-Serve v%@ 다운로드 중…";
+"Installing MLX-Serve v%@…" = "MLX-Serve v%@ 설치 중…";
+"Last checked %@" = "마지막 확인: %@";
+"Check for Updates…" = "업데이트 확인…";
+"Couldn't check for updates." = "업데이트를 확인할 수 없습니다.";
+"Later" = "나중에";
+"MLX-Serve v%@ is the latest version." = "MLX-Serve v%@이 최신 버전입니다.";
+"You're up to date." = "최신 상태입니다.";

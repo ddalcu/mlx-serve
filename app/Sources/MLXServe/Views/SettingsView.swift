@@ -4178,7 +4178,7 @@ private struct UpdatesSectionContent: View {
                 }
             }
             .font(.app(.callout))
-            .disabled(busy)
+            .disabled(UpdateChecker.isBusy(updates.phase))
         }
 
         // Embedded-engine versions, read from `mlx-serve --version` — a
@@ -4220,8 +4220,6 @@ private struct UpdatesSectionContent: View {
             }
         }
     }
-
-    private var busy: Bool { UpdateChecker.isBusy(updates.phase) }
 
     /// Friendly display name for a raw `--version` component name.
     // Label + explainer text live on EngineVersions (pure, tested —
