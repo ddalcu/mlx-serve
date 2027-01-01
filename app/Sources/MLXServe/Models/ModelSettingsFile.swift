@@ -458,5 +458,5 @@ enum ContextIncreaseTarget: Equatable {
 
     /// The button's tooltip, spelled as a catalog key. The page is picked at the
     /// click, so the tooltip names none.
-    static let help = "Open the context size setting. A larger window needs more memory and takes effect when the model next loads."
+    static let help = "Open the context size setting. A larger window needs more memory."
 }
