@@ -209,6 +209,14 @@ enum PackUpdateCheck {
         return results.isEmpty ? nil : summary(results)
     }
 
+    static func uncheckedTag(_ result: UpdateResult?) -> (label: String, help: String)? {
+        switch result {
+        case .skipped(let why): return (L10n.text("Not checked"), L10n.text("Not checked:") + " " + L10n.text(why))
+        case .failed: return (L10n.text("Check failed"), L10n.text("Couldn't check for updates. Try again later."))
+        default: return nil
+        }
+    }
+
     /// A listing's HTTP status and the wanted files, judged against `dir`.
     static func classify(status: Int, wanted: [(String, Int64)], inDir dir: String) -> UpdateResult {
         if status == 401 || status == 404 { return .localCopy }
@@ -288,7 +296,13 @@ extension DownloadManager {
         UserDefaults.standard.set(Date(), forKey: key)
         packListings[repoId] = PackUpdateCheck.sizes(entries)
         let drafterOff = ModelSettingsFile.load().override(for: dir)?.drafter == "off"
-        packUpdates[repoId] = PackUpdateCheck.pending(PackUpdateCheck.wanted(entries, withDrafter: !drafterOff), inDir: dir)
+        let update = PackUpdateCheck.pending(PackUpdateCheck.wanted(entries, withDrafter: !drafterOff), inDir: dir)
+        packUpdates[repoId] = update
+        guard let update else { return }
+        let drafter = !drafterOff && entries.contains { ($0["path"] as? String)?.hasPrefix(DrafterGems.packFolder + "/") == true }
+        for (id, check) in updateChecks where check.result == .upToDate && check.repo == repoId && check.dir == dir {
+            updateChecks[id] = UpdateCheck(result: .update(update), repo: repoId, dir: dir, selection: .chat(drafter: drafter))
+        }
     }
 
     /// Daily sweep over every local chat pack and downloaded gem worth checking.

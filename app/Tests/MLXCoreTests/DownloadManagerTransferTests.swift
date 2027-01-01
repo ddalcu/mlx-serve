@@ -81,6 +81,56 @@ final class DownloadManagerTransferTests: XCTestCase {
         XCTAssertEqual(manager.updateChecks[model.id]?.result, .upToDate)
     }
 
+    func testAPausedUpdateFinishedByRetryIsCountedAsUpToDate() async throws {
+        let firstChunk = expectation(description: "first data chunk sent")
+        HuggingFaceStubProtocol.serve(repo: repoId, files: Self.fixtureFiles(), throttle: true) {
+            firstChunk.fulfill()
+        }
+        let manager = DownloadManager(modelsRoot: tempRoot)
+        let dir = DownloadManager.newLayoutDir(rootDir: tempRoot, repoId: repoId)
+        let model = LocalModel(id: "mlxServe:\(repoId)", name: repoId, path: dir, sizeFormatted: "1 GB",
+                               modelType: "qwen3", source: .mlxServe, kind: .base)
+        let check = UpdateCheck(result: .update(PackUpdate(files: 1, bytes: 1)), repo: repoId, dir: dir,
+                                selection: .chat(drafter: false))
+        manager.updateChecks[model.id] = check
+
+        let paused = expectation(description: "update paused")
+        manager.applyUpdate(check, for: model) { paused.fulfill() }
+        await fulfillment(of: [firstChunk], timeout: 60)
+        manager.pause(repoId)
+        await fulfillment(of: [paused], timeout: 60)
+        XCTAssertEqual(manager.downloads[repoId]?.status, .paused)
+        XCTAssertEqual(manager.updateChecks[model.id], check)
+
+        HuggingFaceStubProtocol.serve(repo: repoId, files: Self.fixtureFiles())
+        let finished = expectation(description: "retry finished")
+        manager.retry(repoId: repoId) { finished.fulfill() }
+        await fulfillment(of: [finished], timeout: 60)
+
+        XCTAssertEqual(manager.downloads[repoId]?.status, .completed)
+        XCTAssertEqual(manager.updateChecks[model.id]?.result, .upToDate)
+    }
+
+    func testADailyCheckThatFindsNewFilesReplacesAnUpToDateVerdict() async throws {
+        let pack = "ddalcu/fixture-\(UUID().uuidString)"
+        let checkedKey = "packUpdateChecked." + pack
+        addTeardownBlock { UserDefaults.standard.removeObject(forKey: checkedKey) }
+        HuggingFaceStubProtocol.serve(repo: pack, files: [("config.json", Data("{}".utf8)),
+                                                          ("drafter/config.json", Data("{}".utf8))])
+        let dir = try writeModel(pack, [("config.json", Data("{}".utf8))])
+        let manager = DownloadManager(modelsRoot: tempRoot)
+        let current = UpdateCheck(result: .upToDate, repo: pack, dir: dir, selection: .chat(drafter: false))
+        let otherCopy = UpdateCheck(result: .upToDate, repo: pack, dir: dir + "-copy", selection: .chat(drafter: false))
+        manager.updateChecks = ["current": current, "copy": otherCopy]
+
+        await manager.checkPackUpdate(repoId: pack, dir: dir, force: true)
+
+        XCTAssertEqual(manager.updateChecks["current"],
+                       UpdateCheck(result: .update(PackUpdate(files: 1, bytes: 2)), repo: pack, dir: dir,
+                                   selection: .chat(drafter: true)))
+        XCTAssertEqual(manager.updateChecks["copy"], otherCopy)
+    }
+
     func testTheProgressBarOnlyEverMovesForward() async throws {
         // Every bar in the app used to render the CURRENT FILE's fraction, so a
         // repo of N files ran 0→100% N times and people read the resets as a

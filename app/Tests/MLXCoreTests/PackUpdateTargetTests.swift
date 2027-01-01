@@ -104,6 +104,15 @@ final class PackUpdateTargetTests: XCTestCase {
         XCTAssertNil(PackUpdateCheck.summary(checks, models: []))
     }
 
+    func testARowSaysWhenItsCheckFailedOrWasSkipped() {
+        XCTAssertEqual(PackUpdateCheck.uncheckedTag(.failed)?.label, "Check failed")
+        XCTAssertEqual(PackUpdateCheck.uncheckedTag(.failed)?.help, "Couldn't check for updates. Try again later.")
+        XCTAssertEqual(PackUpdateCheck.uncheckedTag(.skipped("managed by MTPLX"))?.label, "Not checked")
+        XCTAssertEqual(PackUpdateCheck.uncheckedTag(.skipped("managed by MTPLX"))?.help, "Not checked: managed by MTPLX")
+        XCTAssertNil(PackUpdateCheck.uncheckedTag(.upToDate))
+        XCTAssertNil(PackUpdateCheck.uncheckedTag(nil))
+    }
+
     func testAddedAndReplacedFilesAreCountedApart() throws {
         let dir = try tempDir()
         try Data(count: 10).write(to: URL(fileURLWithPath: (dir as NSString).appendingPathComponent("config.json")))

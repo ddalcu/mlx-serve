@@ -875,6 +875,11 @@ final class LocalizationTests: XCTestCase {
             }
         }
         assertResolves(PackUpdateCheck.noUpdatesMessage([:], models: []), "pack nothing checked", keys: keys)
+        for result: UpdateResult in [.failed, .skipped("managed by MTPLX")] {
+            guard let tag = PackUpdateCheck.uncheckedTag(result) else { XCTFail("no row tag for \(result)"); continue }
+            assertResolves(tag.label, "pack row tag", keys: keys)
+        }
+        assertResolves(PackUpdateCheck.uncheckedTag(.failed)?.help ?? "", "pack failed tag help", keys: keys)
         for (files, replaces) in [(1, 0), (2, 1), (2, 2)] {
             let m = LocalModel(id: "org/MdL", name: "MdL", path: "/tmp/m",
                                sizeFormatted: "1 GB", modelType: "mlx", source: .mlxServe, kind: .base)

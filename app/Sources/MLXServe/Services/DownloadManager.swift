@@ -1379,6 +1379,13 @@ class DownloadManager: ObservableObject {
                 Self.removePartials(self.downloads.removeValue(forKey: repo)?.files, under: dir)
             }
             self.activeTasks.removeValue(forKey: repo)
+            if !Task.isCancelled, self.downloads[repo]?.status == .completed {
+                // Quants of one repo share a folder, so the selection tells them apart.
+                for (id, other) in self.updateChecks where other.repo == repo && other.dir == dir && other.selection == check.selection {
+                    self.updateChecks[id]?.result = .upToDate
+                }
+                self.packUpdates[repo] = nil
+            }
             onFinish()
         }
         activeTasks[repo] = task
@@ -1389,7 +1396,6 @@ class DownloadManager: ObservableObject {
         startUpdate(check) { [weak self] in
             onFinish()
             guard let self, self.downloads[check.repo]?.status == .completed else { return }
-            self.updateChecks[model.id]?.result = .upToDate
             self.packUpdates[model.name] = nil
         }
     }

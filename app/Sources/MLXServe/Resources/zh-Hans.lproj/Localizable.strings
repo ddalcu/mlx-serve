@@ -2954,6 +2954,8 @@
 "Not checked" = "未检查";
 "Not checked:" = "未检查：";
 "Couldn't check. Try again later:" = "无法检查，请稍后重试：";
+"Check failed" = "检查失败";
+"Couldn't check for updates. Try again later." = "无法检查更新，请稍后重试。";
 "and %lld more" = "以及另外 %lld 个";
 "managed by LM Studio" = "由 LM Studio 管理";
 "managed by the Hugging Face cache" = "由 Hugging Face 缓存管理";
