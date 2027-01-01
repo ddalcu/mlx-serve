@@ -15,6 +15,24 @@ final class SandboxTransportTests: XCTestCase {
         return data
     }
 
+    func testSmokeOfflineDisablesNetworkingOnTheRoutedGuest() throws {
+        let guest = try XCTUnwrap(SandboxSmoke.routedGuest(["SANDBOX_SMOKE_NO_NETWORK": "1"]))
+        XCTAssertFalse(guest.network)
+        XCTAssertFalse(guest.realProvision)
+    }
+
+    func testSmokeRejectsOfflineDownloadsWithEitherProvisionFlag() throws {
+        for flag in ["SANDBOX_SMOKE_REAL_PROVISION", "CONTAIN_SMOKE_REAL_PROVISION"] {
+            XCTAssertNil(SandboxSmoke.routedGuest(["SANDBOX_SMOKE_NO_NETWORK": "1", flag: "1"]))
+            let online = try XCTUnwrap(SandboxSmoke.routedGuest([flag: "1"]))
+            XCTAssertTrue(online.network)
+            XCTAssertTrue(online.realProvision)
+        }
+        let standard = try XCTUnwrap(SandboxSmoke.routedGuest([:]))
+        XCTAssertTrue(standard.network)
+        XCTAssertFalse(standard.realProvision)
+    }
+
     // MARK: transport choice
 
     func testVsockNeedsBothTheKernelAndTheAgent() {
