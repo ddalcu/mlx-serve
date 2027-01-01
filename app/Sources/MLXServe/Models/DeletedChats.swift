@@ -5,17 +5,18 @@ import Foundation
 struct DeletedChats {
     /// Each with the ids that came after it: positions would drift as chats come and go.
     private var entries: [(session: ChatSession, followers: [UUID])]
-    /// The chat open at the first delete: where Undo returns.
-    let activeId: UUID?
+    /// The first open chat to be deleted: where Undo returns. nil leaves the user where they are.
+    private(set) var activeId: UUID?
 
     init(_ ids: Set<UUID>, from sessions: [ChatSession], activeId: UUID?) {
         entries = sessions.indices.filter { ids.contains(sessions[$0].id) }
             .map { (sessions[$0], sessions[($0 + 1)...].map(\.id)) }
-        self.activeId = activeId
+        self.activeId = activeId.flatMap { ids.contains($0) ? $0 : nil }
     }
 
     mutating func add(_ later: DeletedChats) {
         entries += later.entries
+        activeId = activeId ?? later.activeId
     }
 
     var sessions: [ChatSession] { entries.map(\.session) }
