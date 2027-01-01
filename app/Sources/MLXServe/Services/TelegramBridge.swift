@@ -57,8 +57,8 @@ final class TelegramBridge: ObservableObject {
     /// engine (see the type doc).
     private lazy var engine = ChatTurnEngine(appState: appState)
 
-    /// Chats deleted while their reply was being written: nothing goes to the phone for that turn.
-    private var unsentSessions: Set<UUID> = []
+    /// The chat was deleted while this reply was being written: nothing goes to the phone.
+    private var replyDeleted = false
 
     private var pollTask: Task<Void, Never>?
     /// Debounces `reconcile()`: every Settings keystroke mutates `serverOptions`
@@ -142,7 +142,7 @@ final class TelegramBridge: ObservableObject {
     /// These chats are being deleted: end their turns before their messages are set aside.
     func stopTurns(for ids: Set<UUID>) {
         for id in ids where engine.activeTurnSessionIds.contains(id) {
-            unsentSessions.insert(id)
+            replyDeleted = true
             engine.stop(sessionId: id)
         }
     }
@@ -390,6 +390,7 @@ final class TelegramBridge: ObservableObject {
             telegramChatId: chatId)   // so the agent's createTask reports back here
         turnConfig.confinedToWorkspace = !resolved.autoApprove
 
+        replyDeleted = false
         engine.runTurn(
             sessionId: sessionId,
             userText: text,
@@ -413,7 +414,7 @@ final class TelegramBridge: ObservableObject {
         isProcessing = true
         defer { isProcessing = false }
         await awaitEngineIdle()
-        guard unsentSessions.remove(sessionId) == nil,
+        guard !replyDeleted,
               appState.chatSessions.contains(where: { $0.id == sessionId }) else { return nil }
         return lastAssistantText(sessionId: sessionId)
     }

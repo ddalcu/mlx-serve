@@ -85,14 +85,14 @@ final class ChatDeletionUndoTests: XCTestCase {
         XCTAssertEqual(app.activeChatId, ids[1])
     }
 
-    func testUndoReopensTheChatPickedAfterTheFirstDelete() {
+    func testUndoReturnsToTheChatOpenAtTheFirstDelete() {
         let ids = chats("a", "b", "c")
         app.activeChatId = ids[1]
         app.deleteSession(ids[1])
         app.activeChatId = ids[2]
         app.deleteSession(ids[2])
         app.undoDeleteChats()
-        XCTAssertEqual(app.activeChatId, ids[2])
+        XCTAssertEqual(app.activeChatId, ids[1])
     }
 
     func testAChatStartedBeforeUndoDoesNotReorderTheOthers() {

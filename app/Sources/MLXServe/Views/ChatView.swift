@@ -580,7 +580,7 @@ struct ChatView: View {
                 // branch can only fire once, because it sets `activeChatId`.
                 Color.clear
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .onAppear { appState.openFillerChat() }
+                    .onAppear { _ = appState.newChatSession() }
             }
         }
         .navigationTitle("")
@@ -2112,10 +2112,6 @@ struct ChatDetailView: View {
     @State private var pendingDocs: [PendingTextDoc] = []
     @State private var pendingVideos: [ChatVideo] = []
     @State private var pendingAudio: [ChatAudio] = []
-    private var composerHoldsInput: Bool {
-        composerHasMarkedText || !inputText.isEmpty || !pendingImages.isEmpty
-            || !pendingDocs.isEmpty || !pendingVideos.isEmpty || !pendingAudio.isEmpty
-    }
     @StateObject private var recorder = AudioRecorder()
     // Plain Bool (not @FocusState): the composer is an NSTextView wrapper, so
     // AppKit first-responder is the source of truth and GrowingTextEditor mirrors
@@ -3126,10 +3122,6 @@ struct ChatDetailView: View {
                 NSEvent.removeMonitor(monitor)
                 pasteMonitor = nil
             }
-            appState.composerHoldsInput = false
-        }
-        .onChange(of: composerHoldsInput, initial: true) { _, holds in
-            appState.composerHoldsInput = holds
         }
         // Pre-send nudge to enable Agent / MCP mode when the message looks like
         // it needs it. "Send Anyway" suppresses the suggestion for this chat.

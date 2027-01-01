@@ -136,8 +136,6 @@ class AppState: ObservableObject {
     private var deletionTimer: Task<Void, Never>?
     var undoWindow: Duration = .seconds(8)
     var attachmentRoot = AttachmentStore.root
-    /// The chat composer holds a draft or an attachment. It is view state, so the view reports it.
-    var composerHoldsInput = false
     /// Chats waiting on the delete confirmation. It lives out here rather than
     /// in the sidebar because the File menu's ⌘⌫ has to reach it too, and two
     /// confirmations for one decision is how they start disagreeing; the
@@ -1189,12 +1187,6 @@ class AppState: ObservableObject {
         return session.id
     }
 
-    /// The empty chat the window opens when no chat is open.
-    func openFillerChat() {
-        let id = newChatSession()
-        deletedChats?.openedFiller(id)
-    }
-
     /// Which existing thread a turn for `agentId` belongs in, or nil to start a
     /// fresh one. Every agent keeps its OWN conversation, so speaking to Chef
     /// continues Chef's thread instead of talking into whatever tab was open (and
@@ -1299,7 +1291,6 @@ class AppState: ObservableObject {
         chatEngine.stopIfOrphaned()
         if let active = activeChatId, ids.contains(active) {
             activeChatId = visibleChatSessions.first?.id
-            deletedChats?.standInId = activeChatId
         }
         // Remove deleted ids from the sidebar selection so UI state stays sane.
         sidebarSelection.subtract(ids)
@@ -1320,25 +1311,9 @@ class AppState: ObservableObject {
         guard let deleted = deletedChats else { return }
         deletionTimer?.cancel()
         deletedChats = nil
-        let unused = deleted.fillers.filter { isUnused($0, in: chatSessions + deleted.sessions) }
-        chatSessions = deleted.restored(into: chatSessions.filter { !unused.contains($0.id) },
-                                        without: unused, groups: sidebarGroups)
-        chatEngine.stopIfOrphaned()
-        sidebarSelection.subtract(unused)
-        if let active = deleted.activeId {
-            activeChatId = active
-        } else if let active = activeChatId, unused.contains(active) {
-            activeChatId = visibleChatSessions.first?.id
-        }
+        chatSessions = deleted.restored(into: chatSessions, groups: sidebarGroups)
+        if let active = deleted.activeId { activeChatId = active }
         saveChatHistory()
-    }
-
-    /// Nothing said in it, nothing attached to it, and nothing waiting in the composer over it.
-    private func isUnused(_ id: UUID, in sessions: [ChatSession]) -> Bool {
-        guard let chat = sessions.first(where: { $0.id == id }) else { return false }
-        return chat.messages.isEmpty && chat.attachedFolderPath == nil
-            && ChatSessionTitle.isPlaceholder(chat.title)
-            && !(id == activeChatId && composerHoldsInput)
     }
 
     /// Ends the offer: kill what those chats started, drop their indexes and folder

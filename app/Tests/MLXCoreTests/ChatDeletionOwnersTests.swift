@@ -2,8 +2,7 @@ import AppKit
 import XCTest
 @testable import MLXCore
 
-/// Undo against the other things that touch chats: the Telegram bridge's own engine, and
-/// the empty chat the window opens when the last one is deleted.
+/// Delete and Undo against the Telegram bridge, which runs its turns on its own engine.
 @MainActor
 final class ChatDeletionOwnersTests: XCTestCase {
 
@@ -89,12 +88,31 @@ final class ChatDeletionOwnersTests: XCTestCase {
         return UInt16(bigEndian: address.sin_port)
     }
 
-    private func wait(_ done: () -> Bool) async throws {
-        for _ in 0..<200 where !done() { try await Task.sleep(for: .milliseconds(50)) }
-        XCTAssertTrue(done(), "timed out")
+    /// From here on, every request to the silent server gets a whole reply.
+    private func answerRequests(_ reply: String) {
+        let server = listener
+        Thread.detachNewThread {
+            let response = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+                + "data: {\"choices\":[{\"delta\":{\"content\":\"\(reply)\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+            var buffer = [UInt8](repeating: 0, count: 65536)
+            while true {
+                let client = accept(server, nil, nil)
+                if client < 0 { return }
+                var on: Int32 = 1
+                setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
+                _ = read(client, &buffer, buffer.count)
+                _ = write(client, response, response.utf8.count)
+                shutdown(client, SHUT_WR)
+                while read(client, &buffer, buffer.count) > 0 {}
+                close(client)
+            }
+        }
     }
 
-    // MARK: - Telegram
+    private func wait(file: StaticString = #filePath, line: UInt = #line, _ done: () -> Bool) async throws {
+        for _ in 0..<200 where !done() { try await Task.sleep(for: .milliseconds(50)) }
+        XCTAssertTrue(done(), "timed out", file: file, line: line)
+    }
 
     /// A message from the phone whose answer is still being written.
     private func ask(_ text: String) async throws -> UUID {
@@ -130,6 +148,27 @@ final class ChatDeletionOwnersTests: XCTestCase {
         XCTAssertEqual(StubTelegram.sent, [])
     }
 
+    /// A bridge restart gives up the wait while the turn runs on.
+    func testAnAbandonedTurnsDeleteDoesNotSilenceTheNextReply() async throws {
+        let bridge = app.telegramBridge
+        func handle(_ text: String) -> Task<Void, Never> {
+            let update = TelegramUpdate(updateId: 1, chatId: 42, text: text, senderName: "x", attachment: nil)
+            return Task { await bridge.handle(update, token: "1:x") }
+        }
+        let waiting = handle("one")
+        try await wait { self.app.chatSessions.first?.messages.count == 2 }
+        let id = app.chatSessions[0].id
+        waiting.cancel()
+        try await wait { !bridge.isProcessing }
+        app.deleteSession(id)
+        app.undoDeleteChats()
+        answerRequests("answer")
+
+        _ = handle("two")
+        try await wait { StubTelegram.sent.contains("answer") }
+        XCTAssertEqual(app.chatSessions.map(\.id), [id])
+    }
+
     func testAPhoneMessageBeforeUndoKeepsBothConversations() async throws {
         let first = try await ask("one")
         app.deleteSession(first)
@@ -142,74 +181,5 @@ final class ChatDeletionOwnersTests: XCTestCase {
         let asked = Dictionary(uniqueKeysWithValues: app.chatSessions.map { ($0.id, $0.messages.first?.content) })
         XCTAssertEqual(asked, [first: "one", second: "two"])
         XCTAssertTrue(app.telegramBridge.isProcessing, "the new turn carries on")
-    }
-
-    // MARK: - The empty chat the window opens
-
-    private var titles: [String] { app.chatSessions.map(\.title) }
-
-    private func onlyChat() -> UUID {
-        let chat = ChatSession(title: "real")
-        app.chatSessions = [chat]
-        app.activeChatId = chat.id
-        return chat.id
-    }
-
-    func testUndoTakesBackTheEmptyChat() {
-        let id = onlyChat()
-        app.deleteSession(id)
-        app.openFillerChat()
-
-        app.undoDeleteChats()
-
-        XCTAssertEqual(titles, ["real"])
-        XCTAssertEqual(app.activeChatId, id)
-    }
-
-    func testDeletingTheEmptyChatTooStillReturnsToTheRealOne() {
-        let id = onlyChat()
-        app.deleteSession(id)
-        app.openFillerChat()
-        app.deleteSession(app.activeChatId!)
-        app.openFillerChat()
-
-        app.undoDeleteChats()
-
-        XCTAssertEqual(titles, ["real"])
-        XCTAssertEqual(app.activeChatId, id)
-    }
-
-    func testAnEmptyChatWithSomethingInItStays() {
-        let uses: [(String, (UUID) -> Void)] = [
-            ("a message", { self.app.appendMessage(to: $0, message: ChatMessage(role: .assistant, content: "hi")) }),
-            ("a draft or attachment", { _ in self.app.composerHoldsInput = true }),
-            ("an attached folder", { id in
-                let i = self.app.chatSessions.firstIndex { $0.id == id }!
-                self.app.chatSessions[i].attachedFolderPath = "/tmp"
-            }),
-        ]
-        for (what, use) in uses {
-            app.composerHoldsInput = false
-            let id = onlyChat()
-            app.deleteSession(id)
-            app.openFillerChat()
-            let filler = app.activeChatId!
-            use(filler)
-
-            app.undoDeleteChats()
-
-            XCTAssertEqual(app.chatSessions.map(\.id), [filler, id], what)
-            XCTAssertEqual(app.activeChatId, id, what)
-        }
-    }
-
-    func testAChatTheUserStartedStays() {
-        let id = onlyChat()
-        app.deleteSession(id)
-        let started = app.newChatSession()
-
-        app.undoDeleteChats()
-
-        XCTAssertEqual(app.chatSessions.map(\.id), [started, id])
     }
 }
