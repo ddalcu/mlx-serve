@@ -680,7 +680,7 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
         // from the last user turn onward, so this is the only moment it can be
         // captured — and a regeneration that silently threw away a better first
         // answer is the whole reason the pager exists.
-        let replaced = msgs[(lastUserIdx + 1)...].last { $0.role == .assistant && !$0.content.isEmpty }
+        let replaced = msgs[(lastUserIdx + 1)...].last { $0.role == .assistant && (!$0.content.isEmpty || !$0.revisions.isEmpty) }
         appState.truncateMessages(in: sessionId, keepingFirst: lastUserIdx)
         runTurn(sessionId: sessionId, userText: text, images: images, videos: videos, audio: audio,
                 config: config, approval: approval)

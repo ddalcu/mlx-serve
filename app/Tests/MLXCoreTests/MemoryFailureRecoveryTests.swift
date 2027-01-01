@@ -78,6 +78,20 @@ final class MemoryFailureRecoveryTests: XCTestCase {
         }
     }
 
+    func testATryThatSpendsItsTokensThinkingIsNotShownAsTheOldAnswer() async throws {
+        let thinkingOnly = FakeServer.Reply(status: "200 OK", body:
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"hmm\"}}]}\n\n"
+            + "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n")
+        let chat = try await chat([Self.answer("first"), thinkingOnly, Self.answer("second")], tools: false)
+        try await chat.send("go")
+        try await chat.regenerate()
+        XCTAssertEqual(chat.messages.last?.content, "")
+        XCTAssertNotNil(chat.messages.last?.truncationNotice)
+        XCTAssertEqual(chat.messages.last?.revisions.map(\.content), ["first"])
+        try await chat.regenerate()
+        XCTAssertEqual(chat.messages.last?.revisions.map(\.content), ["first", "second"])
+    }
+
     func testAFailedContinueAndItsRetriesKeepTheAnswer() async throws {
         let chat = try await chat([Self.answer("first"), Self.refusal, Self.refusal, Self.refusal,
                                    Self.answer("second")], tools: false)
@@ -152,6 +166,12 @@ final class MemoryFailureRecoveryTests: XCTestCase {
             let outcome = TaskScheduler.outcome(of: chat.messages)
             XCTAssertEqual(outcome.status, .failed)
             XCTAssertEqual(outcome.summary, chat.messages.last?.errorNotice?.message)
+
+            var run = TaskRun(taskId: UUID(), status: outcome.status)
+            run.summary = outcome.summary
+            let half = chat.messages.contains { $0.content == "half" }
+            XCTAssertEqual(TelegramBridge.taskResultBody(run, chat.messages),
+                           (half ? "half\n\n" : "") + (outcome.summary ?? ""))
         }
     }
 

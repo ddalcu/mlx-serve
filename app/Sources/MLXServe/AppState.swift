@@ -1441,8 +1441,9 @@ class AppState: ObservableObject {
         chatSessions[sIdx].messages[mIdx].revisions = result.revisions
         chatSessions[sIdx].messages[mIdx].activeRevision = result.index
         // A try that wrote no answer shows the one it was replacing, so that
-        // answer stays readable and the next try carries it on.
-        if msg.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+        // answer stays readable and the next try carries it on. One that ran out
+        // of tokens keeps its own thinking, which its notice describes.
+        if msg.truncationNotice == nil, msg.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
            msg.toolCalls == nil, msg.media == nil, result.revisions.indices.contains(result.index) {
             chatSessions[sIdx].messages[mIdx].content = result.revisions[result.index].content
             chatSessions[sIdx].messages[mIdx].reasoningContent = result.revisions[result.index].reasoningContent
