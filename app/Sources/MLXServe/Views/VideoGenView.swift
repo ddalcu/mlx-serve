@@ -159,7 +159,8 @@ struct VideoGenView: View {
             if server.status == .running { Task { await server.refreshModels() } }
         }
         .onChange(of: server.allModels.map(\.name)) { _, _ in
-            guard !tts.isRunning else { return }
+            // A stopped server lists nothing, which says nothing about what is on disk.
+            guard !tts.isRunning, !server.allModels.isEmpty else { return }
             speechPreset = Self.resolveSpeechPreset(models: server.allModels)
         }
         // ONE observation of the whole blob (the Music pane's mechanism):
