@@ -1066,22 +1066,29 @@ class DownloadManager: ObservableObject {
     func start(repoId: String, onFinish: @escaping @MainActor () -> Void) {
         lastRequest[repoId] = .repo
         activeTasks[repoId]?.cancel()
+        pausing.remove(repoId)
         let id = UUID()
-        latestStart[repoId] = id
+        latestTransfer[repoId] = id
         let task = Task { @MainActor [weak self] in
             await self?.download(repoId: repoId)
-            if let self, self.downloads[repoId]?.status == .completed { self.landedTasks.insert(repoId) }
-            self?.finalizeIfCancelled(repoId: repoId)
+            // A restart's task is in the slot by now; it owns the row, the cleanup and the rescan.
+            if let self, self.owns(repoId, id) {
+                if self.downloads[repoId]?.status == .completed { self.landedTasks.insert(repoId) }
+                self.finalizeIfCancelled(repoId: repoId)
+            }
             await self?.autoFillSocket(for: repoId)
             await self?.fetchCompanions(for: repoId)
-            // A restart's task is in the slot by now.
-            if self?.latestStart[repoId] == id { self?.activeTasks.removeValue(forKey: repoId) }
+            if let self, self.owns(repoId, id) { self.activeTasks.removeValue(forKey: repoId) }
             onFinish()
         }
         activeTasks[repoId] = task
     }
 
-    private var latestStart: [String: UUID] = [:]
+    /// The transfer that owns each key's row and active slot; one that was replaced and unwinds late
+    /// must not clear them or announce its completion.
+    private var latestTransfer: [String: UUID] = [:]
+
+    private func owns(_ key: String, _ id: UUID) -> Bool { latestTransfer[key] == id }
 
     /// What a repo's last transfer was started for, so Resume or Retry on its row asks for the same files: a
     /// GGUF repo's quant, an MLX shelf's variant, a bundle's component selection. The whole-repo request finds
@@ -1632,12 +1639,17 @@ class DownloadManager: ObservableObject {
     func startGguf(repoId: String, quant: GgufQuant, onFinish: @escaping @MainActor () -> Void) {
         lastRequest[repoId] = .gguf(quant)
         activeTasks[repoId]?.cancel()
+        pausing.remove(repoId)
+        let id = UUID()
+        latestTransfer[repoId] = id
         let task = Task { @MainActor [weak self] in
             guard let self else { return }
             await self.downloadGguf(repoId: repoId, files: quant.allFiles)
-            if self.downloads[repoId]?.status == .completed { self.landedTasks.insert(repoId) }
-            self.finalizeIfCancelledGguf(repoId: repoId, shards: quant.allFiles)
-            self.activeTasks.removeValue(forKey: repoId)
+            if self.owns(repoId, id) {
+                if self.downloads[repoId]?.status == .completed { self.landedTasks.insert(repoId) }
+                self.finalizeIfCancelledGguf(repoId: repoId, shards: quant.allFiles)
+                self.activeTasks.removeValue(forKey: repoId)
+            }
             onFinish()
         }
         activeTasks[repoId] = task
@@ -1656,13 +1668,18 @@ class DownloadManager: ObservableObject {
     func startMlxVariant(repoId: String, variant: MlxVariant, onFinish: @escaping @MainActor () -> Void) {
         lastRequest[repoId] = .mlxVariant(variant)
         activeTasks[repoId]?.cancel()
+        pausing.remove(repoId)
+        let id = UUID()
+        latestTransfer[repoId] = id
         let dest = MlxVariantScan.localRepoId(repoId: repoId, folder: variant.folder)
         let task = Task { @MainActor [weak self] in
             guard let self else { return }
             await self.download(repoId: repoId, selection: .mlxVariant(variant.folder), destRepoId: dest)
-            if self.downloads[repoId]?.status == .completed { self.landedTasks.insert(repoId) }
-            self.finalizeIfCancelledVariant(repoId: repoId, dest: dest)
-            self.activeTasks.removeValue(forKey: repoId)
+            if self.owns(repoId, id) {
+                if self.downloads[repoId]?.status == .completed { self.landedTasks.insert(repoId) }
+                self.finalizeIfCancelledVariant(repoId: repoId, dest: dest)
+                self.activeTasks.removeValue(forKey: repoId)
+            }
             onFinish()
         }
         activeTasks[repoId] = task

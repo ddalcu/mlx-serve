@@ -1161,6 +1161,129 @@ final class DownloadLandedNotificationTests: XCTestCase {
         XCTAssertEqual(notified, 1)
     }
 
+    private func throttleFiles(_ names: [String]) -> [(String, Data)] {
+        names.map { ($0, Data(repeating: 0x5A, count: 4 << 20)) }
+    }
+
+    private func variantFiles(_ folders: [String]) -> [(String, Data)] {
+        folders.flatMap { folder in
+            [("\(folder)/config.json", Data(#"{"model_type":"lfm2"}"#.utf8)),
+             ("\(folder)/model.safetensors", Data(repeating: 0x5A, count: 4 << 20))]
+        }
+    }
+
+    func testStartingASecondGgufQuantWhileTheCancelledOneUnwindsStillRescansOnce() async {
+        let repo = "acme/shelf"
+        let quantA = GgufQuant(filename: "a-Q4_K_M.gguf", label: "Q4_K_M")
+        let quantB = GgufQuant(filename: "b-Q8_0.gguf", label: "Q8_0")
+        let started = expectation(description: "A transfers")
+        HuggingFaceStubProtocol.serve(repo: repo, files: throttleFiles([quantA.filename, quantB.filename]),
+                                      throttle: true) { started.fulfill() }
+        let manager = DownloadManager(modelsRoot: tempRoot)
+        var notified = 0
+        manager.onModelsLanded = { notified += 1 }
+
+        let aDone = expectation(description: "A settled")
+        manager.startGguf(repoId: repo, quant: quantA) { aDone.fulfill() }
+        await fulfillment(of: [started], timeout: 10)
+
+        manager.cancel(repo)
+        let bDone = expectation(description: "B settled")
+        manager.startGguf(repoId: repo, quant: quantB) { bDone.fulfill() }
+        await fulfillment(of: [aDone], timeout: 10)
+        XCTAssertEqual(manager.downloads[repo]?.status, .downloading, "B must still be transferring after A exits")
+
+        await fulfillment(of: [bDone], timeout: 30)
+        XCTAssertEqual(manager.downloads[repo]?.status, .completed)
+        XCTAssertEqual(notified, 1, "B's landing is announced once")
+    }
+
+    func testASecondGgufQuantStartedWhileTheCancelledOneUnwindsStaysCancellable() async {
+        let repo = "acme/shelf"
+        let quantA = GgufQuant(filename: "a-Q4_K_M.gguf", label: "Q4_K_M")
+        let quantB = GgufQuant(filename: "b-Q8_0.gguf", label: "Q8_0")
+        let started = expectation(description: "A transfers")
+        HuggingFaceStubProtocol.serve(repo: repo, files: throttleFiles([quantA.filename, quantB.filename]),
+                                      throttle: true) { started.fulfill() }
+        let manager = DownloadManager(modelsRoot: tempRoot)
+        var notified = 0
+        manager.onModelsLanded = { notified += 1 }
+
+        let aDone = expectation(description: "A settled")
+        manager.startGguf(repoId: repo, quant: quantA) { aDone.fulfill() }
+        await fulfillment(of: [started], timeout: 10)
+
+        manager.cancel(repo)
+        let bDone = expectation(description: "B settled")
+        manager.startGguf(repoId: repo, quant: quantB) { bDone.fulfill() }
+        await fulfillment(of: [aDone], timeout: 10)
+        XCTAssertEqual(manager.downloads[repo]?.status, .downloading, "B must still be transferring after A exits")
+
+        manager.cancel(repo)
+        await fulfillment(of: [bDone], timeout: 30)
+        XCTAssertNil(manager.downloads[repo], "B was cancelled")
+        let dir = DownloadManager.newLayoutDir(rootDir: tempRoot, repoId: repo)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: (dir as NSString).appendingPathComponent(quantB.filename)))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: (dir as NSString).appendingPathComponent(quantB.filename + ".partial")))
+        XCTAssertEqual(notified, 0)
+    }
+
+    func testStartingASecondMlxVariantWhileTheCancelledOneUnwindsStillRescansOnce() async {
+        let repo = "acme/shelf"
+        let variantA = MlxVariant(folder: "4bit", label: "4-bit", sizeBytes: 4 << 20)
+        let variantB = MlxVariant(folder: "8bit", label: "8-bit", sizeBytes: 4 << 20)
+        let started = expectation(description: "A transfers")
+        HuggingFaceStubProtocol.serve(repo: repo, files: variantFiles(["4bit", "8bit"]),
+                                      throttle: true) { started.fulfill() }
+        let manager = DownloadManager(modelsRoot: tempRoot)
+        var notified = 0
+        manager.onModelsLanded = { notified += 1 }
+
+        let aDone = expectation(description: "A settled")
+        manager.startMlxVariant(repoId: repo, variant: variantA) { aDone.fulfill() }
+        await fulfillment(of: [started], timeout: 10)
+
+        manager.cancel(repo)
+        let bDone = expectation(description: "B settled")
+        manager.startMlxVariant(repoId: repo, variant: variantB) { bDone.fulfill() }
+        await fulfillment(of: [aDone], timeout: 10)
+        XCTAssertEqual(manager.downloads[repo]?.status, .downloading, "B must still be transferring after A exits")
+
+        await fulfillment(of: [bDone], timeout: 30)
+        XCTAssertEqual(manager.downloads[repo]?.status, .completed)
+        XCTAssertEqual(notified, 1, "B's landing is announced once")
+    }
+
+    func testASecondMlxVariantStartedWhileTheCancelledOneUnwindsStaysCancellable() async {
+        let repo = "acme/shelf"
+        let variantA = MlxVariant(folder: "4bit", label: "4-bit", sizeBytes: 4 << 20)
+        let variantB = MlxVariant(folder: "8bit", label: "8-bit", sizeBytes: 4 << 20)
+        let started = expectation(description: "A transfers")
+        HuggingFaceStubProtocol.serve(repo: repo, files: variantFiles(["4bit", "8bit"]),
+                                      throttle: true) { started.fulfill() }
+        let manager = DownloadManager(modelsRoot: tempRoot)
+        var notified = 0
+        manager.onModelsLanded = { notified += 1 }
+
+        let aDone = expectation(description: "A settled")
+        manager.startMlxVariant(repoId: repo, variant: variantA) { aDone.fulfill() }
+        await fulfillment(of: [started], timeout: 10)
+
+        manager.cancel(repo)
+        let bDone = expectation(description: "B settled")
+        manager.startMlxVariant(repoId: repo, variant: variantB) { bDone.fulfill() }
+        await fulfillment(of: [aDone], timeout: 10)
+        XCTAssertEqual(manager.downloads[repo]?.status, .downloading, "B must still be transferring after A exits")
+
+        manager.cancel(repo)
+        await fulfillment(of: [bDone], timeout: 30)
+        XCTAssertNil(manager.downloads[repo], "B was cancelled")
+        let destB = MlxVariantScan.localRepoId(repoId: repo, folder: variantB.folder)
+        let dir = DownloadManager.newLayoutDir(rootDir: tempRoot, repoId: destB)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: dir), "a cancelled variant leaves no folder")
+        XCTAssertEqual(notified, 0)
+    }
+
     func testPressingTheVoiceModelDownloadTwiceKeepsTheFirstTransfer() async {
         /// A failure must not open the modal alert.
         final class QuietDownloadManager: DownloadManager {
