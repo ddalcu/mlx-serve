@@ -2702,6 +2702,5 @@
 "Not loaded" = "불러오지 않음";
 "Model: %@" = "모델: %@";
 "%1$@ of %2$@" = "%2$@ 중 %1$@";
-"Reply ready" = "답변 완료";
 "Download models from" = "모델 다운로드 위치";
 "Config overrides" = "설정 재정의";

@@ -1,6 +1,5 @@
 import Foundation
 import Combine
-import SwiftUI
 
 /// The single source of truth for running a chat/agent turn. Both the text chat
 /// window and the hands-free voice controller submit turns through here, so the
@@ -587,26 +586,12 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
         publishTurnState()
     }
 
-    static func isOnScreen(_ sessionId: UUID, active: UUID?, page: ChatWorkspace) -> Bool {
-        page == .conversation && active == sessionId
-    }
-
-    /// What VoiceOver is told when a turn ends. Voice mode reads its own replies aloud, but not a failure.
-    static func turnAnnouncement(last: ChatMessage?, onScreen: Bool, voiceReads: Bool) -> String? {
-        guard onScreen, let last else { return nil }
-        if let notice = last.errorNotice { return "\(L10n.text(notice.headline)). \(L10n.text(notice.detail))" }
-        guard !voiceReads, last.role == .assistant else { return nil }
-        return last.isGiveUp ? last.content : L10n.text("Reply ready")
-    }
-
     /// End a turn from its own task's unwind. Token-gated: a superseded task
     /// presents a stale token and touches NOTHING (its successor owns the slot).
     @discardableResult
     private func endTurn(sessionId: UUID, token: UUID,
                          outcome: SidebarActivity.Outcome = .finished) -> Bool {
         guard ledger.end(session: sessionId, token: token) else { return false }
-        // Asked before the turn's end reaches the voice controller, which then goes back to listening.
-        let voiceReads = appState.voice.willRead(sessionId) || appState.chatVoice.willRead(sessionId)
         tasks[sessionId] = nil
         liveTokensBySession.removeValue(forKey: sessionId)
         endActivity(for: sessionId, outcome: outcome)
@@ -621,12 +606,6 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
         appState.finishRevisions(in: sessionId)
         appState.saveChatHistory()
         publishTurnState()
-        if let words = Self.turnAnnouncement(last: session(sessionId)?.messages.last,
-                                             onScreen: Self.isOnScreen(sessionId, active: appState.activeChatId,
-                                                                       page: appState.chatWorkspace),
-                                             voiceReads: voiceReads) {
-            AccessibilityNotification.Announcement(words).post()
-        }
         return true
     }
 
@@ -1419,7 +1398,7 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
                         try? await Task.sleep(nanoseconds: delay)
                         continue
                     }
-                    let errorMsg = ChatMessage.gaveUp("The model couldn't generate a response. Try rephrasing or starting a new chat.")
+                    let errorMsg = ChatMessage(role: .assistant, content: "The model couldn't generate a response. Try rephrasing or starting a new chat.")
                     appState.appendMessage(to: sessionId, message: errorMsg)
                     return
                 }
@@ -1689,7 +1668,7 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
             // (every tool call failed/blocked) rather than grinding to the cap.
             stuck.record(outputs: roundOutputs)
             if stuck.isStuck {
-                let msg = ChatMessage.gaveUp("Stopped: the last \(AgentEngine.StuckDetector.limit) tool-call rounds all failed without making progress (often an unrecognized tool name). Tell me how you'd like to proceed.")
+                let msg = ChatMessage(role: .assistant, content: "Stopped: the last \(AgentEngine.StuckDetector.limit) tool-call rounds all failed without making progress (often an unrecognized tool name). Tell me how you'd like to proceed.")
                 appState.appendMessage(to: sessionId, message: msg)
                 return
             }
@@ -1701,7 +1680,7 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
         }
 
         // Max iterations reached
-        let msg = ChatMessage.gaveUp("(Agent stopped after \(maxIterations) tool call rounds)")
+        let msg = ChatMessage(role: .assistant, content: "(Agent stopped after \(maxIterations) tool call rounds)")
         appState.appendMessage(to: sessionId, message: msg)
     }
 

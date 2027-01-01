@@ -55,9 +55,9 @@ final class VoiceOverLabelTests: XCTestCase {
     func testAStreamingReplyIsNotReReadWithEveryToken() {
         var reply = ChatMessage(role: .assistant, content: "Half a sen")
         reply.isStreaming = true
-        XCTAssertEqual(MessageBubble.spokenLabel(reply), "Assistant")
+        XCTAssertEqual(MessageBubble.spokenLabel(reply, voiceOver: true), "Assistant")
         reply.isStreaming = false
-        XCTAssertEqual(MessageBubble.spokenLabel(reply), "Assistant: Half a sen")
+        XCTAssertEqual(MessageBubble.spokenLabel(reply, voiceOver: true), "Assistant: Half a sen")
     }
 
     func testAGeneratedPictureIsNamedByItsPrompt() throws {
@@ -86,34 +86,14 @@ final class VoiceOverLabelTests: XCTestCase {
                        ?? read(slider, "accessibilityValue") as? String, "0:00 of 1:30")
     }
 
-    func testOnlyTheChatOnScreenIsAnnounced() {
-        let reply = ChatMessage(role: .assistant, content: "Done.")
-        XCTAssertEqual(ChatTurnEngine.turnAnnouncement(last: reply, onScreen: true, voiceReads: false), "Reply ready")
-        XCTAssertNil(ChatTurnEngine.turnAnnouncement(last: reply, onScreen: false, voiceReads: false))
-        XCTAssertNil(ChatTurnEngine.turnAnnouncement(last: reply, onScreen: true, voiceReads: true))
-        let id = UUID()
-        XCTAssertTrue(ChatTurnEngine.isOnScreen(id, active: id, page: .conversation))
-        XCTAssertFalse(ChatTurnEngine.isOnScreen(id, active: UUID(), page: .conversation))
-        XCTAssertFalse(ChatTurnEngine.isOnScreen(id, active: id, page: .models(.discover)))
-    }
-
-    func testAFailureIsAnnouncedEvenWhileVoiceSpeaks() {
-        var failed = ChatMessage(role: .assistant, content: "")
-        failed.errorNotice = ChatErrorNotice.from(URLError(.timedOut))
-        XCTAssertTrue(ChatTurnEngine.turnAnnouncement(last: failed, onScreen: true, voiceReads: true)?
-            .contains(failed.errorNotice!.headline) == true)
-    }
-
-    func testAGiveUpIsAnnouncedInItsOwnWords() {
-        let gaveUp = ChatMessage.gaveUp("(Agent stopped after 150 tool call rounds)")
-        XCTAssertEqual(ChatTurnEngine.turnAnnouncement(last: gaveUp, onScreen: true, voiceReads: false),
-                       "(Agent stopped after 150 tool call rounds)")
-        XCTAssertNil(ChatTurnEngine.turnAnnouncement(last: gaveUp, onScreen: true, voiceReads: true))
-    }
-
     func testAMessageIsSpokenWithoutItsMarkdown() {
         let reply = ChatMessage(role: .assistant, content: "## Done\n\nSee **this** [page](https://example.com).")
-        XCTAssertEqual(MessageBubble.spokenLabel(reply), "Assistant: Done\nSee this page.")
+        XCTAssertEqual(MessageBubble.spokenLabel(reply, voiceOver: true), "Assistant: Done\nSee this page.")
+    }
+
+    func testAMessageIsNotCleanedWhileVoiceOverIsOff() {
+        let reply = ChatMessage(role: .assistant, content: "**Done**")
+        XCTAssertEqual(MessageBubble.spokenLabel(reply, voiceOver: false), "Assistant: **Done**")
     }
 
     private func parameterRow(_ field: GenerationField, _ value: GenerationDefaults.Value) throws -> [NSObject] {

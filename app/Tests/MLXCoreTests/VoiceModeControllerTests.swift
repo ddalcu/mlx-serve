@@ -172,15 +172,6 @@ final class VoiceModeControllerTests: XCTestCase {
 
     // MARK: Tests
 
-    func testVoiceWillReadOnlyTheTurnItSubmitted() async {
-        let (c, rec, _, _, sid) = makeRunnable()
-        _ = await c.begin()
-        XCTAssertFalse(c.willRead(sid), "while listening, a typed turn is not read")
-        rec.onFinalTranscript?("hi")
-        XCTAssertTrue(c.willRead(sid))
-        XCTAssertFalse(c.willRead(UUID()), "another chat is not read")
-    }
-
     func testBeginOpensListeningAndStartsMic() async {
         let (c, rec, _) = make()
         let ok = await c.begin()
