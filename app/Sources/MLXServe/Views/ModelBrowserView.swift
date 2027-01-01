@@ -1169,7 +1169,9 @@ private struct MediaModelRow<Preset: MediaModelPreset>: View {
                     .fixedSize(horizontal: false, vertical: true)
 
                 if bundle.components.count > 1 {
-                    Text(L10n.format("Includes %lld models (e.g. a text encoder)", Int64(bundle.components.count)))
+                    Text(bundle.ownsParts
+                        ? L10n.text("Includes add-ons for timestamps and speaker names")
+                        : L10n.format("Includes %lld models (e.g. a text encoder)", Int64(bundle.components.count)))
                         .font(.app(.caption2))
                         .foregroundStyle(.tertiary)
                 }
@@ -1219,27 +1221,30 @@ private struct MediaModelRow<Preset: MediaModelPreset>: View {
                         .font(.app(.caption).weight(.medium))
                         .foregroundStyle(.green)
                 }
-                Button {
-                    confirmDelete = true
-                } label: {
-                    Image(systemName: "trash")
-                        .foregroundStyle(.red.opacity(0.7))
-                }
-                .buttonStyle(.plain)
-                .help("Delete model")
-                .alert("Delete Model", isPresented: $confirmDelete) {
-                    Button(role: .cancel) {} label: { Text("Cancel")
-                        .font(.app(.body)) }
-                    Button(role: .destructive) {
-                        downloads.deleteBundle(bundle)
-                        appState.refreshModels()
-                    } label: { Text("Delete")
-                        .font(.app(.body)) }
-                    .keyboardShortcut(.defaultAction)
-                } message: {
-                    Text(bundle.ownsParts
-                        ? L10n.format("Delete %@ and its add-ons? This will remove the downloaded files.", preset.name)
-                        : L10n.format("Delete %@? This will remove the downloaded files.", preset.name)).font(.app(.body))
+                let doomed = downloads.bundleDeletion(bundle, models: appState.localModels)
+                if !doomed.isEmpty {
+                    Button {
+                        confirmDelete = true
+                    } label: {
+                        Image(systemName: "trash")
+                            .foregroundStyle(.red.opacity(0.7))
+                    }
+                    .buttonStyle(.plain)
+                    .help("Delete model")
+                    .alert("Delete Model", isPresented: $confirmDelete) {
+                        Button(role: .cancel) {} label: { Text("Cancel")
+                            .font(.app(.body)) }
+                        Button(role: .destructive) {
+                            downloads.deleteBundle(bundle, models: appState.localModels)
+                            appState.refreshModels()
+                        } label: { Text("Delete")
+                            .font(.app(.body)) }
+                        .keyboardShortcut(.defaultAction)
+                    } message: {
+                        Text(doomed.count > 1
+                            ? L10n.format("Delete %@ and its add-ons? This will remove the downloaded files.", preset.name)
+                            : L10n.format("Delete %@? This will remove the downloaded files.", preset.name)).font(.app(.body))
+                    }
                 }
             }
         } else if let active, active.state.status == .downloading {
@@ -2373,7 +2378,7 @@ private struct LocalModelRow: View {
                         ProgressView().controlSize(.small)
                     }
                 } else if ModelRowActions.showsResume(model, downloads: downloads.downloads) {
-                    Button { downloads.resume(model) { appState.refreshModels() } } label: {
+                    Button { downloads.resume(model) { appState.registerDownloads() } } label: {
                         Image(systemName: "arrow.clockwise.circle")
                             .foregroundStyle(.tint)
                     }
@@ -2493,7 +2498,7 @@ private struct LocalModelRow: View {
                 Button { downloads.cancel(live.repoId) } label: { Text("Cancel Download")
                     .font(.app(.body)) }
             } else if ModelRowActions.showsResume(model, downloads: downloads.downloads) {
-                Button { downloads.resume(model) { appState.refreshModels() } } label: { Text("Resume Download")
+                Button { downloads.resume(model) { appState.registerDownloads() } } label: { Text("Resume Download")
                     .font(.app(.body)) }
                 Button(role: .destructive) { confirmDelete = true } label: { Text("Delete\u{2026}")
                     .font(.app(.body)) }
@@ -2565,7 +2570,7 @@ private struct ActiveDownloadRow: View {
                     }
                     TransferControls(paused: state.status == .paused,
                                      onPause: { downloads.pause(repoId) },
-                                     onResume: { downloads.retry(repoId: repoId) { appState.refreshModels() } },
+                                     onResume: { downloads.retry(repoId: repoId) { appState.registerDownloads() } },
                                      onCancel: {
                                          downloads.cancel(repoId)
                                          appState.refreshModels()
@@ -2574,7 +2579,7 @@ private struct ActiveDownloadRow: View {
                 .frame(width: 136, alignment: .trailing)
             } else if state.status == .failed {
                 Button {
-                    downloads.retry(repoId: repoId) { appState.refreshModels() }
+                    downloads.retry(repoId: repoId) { appState.registerDownloads() }
                 } label: { Text(L10n.text(downloads.hasPartialDownload(repoId) ? "Resume" : "Retry"))
                     .font(.app(.body)) }
                 .font(.app(.callout))

@@ -1082,7 +1082,13 @@ final class SpeechToTextRowTests: XCTestCase {
     private func install(_ repo: String) throws {
         try FileManager.default.createDirectory(atPath: dir(repo), withIntermediateDirectories: true)
         for (name, body) in files { try body.write(to: URL(fileURLWithPath: dir(repo) + "/" + name)) }
+        // The add-ons are not speech models to the library scan.
+        let addOns = [aligner: #"{"model_type":"qwen3_asr","thinker_config":{"model_type":"qwen3_forced_aligner"}}"#,
+                      diarizer: #"{"model_type":"nemotron_diarization"}"#]
+        try addOns[repo]?.write(toFile: dir(repo) + "/config.json", atomically: true, encoding: .utf8)
     }
+
+    private func installed() -> [LocalModel] { DownloadManager.mlxServeModels(inRoots: [root]) }
 
     private func listings(of repo: String) -> Int {
         HuggingFaceStubProtocol.requests.filter { $0.path.hasPrefix("/api/models/\(repo)/") }.count
@@ -1197,7 +1203,9 @@ final class SpeechToTextRowTests: XCTestCase {
     func testDeletingTheRowRemovesEveryPart() throws {
         for repo in [asr, aligner, diarizer] { try install(repo) }
 
-        DownloadManager(modelsRoot: root).deleteBundle(bundle)
+        let manager = DownloadManager(modelsRoot: root)
+        XCTAssertEqual(manager.bundleDeletion(bundle, models: installed()), [asr, aligner, diarizer])
+        manager.deleteBundle(bundle, models: installed())
 
         XCTAssertFalse(exists(asr))
         XCTAssertFalse(exists(aligner))
@@ -1211,10 +1219,114 @@ final class SpeechToTextRowTests: XCTestCase {
             MediaComponent(repo: $0, selection: .chatDefault, readyMarkers: ["config.json"])
         }, sizeEstimateGB: 0)
 
-        DownloadManager(modelsRoot: root).deleteBundle(other)
+        DownloadManager(modelsRoot: root).deleteBundle(other, models: installed())
 
         XCTAssertFalse(exists("acme/model"))
         XCTAssertTrue(exists("acme/encoder"))
+    }
+
+    func testDeletingTheRowKeepsTheAddOnsAnotherSpeechModelNeeds() throws {
+        for repo in [asr, aligner, diarizer, "acme/big-asr"] { try install(repo) }
+        let manager = DownloadManager(modelsRoot: root)
+
+        XCTAssertEqual(manager.bundleDeletion(bundle, models: installed()), [asr])
+        manager.deleteBundle(bundle, models: installed())
+
+        XCTAssertFalse(exists(asr))
+        XCTAssertTrue(exists(aligner))
+        XCTAssertTrue(exists(diarizer))
+    }
+
+    /// The model sits in a scan folder: nothing of the row is the app's to remove.
+    func testTheRowDeletesNothingWhenItsModelIsNotInAnOwnedFolder() throws {
+        for repo in [aligner, diarizer] { try install(repo) }
+        let manager = DownloadManager(modelsRoot: root)
+
+        XCTAssertEqual(manager.bundleDeletion(bundle, models: installed()), [])
+        manager.deleteBundle(bundle, models: installed())
+
+        XCTAssertTrue(exists(aligner))
+        XCTAssertTrue(exists(diarizer))
+    }
+
+    func testTheRowWaitsForAPartAlreadyArriving() async throws {
+        try install(asr)
+        serve([aligner, diarizer], throttle: true)
+        let manager = DownloadManager(modelsRoot: root)
+        let own = expectation(description: "aligner")
+        manager.start(repoId: aligner) { own.fulfill() }
+        let row = expectation(description: "bundle")
+
+        manager.startBundle(bundle) { row.fulfill() }
+        await fulfillment(of: [own, row], timeout: 60)
+
+        // Its own download and drafter lookup; a third listing is the row writing it too.
+        XCTAssertEqual(listings(of: aligner), 2)
+        XCTAssertEqual(manager.downloads[diarizer]?.status, .completed)
+    }
+
+    func testCancelStopsTheRowWhileItWaits() async throws {
+        try install(asr)
+        serve([aligner, diarizer], throttle: true)
+        let manager = DownloadManager(modelsRoot: root)
+        let own = expectation(description: "aligner")
+        manager.start(repoId: aligner) { own.fulfill() }
+        let row = expectation(description: "bundle")
+        manager.startBundle(bundle) { row.fulfill() }
+        try await waitForTransfer(of: aligner)
+
+        manager.cancelBundle(bundle)
+        await fulfillment(of: [own, row], timeout: 60)
+
+        XCTAssertFalse(exists(aligner))
+        XCTAssertFalse(exists(diarizer))
+    }
+
+    func testCancellingAWaitingBundleEndsItAndLeavesTheOtherTransferRunning() async throws {
+        serve(["acme/encoder"], throttle: true)
+        let other = MediaBundle(id: "test:other", displayName: "other", components: [
+            MediaComponent(repo: "acme/encoder", selection: .chatDefault, readyMarkers: ["config.json"])
+        ], sizeEstimateGB: 0)
+        let manager = DownloadManager(modelsRoot: root)
+        let own = expectation(description: "encoder")
+        manager.start(repoId: "acme/encoder") { own.fulfill() }
+        let row = expectation(description: "bundle")
+        manager.startBundle(other) { row.fulfill() }
+        try await waitForTransfer(of: "acme/encoder")
+
+        manager.cancelBundle(other)
+        await fulfillment(of: [row, own], timeout: 60, enforceOrder: true)
+
+        XCTAssertEqual(manager.downloads["acme/encoder"]?.status, .completed)
+    }
+
+    func testCancelStopsTheAddOnsAnotherSpeechModelIsFetching() async throws {
+        serve(["acme/big-asr", aligner, diarizer], throttle: true)
+        let manager = DownloadManager(modelsRoot: root)
+        let finished = expectation(description: "asr and add-ons")
+        manager.start(repoId: "acme/big-asr") { finished.fulfill() }
+        try await waitForTransfer(of: aligner)
+
+        manager.cancelBundle(bundle)
+        await fulfillment(of: [finished], timeout: 60)
+
+        XCTAssertFalse(exists(aligner))
+        XCTAssertFalse(exists(diarizer))
+        XCTAssertTrue(exists("acme/big-asr"))
+    }
+
+    /// Voice reads the model as ready as soon as it is on disk, so it is announced before its add-ons arrive.
+    func testTheSpeechModelIsAnnouncedBeforeItsAddOns() async throws {
+        serve([asr, aligner, diarizer])
+        let manager = DownloadManager(modelsRoot: root)
+        var alignerThere: [Bool] = []
+        manager.onDownloaded = { [unowned self] in alignerThere.append(exists(aligner)) }
+        let finished = expectation(description: "asr and add-ons")
+
+        manager.start(repoId: asr) { finished.fulfill() }
+        await fulfillment(of: [finished], timeout: 60)
+
+        XCTAssertEqual(alignerThere, [false, true, true])
     }
 
     func testTheMediaCountIncludesTheRow() {

@@ -688,6 +688,7 @@ class AppState: ObservableObject {
         self.defaultAgentId = UserDefaults.standard.string(forKey: "defaultAgentId")
             .flatMap(UUID.init(uuidString:))
         clusterWorker.reconcile(opts)
+        downloads.onDownloaded = { [weak self] in self?.registerDownloads() }
         server.objectWillChange
             .sink { [weak self] _ in self?.objectWillChange.send() }
             .store(in: &cancellables)
@@ -913,6 +914,12 @@ class AppState: ObservableObject {
         ensureServerForLan()
         try? await server.waitUntilRunning(timeout: 60)
         await server.refreshModels()
+    }
+
+    /// List what just landed and have the running server register it.
+    func registerDownloads() {
+        refreshModels()
+        server.rescanModels()
     }
 
     /// Rescan the model library without blocking the caller: the walk reads every

@@ -13,6 +13,8 @@ class DownloadManager: ObservableObject {
             if !isProgressTick { readyCache.removeAll() }
         }
     }
+    /// Runs as each repo lands, ahead of any add-ons still to come.
+    var onDownloaded: (@MainActor () -> Void)?
     /// New files per checked pack, keyed by repo (`PackUpdateCheck`).
     @Published var packUpdates: [String: PackUpdate] = [:]
     /// Latest HF listing per checked repo (path -> size), read by the socket's gem catalog.
@@ -1017,6 +1019,7 @@ class DownloadManager: ObservableObject {
             downloads[repoId] = DownloadState(progress: 1.0, status: .completed, statusText: "Complete",
                                                fileIndex: neededFiles.count, fileCount: neededFiles.count)
             bundleFetches[repoId] = nil
+            onDownloaded?()
         } catch {
             // User-cancelled? Skip the .failed row + alert — `start()`'s
             // wrapper will drop the entry and remove partials.
@@ -1258,10 +1261,15 @@ class DownloadManager: ObservableObject {
               let dir = existingModelDir(for: repoId), Self.qwen3AsrThinker(dir) == "qwen3_asr" else { return }
         for repo in [Self.alignerRepo, Self.diarizerRepo] where existingModelDir(for: repo) == nil && !isSpokenFor(repo) {
             if Task.isCancelled { return }
+            companionOwners[repo] = repoId
             await download(repoId: repo, alertOnFailure: false)
             finalizeIfCancelled(repoId: repo)
+            companionOwners[repo] = nil
         }
     }
+
+    /// Add-on repo -> the repo whose task is fetching it.
+    private var companionOwners: [String: String] = [:]
 
     /// Another transfer has this repo: one writing it now, or a running bundle that will.
     private func isSpokenFor(_ repoId: String) -> Bool {
@@ -1494,6 +1502,10 @@ class DownloadManager: ObservableObject {
         let task = Task { @MainActor [weak self] in
             guard let self else { return }
             for comp in bundle.components {
+                // A second writer would share the running one's `.partial` files. Polled, so cancel still lands.
+                while self.downloads[comp.repo]?.status == .downloading, !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: 200_000_000)
+                }
                 if Task.isCancelled { break }
                 if self.componentReady(comp) { continue }
                 if self.bundleFetches[comp.repo] == nil {
@@ -1503,7 +1515,9 @@ class DownloadManager: ObservableObject {
                 if Task.isCancelled { break }
                 if self.downloads[comp.repo]?.status == .failed { break }
             }
-            if !self.endPaused(bundle.id, repos: bundle.components.map(\.repo)), Task.isCancelled {
+            // A part under its own task keeps its own status.
+            let fetched = bundle.components.map(\.repo).filter { self.activeTasks[$0] == nil }
+            if !self.endPaused(bundle.id, repos: fetched), Task.isCancelled {
                 self.discardUnfinished(bundle)
             }
             self.activeTasks.removeValue(forKey: bundle.id)
@@ -1514,9 +1528,11 @@ class DownloadManager: ObservableObject {
 
     /// Cancel a bundle download. A live task cleans up once it has stopped writing.
     func cancelBundle(_ bundle: MediaBundle) {
+        // Add-ons may be arriving under other tasks (tray, voice setup, another speech model).
+        if bundle.ownsParts {
+            bundle.components.forEach { activeTasks[companionOwners[$0.repo] ?? $0.repo]?.cancel() }
+        }
         if let task = activeTasks[bundle.id] { return task.cancel() }
-        // Parts only this row uses may be arriving under their own tasks (tray, voice setup).
-        if bundle.ownsParts { bundle.components.forEach { activeTasks[$0.repo]?.cancel() } }
         discardUnfinished(bundle)
     }
 
@@ -1535,10 +1551,24 @@ class DownloadManager: ObservableObject {
         }
     }
 
-    /// What a Media row's trash removes: its model, and the parts nothing else shares.
-    func deleteBundle(_ bundle: MediaBundle) {
-        let repos = bundle.ownsParts ? bundle.components.map(\.repo) : [bundle.primaryRepo]
-        repos.forEach { deleteModel(repoId: $0) }
+    /// The repos a Media row's trash removes: none unless its model is in a folder the app owns, and
+    /// the add-ons only when no other speech model in `models` uses them.
+    func bundleDeletion(_ bundle: MediaBundle, models: [LocalModel]) -> [String] {
+        func owned(_ comp: MediaComponent) -> Bool {
+            remembered("owned|" + comp.repo) { Self.componentReady(comp, roots: ownedRoots) }
+        }
+        guard let primary = bundle.components.first, owned(primary) else { return [] }
+        guard bundle.ownsParts else { return [primary.repo] }
+        let own = Set(ownedRoots.compactMap { Self.existingModelDir(rootDir: $0, repoId: primary.repo) }
+            .map { ($0 as NSString).standardizingPath })
+        let shared = models.contains { $0.modelType == "qwen3_asr" && !own.contains(($0.path as NSString).standardizingPath) }
+        if shared { return [primary.repo] }
+        return [primary.repo] + bundle.components.dropFirst().filter(owned).map(\.repo)
+    }
+
+    /// What a Media row's trash removes.
+    func deleteBundle(_ bundle: MediaBundle, models: [LocalModel]) {
+        bundleDeletion(bundle, models: models).forEach { deleteModel(repoId: $0) }
     }
 
     /// True when every component of the bundle is present + complete on disk.

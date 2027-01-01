@@ -73,7 +73,8 @@ struct MediaBundle: Identifiable, Equatable {
     /// Primary model first, then dependencies.
     let components: [MediaComponent]
     let sizeEstimateGB: Double
-    /// The add-ons serve this bundle alone, so its row cancels and deletes them with it.
+    /// The dependencies are add-ons, so the row's cancel and trash reach them; another model
+    /// of the primary's kind may still use them.
     var ownsParts = false
 
     var primaryRepo: String { components.first!.repo }
