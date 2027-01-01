@@ -504,7 +504,8 @@ struct MusicGenView: View {
                             .font(.app(.caption))
                     }
                     .buttonStyle(.bordered)
-                    if let error = downloads.downloads[model.repo]?.error {
+                    // A pack that is not there yet reports its own failure in the download bar.
+                    if downloads.bundleReady(model.bundle), let error = downloads.downloads[model.repo]?.error {
                         DownloadFailureNote(repoId: model.repo, error: error)
                     }
                 case .downloading:
