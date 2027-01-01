@@ -257,11 +257,22 @@ extension AudioGenSettings {
     var resolvedModel: AudioModelPreset { resolvedModel(models: []) }
 
     /// What to speak with: the pick, or with none made and the default not on disk, a pack that is.
-    func resolvedModel(models: [ModelInfo], isDownloaded: (AudioModelPreset) -> Bool) -> AudioModelPreset {
+    @MainActor
+    func resolvedModel(models: [ModelInfo], roots: [String] = ModelRoots.readRoots(),
+                       isDownloaded: (AudioModelPreset) -> Bool) -> AudioModelPreset {
         let preset = resolvedModel(models: models)
-        guard modelId.isEmpty, !isDownloaded(preset) else { return preset }
+        guard modelId.isEmpty else { return preset }
+        let canClone: (AudioModelPreset) -> Bool = { candidate in
+            candidate.backend != .qwen3 || VoicePack.read(candidate.repo, roots: roots)?.canClone != false
+        }
+        let presetDownloaded = isDownloaded(preset)
+        let presetCanClone = !presetDownloaded || canClone(preset)
+        if presetDownloaded && presetCanClone { return preset }
         return (AudioModelPreset.allIncludingVoiceOnly + CustomMediaModels.audioPresets(from: models))
-            .first(where: isDownloaded) ?? preset
+            .first { candidate in
+                candidate.id != preset.id && isDownloaded(candidate)
+                    && canClone(candidate)
+            } ?? (presetCanClone ? preset : .kokoro82M)
     }
 
     func resolvedModel(models: [ModelInfo]) -> AudioModelPreset {
