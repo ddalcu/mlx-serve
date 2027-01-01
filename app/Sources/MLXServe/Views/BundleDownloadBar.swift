@@ -21,7 +21,7 @@ struct BundleDownloadBar: View {
             EmptyView()
         } else if let active = downloads.activeBundleComponent(bundle) {
             if active.state.status == .failed {
-                failedRow(active.state)
+                failedRow(repo: active.repo, state: active.state)
             } else {
                 downloadingRow(active)
             }
@@ -76,10 +76,9 @@ struct BundleDownloadBar: View {
         }
     }
 
-    private func failedRow(_ state: DownloadManager.DownloadState) -> some View {
+    private func failedRow(repo: String, state: DownloadManager.DownloadState) -> some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text(state.error ?? "Download failed")
-                .font(.app(.caption2)).foregroundStyle(.red).lineLimit(2)
+            DownloadFailureNote(repoId: repo, error: state.error ?? L10n.text("Download failed"))
             Button {
                 downloads.startBundle(bundle) { appState.refreshModels() }
             } label: { Text("Retry")

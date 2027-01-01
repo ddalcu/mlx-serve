@@ -1468,7 +1468,7 @@ private struct SortableHeader: View {
 
 // MARK: - Model Row
 
-private struct ModelBrowserRow: View {
+struct ModelBrowserRow: View {
     let model: HFModel
     let fitness: RAMFitness
     let tier: ModelBrowserMetrics.Tier
@@ -1653,7 +1653,10 @@ private struct ModelBrowserRow: View {
             if case .downloading(let progress) = action {
                 downloadingCell(progress: progress)
             } else {
-                MlxVariantMenu(repoId: model.id, variants: model.mlxVariants, state: state)
+                VStack(alignment: .trailing, spacing: 2) {
+                    MlxVariantMenu(repoId: model.id, variants: model.mlxVariants, state: state)
+                    failureNote
+                }
             }
         }
         // A GGUF repo is a FOLDER OF QUANTS, not a model, so it never reaches a
@@ -1665,7 +1668,10 @@ private struct ModelBrowserRow: View {
             if case .downloading(let progress) = action {
                 downloadingCell(progress: progress)
             } else {
-                GgufQuantMenu(repoId: model.id, state: state)
+                VStack(alignment: .trailing, spacing: 2) {
+                    GgufQuantMenu(repoId: model.id, state: state)
+                    failureNote
+                }
             }
         } else {
             switch action {
@@ -1709,9 +1715,7 @@ private struct ModelBrowserRow: View {
                         .font(.app(.body)) }
                     .font(.app(.callout))
                     .controlSize(.small)
-                    if let error = state?.error {
-                        DownloadFailureNote(repoId: model.id, error: error)
-                    }
+                    failureNote
                 }
 
             case .notDownloaded(let resumable):
@@ -1722,6 +1726,13 @@ private struct ModelBrowserRow: View {
                 .font(.app(.callout))
                 .controlSize(.small)
             }
+        }
+    }
+
+    @ViewBuilder
+    private var failureNote: some View {
+        if let error = state?.error {
+            DownloadFailureNote(repoId: model.id, error: error)
         }
     }
 
@@ -2558,28 +2569,6 @@ private struct ActiveDownloadRow: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
-    }
-}
-
-/// A failed transfer's whole reason, selectable, with a way to put the row away.
-private struct DownloadFailureNote: View {
-    let repoId: String
-    let error: String
-    @EnvironmentObject var downloads: DownloadManager
-
-    var body: some View {
-        HStack(alignment: .top, spacing: 4) {
-            Text(error)
-                .font(.app(.caption2))
-                .foregroundStyle(.red)
-                .textSelection(.enabled)
-                .fixedSize(horizontal: false, vertical: true)
-            Button { downloads.dismissFailure(repoId) } label: {
-                Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
-            }
-            .buttonStyle(.plain)
-            .help("Dismiss")
-        }
     }
 }
 

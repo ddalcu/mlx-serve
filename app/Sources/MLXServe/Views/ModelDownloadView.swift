@@ -87,10 +87,7 @@ struct ModelDownloadRow: View {
                     .truncationMode(.middle)
             }
             if let state, state.status == .failed, let error = state.error {
-                Text(error)
-                    .font(.app(.caption2))
-                    .foregroundStyle(.red)
-                    .lineLimit(2)
+                DownloadFailureNote(repoId: option.repoId, error: error)
             }
         }
         .padding(.vertical, 3)

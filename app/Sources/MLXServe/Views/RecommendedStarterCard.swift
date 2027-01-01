@@ -83,10 +83,7 @@ struct RecommendedStarterCard: View {
                 }
                 .buttonStyle(.borderedProminent)
                 if let error = state?.error, state?.status == .failed {
-                    Text(error)
-                        .font(.app(.caption2))
-                        .foregroundStyle(.red)
-                        .lineLimit(2)
+                    DownloadFailureNote(repoId: pick.repoId, error: error)
                 }
             }
         }
