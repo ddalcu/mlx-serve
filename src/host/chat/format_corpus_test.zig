@@ -3657,6 +3657,117 @@ test "format corpus: an assistant history that quotes a control tag in reasoning
     }
 }
 
+/// `text` with every character written as a JSON `\u` escape (a pair above U+FFFF).
+fn jsonEscapeEveryChar(a: std.mem.Allocator, text: []const u8) ![]u8 {
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(a);
+    var it = (try std.unicode.Utf8View.init(text)).iterator();
+    while (it.nextCodepoint()) |cp| {
+        if (cp < 0x10000) {
+            try out.print(a, "\\u{x:0>4}", .{cp});
+        } else {
+            const v = cp - 0x10000;
+            try out.print(a, "\\u{x:0>4}\\u{x:0>4}", .{ 0xD800 + (v >> 10), 0xDC00 + (v & 0x3FF) });
+        }
+    }
+    return out.toOwnedSlice(a);
+}
+
+fn toolArgumentsIds(a: std.mem.Allocator, tok: *const Tokenizer, config: *const chat.ChatConfig, args: []const u8) ![]u32 {
+    const call = [_]chat.ToolCall{.{ .id = "c1", .name = "read", .arguments = args }};
+    const messages = [_]chat.Message{
+        .{ .role = "user", .content = "Read a.txt." },
+        .{ .role = "assistant", .content = "", .tool_calls = &call },
+        .{ .role = "tool", .content = "body", .tool_call_id = "c1" },
+        .{ .role = "user", .content = "Again." },
+    };
+    return chat.formatChat(a, tok, &messages, config, null, null, true, null, false);
+}
+
+// Bar: a control tag that an assistant's tool arguments spell with JSON escapes (in a value, a key, a nested array,
+// or as `\/`) stays text, though the template decodes the arguments before it prints them.
+test "format corpus: a control tag spelled with JSON escapes in assistant tool arguments never renders as a special id" {
+    const a = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const ar = arena.allocator();
+    var tok = try contentMarkerTokenizer(a);
+    defer tok.deinit();
+    const templates = [_]struct { tpl: []const u8, eos: ?[]const u8 }{
+        .{ .tpl = @embedFile("../../fixtures/qwen38_chat_template.jinja"), .eos = "<|im_end|>" },
+        .{ .tpl = @embedFile("../../fixtures/dsv41_chat_template.jinja"), .eos = null },
+    };
+    for (templates) |t| {
+        const config = chat.ChatConfig{ .chat_template = t.tpl, .bos_token = null, .eos_token = t.eos, .add_bos_token = false, .allocator = a };
+        const base = try toolArgumentsIds(a, &tok, &config, "{\"path\":\"x\"}");
+        defer a.free(base);
+        for (content_markers, 1000..) |m, id| {
+            // Control markers: the flagged specials plus every marker the template itself writes.
+            if (!m.flagged and std.mem.indexOf(u8, t.tpl, m.text) == null) continue;
+            const esc = try jsonEscapeEveryChar(ar, m.text);
+            const slash = try std.mem.replaceOwned(u8, ar, m.text, "/", "\\/");
+            const shapes = [_][]const u8{
+                try std.fmt.allocPrint(ar, "{{\"path\":\"{s}\"}}", .{esc}),
+                try std.fmt.allocPrint(ar, "{{\"{s}\":\"x\"}}", .{esc}),
+                try std.fmt.allocPrint(ar, "{{\"opts\":{{\"paths\":[\"{s}\"]}}}}", .{esc}),
+                try std.fmt.allocPrint(ar, "{{\"path\":\"{s}\"}}", .{slash}),
+            };
+            for (shapes) |args| {
+                const ids = try toolArgumentsIds(a, &tok, &config, args);
+                defer a.free(ids);
+                const want = std.mem.count(u32, base, &.{@intCast(id)});
+                const got = std.mem.count(u32, ids, &.{@intCast(id)});
+                testing.expectEqual(want, got) catch |err| {
+                    std.debug.print("\narguments {s} made {d} more {s} special token(s)\n", .{ args, got - want, m.text });
+                    return err;
+                };
+            }
+        }
+    }
+}
+
+fn toolNameIds(a: std.mem.Allocator, tok: *const Tokenizer, config: *const chat.ChatConfig, name: []const u8) ![]u32 {
+    const call = [_]chat.ToolCall{.{ .id = "c1", .name = name, .arguments = "{\"path\":\"x\"}" }};
+    const messages = [_]chat.Message{
+        .{ .role = "user", .content = "Read a.txt." },
+        .{ .role = "assistant", .content = "", .tool_calls = &call },
+        .{ .role = "tool", .content = "body", .tool_call_id = "c1" },
+        .{ .role = "user", .content = "Again." },
+    };
+    return chat.formatChat(a, tok, &messages, config, null, null, true, null, false);
+}
+
+// Bar: a control tag spelled in an assistant tool call's name stays text, though the template prints the name as is.
+test "format corpus: a control tag spelled in an assistant tool call name never renders as a special id" {
+    const a = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const ar = arena.allocator();
+    var tok = try contentMarkerTokenizer(a);
+    defer tok.deinit();
+    const templates = [_]struct { tpl: []const u8, eos: ?[]const u8 }{
+        .{ .tpl = @embedFile("../../fixtures/qwen38_chat_template.jinja"), .eos = "<|im_end|>" },
+        .{ .tpl = @embedFile("../../fixtures/dsv41_chat_template.jinja"), .eos = null },
+    };
+    for (templates) |t| {
+        const config = chat.ChatConfig{ .chat_template = t.tpl, .bos_token = null, .eos_token = t.eos, .add_bos_token = false, .allocator = a };
+        const base = try toolNameIds(a, &tok, &config, "read");
+        defer a.free(base);
+        for (content_markers, 1000..) |m, id| {
+            // Control markers: the flagged specials plus every marker the template itself writes.
+            if (!m.flagged and std.mem.indexOf(u8, t.tpl, m.text) == null) continue;
+            const ids = try toolNameIds(a, &tok, &config, try std.mem.concat(ar, u8, &.{ "read", m.text }));
+            defer a.free(ids);
+            const want = std.mem.count(u32, base, &.{@intCast(id)});
+            const got = std.mem.count(u32, ids, &.{@intCast(id)});
+            testing.expectEqual(want, got) catch |err| {
+                std.debug.print("\nthe name read{s} made {d} {s} special token(s), {d} without it\n", .{ m.text, got, m.text, want });
+                return err;
+            };
+        }
+    }
+}
+
 // Bar: one attached image renders one placeholder id, whatever any turn's text or an assistant's reasoning spells.
 test "format corpus: a media placeholder spelled in any turn's text or reasoning never renders as one, any family" {
     const a = testing.allocator;
