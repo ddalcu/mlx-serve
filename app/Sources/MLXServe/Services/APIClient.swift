@@ -890,6 +890,9 @@ class APIClient {
         try await Self.consumeChatLines(bytes.sseLines, streamStart: streamStart, continuation: continuation)
     }
 
+    /// How a mid-stream server error reads inside the reply.
+    nonisolated static func serverErrorText(_ message: String) -> String { "[Server Error: \(message)]" }
+
     static func consumeChatLines<Lines: AsyncSequence>(
         _ lines: Lines,
         streamStart: Date = Date(),
@@ -924,7 +927,7 @@ class APIClient {
             // Check for server-side error events
             if let error = chunk["error"] as? [String: Any],
                let message = error["message"] as? String {
-                continuation.yield(.content("\n\n[Server Error: \(message)]"))
+                continuation.yield(.content("\n\n" + Self.serverErrorText(message)))
                 continuation.yield(.serverError(message))
                 continuation.yield(.done)
                 continuation.finish()

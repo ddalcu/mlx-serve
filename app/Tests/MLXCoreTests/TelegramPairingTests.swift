@@ -79,11 +79,17 @@ final class TelegramPairingTests: XCTestCase {
         var card = ChatMessage(role: .assistant, content: "")
         card.errorNotice = ChatErrorNotice(kind: .generic, message: "HTTP 500: boom")
         let gaveUp = ChatMessage(role: .assistant, content: ChatTurnEngine.roundLimitText)
+        var errored = ChatMessage(role: .assistant, content: "half an answer\n\n[Server Error: GPU gave up]")
+        errored.serverError = "GPU gave up"
+        var errorOnly = ChatMessage(role: .assistant, content: "\n\n[Server Error: GPU gave up]")
+        errorOnly.serverError = "GPU gave up"
         var toolResult = ChatMessage(role: .system, content: "file contents")
         toolResult.toolCallId = "call-1"
 
         for (transcript, extra) in [([goal, looped], "\n\nhalf an answer"),
                                     ([goal, partial, card], "\n\nhalf an answer"),
+                                    ([goal, errored], "\n\nhalf an answer"),
+                                    ([goal, errorOnly], ""),
                                     ([goal, partial, gaveUp], ""),
                                     ([goal, partial, toolResult], "")] {
             let task = ScheduledTask(title: "Digest", goal: "go", trigger: .dailyAt(hour: 9, minute: 0))

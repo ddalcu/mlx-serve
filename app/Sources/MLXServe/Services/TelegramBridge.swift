@@ -477,7 +477,12 @@ final class TelegramBridge: ObservableObject {
         var rows = transcript[...]
         if rows.last?.errorNotice != nil { rows = rows.dropLast() }
         guard let last = rows.last, last.role == .assistant, !last.isAgentSummary else { return reason }
-        let text = last.content.trimmingCharacters(in: .whitespacesAndNewlines)
+        var content = last.content
+        // The reason already says it.
+        if let wrapper = last.serverError.map(APIClient.serverErrorText), content.hasSuffix(wrapper) {
+            content.removeLast(wrapper.count)
+        }
+        let text = content.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, text != reason else { return reason }
         return [reason, text].compactMap { $0 }.joined(separator: "\n\n")
     }
