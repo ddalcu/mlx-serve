@@ -1019,7 +1019,9 @@ pub const MoeAmx = struct {
         return self.startDenseMxfp8(self.wqb_out_arr, WQB_MAX_ROWS, self.wqb_cols_alloc, m_rows, k_in, n_out, x_ptr, w_ptr, s_ptr, null);
     }
 
-    pub fn wqbSlice(self: *const MoeAmx, m_rows: usize, n_out: usize) !A {
+    pub fn wqbSlice(self: *MoeAmx, m_rows: usize, n_out: usize) !A {
+        // MLX has no dependency edge for the workers' writes to this buffer.
+        try self.waitTail();
         return sliceDenseOut(self.wqb_out_arr, self.wqb_cols_alloc, m_rows, n_out);
     }
 
@@ -1082,11 +1084,15 @@ test "dsv41 moe_amx: a failed BNNS tile fails only its own job" {
     const weights: [32 * 32]u8 = @splat(0x38);
     const scales: [32]u8 = @splat(127);
     try testing.expect(amx.startWqb(32, 32, 32, &data, &weights, &scales));
-    try testing.expectError(error.AmxMatMulFailed, amx.waitTail());
+    if (amx.wqbSlice(32, 32)) |unexpected| {
+        _ = mlx.mlx_array_free(unexpected);
+        return error.FailedProjectionExposed;
+    } else |err| try testing.expectEqual(error.AmxMatMulFailed, err);
     amx.bnns_matmul = real;
     try testing.expect(amx.startWqb(32, 32, 32, &data, &weights, &scales));
-    try amx.waitTail();
-    try testing.expectEqual(@as(u16, 0x4200), mlx.mlx_array_data_bfloat16(amx.wqb_out_arr).?[0]);
+    const out = try amx.wqbSlice(32, 32);
+    defer _ = mlx.mlx_array_free(out);
+    try testing.expectEqual(@as(u16, 0x4200), mlx.mlx_array_data_bfloat16(out).?[0]);
 }
 
 test "dsv41 moe_amx: NEON MXFP4 and MXFP8 row dequantization match scalar IEEE-754 reference" {

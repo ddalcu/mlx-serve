@@ -7334,6 +7334,7 @@ fn wideLayer(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const Span
             if (wqb_live) {
                 const wqb_n_out: usize = @intCast(mlx.getShape(ly.wq_b.w)[0]);
                 const qb1_amx = try sc.keep(try m.moe_amx.?.wqbSlice(amx_wqb_rows, wqb_n_out));
+                wqb_live = false;
                 const qb1 = if (amx_wqb_rows < h1_L_cur) blk: {
                     const qr_tail = try sc.slice(h1_lat.qr, 0, amx_wqb_rows, h1_L_cur);
                     const qb1_gpu = try prefill_int8.apply(&sc, m, &ly.wq_b, qr_tail);
@@ -7533,10 +7534,6 @@ fn wideLayer(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const Span
         try h1_ev.append(gpa, heads[tp_wob_group]);
         for (sp.topks[tp_wob_group..n_spans]) |tk| if (tk.ctx != null) try h1_ev.append(gpa, tk);
         for (sp.cands[tp_wob_group..n_spans]) |cd| if (cd.ctx != null) try h1_ev.append(gpa, cd);
-        if (wqb_live) {
-            try m.moe_amx.?.waitTail();
-            wqb_live = false;
-        }
         try asyncEvalAll(h1_ev.items);
         try evalAll(heads[0..tp_wob_group]);
         const capacity: usize = at.n_dies * ane_trunk_mod.HALF_DIE_ROWS;
