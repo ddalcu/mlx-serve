@@ -18,6 +18,45 @@ enum VoicePreflight {
         case nemotronMissing
     }
 
+    /// The chosen voice's pack is not on this Mac, so the Mac's own voice speaks.
+    struct MissingVoice: Equatable {
+        let name: String
+        /// At most one is set: the in-app download that brings the voice.
+        var bundle: MediaBundle? = nil
+        var repo: String? = nil
+    }
+
+    static func customTTSDownload(model: String) -> MissingVoice? {
+        if let preset = AudioModelPreset.allIncludingVoiceOnly.first(where: { $0.repo == model }) {
+            return MissingVoice(name: model, bundle: preset.bundle)
+        }
+        guard model == LFM3Voice.repo else { return nil }
+        return MissingVoice(name: model, repo: model)
+    }
+
+    static func customTTSReady(model: String, bundleReady: (MediaBundle) -> Bool,
+                               lfm3Ready: () -> Bool, folder: String?, isRegistered: Bool) -> Bool {
+        guard let download = customTTSDownload(model: model) else { return folder != nil || isRegistered }
+        // An unfinished folder resolves too, and the synthesizer would pick it over the server's model.
+        if let bundle = download.bundle { return bundleReady(bundle) || (folder == nil && isRegistered) }
+        return lfm3Ready()
+    }
+
+    static func missingVoice(_ voice: NeuralVoice?, cloneModel: AudioModelPreset,
+                             onDisk: (NeuralVoice) -> Bool) -> MissingVoice? {
+        guard let voice, !onDisk(voice) else { return nil }
+        switch voice {
+        case .kokoro: return MissingVoice(name: "Kokoro", bundle: AudioModelPreset.kokoro82M.bundle)
+        case .phonon: return MissingVoice(name: "Phonon", bundle: AudioModelPreset.phonon31M.bundle)
+        case .clone:
+            // A discovered pack is on disk already, so there is nothing of it to download.
+            let preset = AudioModelPreset.all.contains(cloneModel) ? cloneModel : .qwen3TTS06B8bit
+            return MissingVoice(name: preset.backend == .ming ? "Ming" : "Qwen3-TTS", bundle: preset.bundle)
+        case .lfm3: return MissingVoice(name: "LFM3", repo: LFM3Voice.repo)
+        case .customTTS(let config): return customTTSDownload(model: config.model) ?? MissingVoice(name: config.model)
+        }
+    }
+
     /// A chat model that hears the recording needs no transcription pack.
     static func asrReady(wantsWords: Bool, onDisk: Bool) -> Bool { !wantsWords || onDisk }
 

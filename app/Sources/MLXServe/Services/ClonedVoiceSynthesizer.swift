@@ -320,7 +320,7 @@ final class VoiceCloneTTS {
 
     private func resolvedCloneDir() -> String? {
         VoiceCloneMenuModel.resolvedCloneModel(models: server.allModels).flatMap { preset in
-            ServerManager.resolveModelDir(repo: preset.repo)
+            VoiceCloneMenuModel.packDir(preset)
                 ?? (server.hasLocalModel(preset.id) ? preset.repo : nil)
         }
     }
@@ -336,11 +336,14 @@ final class VoiceCloneTTS {
         // only the 1.7B variants used to resolve nothing and fall back silently to
         // the system voice.
         let dir: String? = switch sel {
-        case .phonon: ServerManager.resolveModelDir(repo: AudioModelPreset.phonon31M.repo)
-        case .kokoro: ServerManager.resolveModelDir(repo: AudioModelPreset.kokoro82M.repo)
+        case .phonon: VoiceCloneMenuModel.packDir(.phonon31M)
+        case .kokoro: VoiceCloneMenuModel.packDir(.kokoro82M)
         case .clone: resolvedCloneDir()
         case .customTTS(let config):
-            server.resolveModelDir(config.model) ?? (server.hasLocalModel(config.model) ? config.model : nil)
+            AudioModelPreset.allIncludingVoiceOnly.first(where: { $0.repo == config.model })
+                .flatMap { VoiceCloneMenuModel.packDir($0) }
+                ?? server.resolveModelDir(config.model)
+                ?? (server.hasLocalModel(config.model) ? config.model : nil)
         case .lfm3: LFM3Voice.modelPath(app: VoiceASR.app)
         }
         guard let dir else { return nil }

@@ -34,6 +34,7 @@ struct VoiceOrbView: View {
                     .onTapGesture { if controller.state == .speaking { controller.bargeIn() } }
                     .help(controller.state == .speaking ? "Tap to interrupt" : statusText)
                 caption
+                VoiceFallbackNotice().padding(.horizontal, 16)
                 // Tool approval (agent mode, auto-approve off). Inline next to
                 // the orb: there is no sheet to host it any more, and the
                 // window-level approval sheet belongs to typed chat turns.

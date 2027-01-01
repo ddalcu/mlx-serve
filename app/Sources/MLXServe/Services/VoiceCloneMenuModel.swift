@@ -15,8 +15,8 @@ struct VoicePack: Decodable {
     }
 
     @MainActor
-    static func read(_ id: String) -> VoicePack? {
-        guard let dir = ServerManager.resolveModelDir(repo: id),
+    static func read(_ id: String, roots: [String] = ModelRoots.readRoots()) -> VoicePack? {
+        guard let dir = ServerManager.resolveModelDir(repo: id, roots: roots),
               let data = try? Data(contentsOf: URL(fileURLWithPath: dir).appendingPathComponent("config.json")) else { return nil }
         return try? JSONDecoder().decode(Self.self, from: data)
     }
@@ -129,10 +129,21 @@ enum VoiceCloneMenuModel {
     /// surfaces can't disagree. Cache per panel appearance — these stat the
     /// disk, don't call them per render.
     @MainActor
-    private static func bundleOnDisk(_ preset: AudioModelPreset) -> Bool {
+    private static func bundleOnDisk(_ preset: AudioModelPreset, roots: [String] = ModelRoots.readRoots()) -> Bool {
         preset.bundle.components.allSatisfy {
-            DownloadManager.componentReady($0, roots: ModelRoots.readRoots())
+            DownloadManager.componentReady($0, roots: roots)
         }
+    }
+
+    /// The folder a voice pack is LOADED from: the complete copy `bundleOnDisk` calls ready, in the
+    /// first root that has one. `ServerManager.resolveModelDir` takes the first root holding the
+    /// repo, so a config-only folder there would shadow that copy and the load would be handed a
+    /// husk — the notice gone, the Mac's voice speaking anyway.
+    nonisolated static func packDir(_ preset: AudioModelPreset,
+                                    roots: [String] = ModelRoots.readRoots()) -> String? {
+        guard let comp = preset.bundle.components.first else { return nil }
+        return DownloadManager.readyComponentDir(comp, roots: roots)
+            ?? ServerManager.resolveModelDir(repo: preset.repo, roots: roots)
     }
 
     /// Which cloning model the voice path will ACTUALLY load: the Audio pane's
@@ -163,21 +174,23 @@ enum VoiceCloneMenuModel {
 
     /// The live-disk resolution (production seam).
     @MainActor
-    static func resolvedCloneModel(models: [ModelInfo] = []) -> AudioModelPreset? {
+    static func resolvedCloneModel(models: [ModelInfo] = [],
+                                   roots: [String] = ModelRoots.readRoots()) -> AudioModelPreset? {
         let configured = AudioGenSettings.load().resolvedModel(models: models)
         let customs = CustomMediaModels.audioPresets(from: models)
         return resolvedCloneModel(configured: configured, customs: customs) { preset in
-            guard bundleOnDisk(preset) || ServerManager.hasLocalModel(preset.id, in: models) else { return false }
+            guard bundleOnDisk(preset, roots: roots) || ServerManager.hasLocalModel(preset.id, in: models) else { return false }
             // Qwen3-TTS CustomVoice and VoiceDesign packs cannot use reference audio.
-            return preset.backend != .qwen3 || VoicePack.read(preset.repo)?.canClone != false
+            return preset.backend != .qwen3 || VoicePack.read(preset.repo, roots: roots)?.canClone != false
         }
     }
 
     /// Is a cloning backend ready? (Was "is the configured one on disk", which
     /// ignored every other downloaded variant.)
     @MainActor
-    static func ttsModelDownloaded(models: [ModelInfo] = []) -> Bool {
-        resolvedCloneModel(models: models) != nil
+    static func ttsModelDownloaded(models: [ModelInfo] = [],
+                                   roots: [String] = ModelRoots.readRoots()) -> Bool {
+        resolvedCloneModel(models: models, roots: roots) != nil
     }
 
     /// Is the Kokoro checkpoint ready?

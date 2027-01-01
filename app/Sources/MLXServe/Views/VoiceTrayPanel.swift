@@ -24,6 +24,7 @@ struct VoiceTrayPanel: View {
 
             if voice.isActive {
                 statusLine
+                VoiceFallbackNotice()
                 // Who am I talking to — and nothing else. The old row of chips
                 // (wake phrase / Agent / MCP / Think), the auto-approve toggle
                 // and the voice picker are all things an AGENT decides now, so
@@ -276,6 +277,76 @@ struct VoiceTrayPanel: View {
         case .speaking: return .green
         case .error:    return .red
         case .idle:     return .gray
+        }
+    }
+}
+
+/// Says when the Mac's own voice is standing in for one that is not downloaded. Its own view, so the disk
+/// checks do not re-run with the voice orb's level meter.
+struct VoiceFallbackNotice: View {
+    @EnvironmentObject var appState: AppState
+    @EnvironmentObject var downloads: DownloadManager
+
+    private var missing: VoicePreflight.MissingVoice? {
+        let models = appState.server.allModels
+        let cloneModel = AudioGenSettings.load().resolvedModel(models: models)
+        return VoicePreflight.missingVoice(
+            ActiveAgentVoice.currentNeuralVoice(options: appState.serverOptions), cloneModel: cloneModel) { voice in
+            switch voice {
+            case .kokoro: return downloads.bundleReady(AudioModelPreset.kokoro82M.bundle)
+            case .phonon: return downloads.bundleReady(AudioModelPreset.phonon31M.bundle)
+            case .clone: return Self.cloneReady(models: models)
+            case .lfm3: return LFM3Voice.modelPath(app: appState) != nil
+            case .customTTS(let config):
+                return VoicePreflight.customTTSReady(
+                    model: config.model,
+                    bundleReady: { downloads.bundleReady($0) },
+                    lfm3Ready: {
+                        // This exact pack: another LFM3 model cannot stand in for it here.
+                        downloads.isReady(config.model)
+                            || (appState.server.resolveModelDir(config.model) == nil && appState.server.hasLocalModel(config.model))
+                    },
+                    folder: appState.server.resolveModelDir(config.model),
+                    isRegistered: appState.server.hasLocalModel(config.model))
+            }
+        }
+    }
+
+    static func cloneReady(models: [ModelInfo], roots: [String] = ModelRoots.readRoots()) -> Bool {
+        VoiceCloneMenuModel.ttsModelDownloaded(models: models, roots: roots)
+    }
+
+    var body: some View {
+        if let missing {
+            VStack(spacing: 4) {
+                Text(L10n.format("%@ isn't downloaded, so the Mac's voice is speaking instead.", missing.name))
+                    .font(.app(.caption)).foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+                downloadControl(missing)
+            }
+            .frame(maxWidth: .infinity)
+        }
+    }
+
+    @ViewBuilder
+    private func downloadControl(_ missing: VoicePreflight.MissingVoice) -> some View {
+        let state = missing.bundle.flatMap { downloads.activeBundleComponent($0)?.state }
+            ?? missing.repo.flatMap { downloads.downloads[$0] }
+        if let state, state.status == .downloading {
+            ProgressView(value: state.progress).frame(maxWidth: 160)
+        } else if missing.bundle != nil || missing.repo != nil {
+            Button {
+                if let bundle = missing.bundle {
+                    downloads.startBundle(bundle) { appState.refreshModels() }
+                } else if let repo = missing.repo {
+                    downloads.start(repoId: repo) {
+                        appState.refreshModels()
+                        appState.server.rescanModels()
+                    }
+                }
+            } label: { Text(L10n.text("Download")).font(.app(.body)) }
+            .controlSize(.small)
         }
     }
 }
