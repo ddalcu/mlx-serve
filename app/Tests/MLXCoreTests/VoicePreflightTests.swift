@@ -80,15 +80,19 @@ final class VoicePreflightTests: XCTestCase {
         let presetMissing = VoicePreflight.missingVoice(presetVoice, cloneModel: .kokoro82M) { _ in false }
         XCTAssertEqual(presetMissing?.bundle, preset.bundle)
         XCTAssertFalse(VoicePreflight.customTTSReady(model: preset.repo, bundleReady: { _ in false },
-                                                     lfm3Ready: { true }, otherwiseReady: { true }))
+                                                     lfm3Ready: { true }, folder: "/models/unfinished", isRegistered: true))
         XCTAssertTrue(VoicePreflight.customTTSReady(model: preset.repo, bundleReady: { _ in true },
-                                                    lfm3Ready: { false }, otherwiseReady: { false }))
+                                                    lfm3Ready: { false }, folder: nil, isRegistered: false))
+
+        XCTAssertTrue(VoicePreflight.customTTSReady(model: preset.repo, bundleReady: { _ in false },
+                                                    lfm3Ready: { false }, folder: nil, isRegistered: true),
+                      "the server has it, so there is nothing to download")
 
         let lfm3Voice = NeuralVoice.customTTS(CustomVoice(model: LFM3Voice.repo))
         let lfm3Missing = VoicePreflight.missingVoice(lfm3Voice, cloneModel: .kokoro82M) { _ in false }
         XCTAssertEqual(lfm3Missing?.repo, LFM3Voice.repo)
         XCTAssertFalse(VoicePreflight.customTTSReady(model: LFM3Voice.repo, bundleReady: { _ in true },
-                                                     lfm3Ready: { false }, otherwiseReady: { true }))
+                                                     lfm3Ready: { false }, folder: nil, isRegistered: true))
 
         let other = "community/custom-tts"
         let otherVoice = NeuralVoice.customTTS(CustomVoice(model: other))
@@ -96,6 +100,6 @@ final class VoicePreflightTests: XCTestCase {
         XCTAssertNil(otherMissing?.bundle)
         XCTAssertNil(otherMissing?.repo)
         XCTAssertTrue(VoicePreflight.customTTSReady(model: other, bundleReady: { _ in false },
-                                                    lfm3Ready: { false }, otherwiseReady: { true }))
+                                                    lfm3Ready: { false }, folder: nil, isRegistered: true))
     }
 }

@@ -306,9 +306,8 @@ struct VoiceFallbackNotice: View {
                         downloads.isReady(config.model)
                             || (appState.server.resolveModelDir(config.model) == nil && appState.server.hasLocalModel(config.model))
                     },
-                    otherwiseReady: {
-                        appState.server.resolveModelDir(config.model) != nil || appState.server.hasLocalModel(config.model)
-                    })
+                    folder: appState.server.resolveModelDir(config.model),
+                    isRegistered: appState.server.hasLocalModel(config.model))
             }
         }
     }

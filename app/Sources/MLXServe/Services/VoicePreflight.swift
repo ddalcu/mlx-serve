@@ -35,9 +35,10 @@ enum VoicePreflight {
     }
 
     static func customTTSReady(model: String, bundleReady: (MediaBundle) -> Bool,
-                               lfm3Ready: () -> Bool, otherwiseReady: () -> Bool) -> Bool {
-        guard let download = customTTSDownload(model: model) else { return otherwiseReady() }
-        if let bundle = download.bundle { return bundleReady(bundle) }
+                               lfm3Ready: () -> Bool, folder: String?, isRegistered: Bool) -> Bool {
+        guard let download = customTTSDownload(model: model) else { return folder != nil || isRegistered }
+        // An unfinished folder resolves too, and the synthesizer would pick it over the server's model.
+        if let bundle = download.bundle { return bundleReady(bundle) || (folder == nil && isRegistered) }
         return lfm3Ready()
     }
 
