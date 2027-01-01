@@ -20,7 +20,6 @@ const ZH: Record<string, string> = {
   "Retrying: %@": "正在重试：%@",
   "AI Radio is running. Settings are locked until you stop it.": "AI 电台正在播放。停止前设置已锁定。",
   "Guidance (CFG)": "引导强度 (CFG)",
-  "Temperature": "温度",
   "Top-k": "Top-k",
   "Top-k must be a whole number.": "Top-k 必须是整数。",
   "Lowercase tags, comma-separated without spaces — e.g. \"pop,piano,female vocal,upbeat\".": "小写标签，以逗号分隔且不加空格 —— 例如 \"pop,piano,female vocal,upbeat\"。",
@@ -474,8 +473,6 @@ const ZH: Record<string, string> = {
   "Duration is outside the tool bounds.": "时长超出工具范围。",
   Dutch: "荷兰语",
   "Each reference must be at most 10 MB.": "每张参考图像不得超过 10 MB。",
-  "Each reference must be at most 40 megapixels.":
-    "每张参考图像不得超过 4000 万像素。",
   Edit: "编辑",
   "Edit & Resend": "编辑并重新发送",
   "Edit Reply": "编辑回复",
@@ -1201,8 +1198,6 @@ const ZH: Record<string, string> = {
   "Unsupported tool argument.": "不支持的工具参数。",
   "Unsupported video audio format.": "不支持此视频音频格式。",
   Use: "使用",
-  "Use PNG, JPEG or WebP images up to 10 MB each.":
-    "请使用 PNG、JPEG 或 WebP 图像，每张不超过 10 MB。",
   "Use as source": "用作源图像",
   "Use at most four images (source plus three references).":
     "最多使用四张图像（源图像加三张参考图像）。",

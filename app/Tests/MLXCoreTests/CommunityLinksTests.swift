@@ -76,13 +76,13 @@ final class CommunityLinksTests: XCTestCase {
     /// The whole point of a separate category: Updates is `selfUpdate`-gated,
     /// so App Store users would never see these.
     func testAboutIsVisibleEvenWhenSelfUpdateIsOff() {
-        let mas = SettingsCategory.visible(engine: nil, selfUpdate: false)
+        let mas = SettingsCategory.visible(selfUpdate: false)
         XCTAssertTrue(mas.contains(.about))
         XCTAssertFalse(mas.contains(.updates))
     }
 
     func testAboutRendersLast() {
-        let all = SettingsCategory.visible(engine: nil, selfUpdate: true)
+        let all = SettingsCategory.visible(selfUpdate: true)
         XCTAssertEqual(all.last, .about)
     }
 

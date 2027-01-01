@@ -41,7 +41,7 @@ grep -rohE '"[A-Za-z0-9_./-]+"' app/Tests | tr -d '"' | sort -u | comm -12 - "$t
 while IFS= read -r path; do
   got=$(printf '%s\n' "$path" | bash scripts/ci-changes.sh | grep '^swift=')
   case "$path" in
-    docs/*|website/*|*.md) continue ;;
+    docs/*|*.md) continue ;;
   esac
   if [ "$got" != "swift=true" ]; then echo "FAIL a Swift test names $path but a change to it skips the Swift job"; fail=1; fi
 done < "$named"

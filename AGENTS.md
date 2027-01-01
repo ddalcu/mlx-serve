@@ -15,13 +15,13 @@ Native Zig server running MLX-format LMs on Apple Silicon; OpenAI/Anthropic/Olla
 - `docs/gotchas/{tool-calling,server-http,engine-mlx,models-media,app}.md`: the story behind each rule. `docs/reference.md`: subsystem detail; read its section before deep work (a folder's `AGENTS.md` wins where they disagree). `docs/known-issues.md`: what is broken now.
 - `docs/recipes/`: add or extend a model, a media backend, a kernel, an engine, an API field. `docs/plugins.md`: the plugin guide. `docs/CUDA.md`: everything NVIDIA.
 - Skills: `/release` (checklist, CalVer, CHANGELOG), `/bench` (methodology and traps), `/plugin` (outside dylibs), `/verify` (which builds and tests a diff needs).
-- `containers/{agent-shell-mlxserve,guest-kernel}/` are the Agent Sandbox's guest image and kernel, two pinned artifacts that BUMP TOGETHER. `website/` is the GitHub Pages site (`tests/test_website_pages.sh`).
+- `containers/{agent-shell-mlxserve,guest-kernel}/` are the Agent Sandbox's guest image and kernel, two pinned artifacts that BUMP TOGETHER.
 - **Growth policy** (`scripts/lint.py`): every `AGENTS.md` / `CLAUDE.md` stays under 30k bytes, a rule under 360 characters, a folder's rules in its own file.
 - **A rule earns its line only for a real bug or strong gotcha someone would repeat**, and goes when its code goes. No dates, measurements, history or restated code. `docs/gotchas/*.md`: one short story per gotcha; `docs/reference.md`: one section per subsystem. When in doubt, leave it out.
 
 ## Stack
 
-Zig 0.17.1 (`scripts/fetch-zig.sh`); mlx + mlx-c as PINNED SUBMODULES (`lib/mlx-src`, `lib/mlxc-src`, patched from `patches/`), self-built NAX-enabled by `scripts/build-mlx.sh` into `lib/mlx/`; a pure-Zig Jinja engine (`src/host/chat/template/`); stb_image and a pure-Zig WebP decoder; safetensors; BPE. Embedded engines: libllama (`lib/llama`, GGUF), the Neural Engine runtime (`lib/ane`), Sushi's prebuilt dylib for STQ packs (`lib/sushi`).
+Zig 0.17.1 (`scripts/fetch-zig.sh`); mlx + mlx-c as PINNED SUBMODULES (`lib/mlx-src`, `lib/mlxc-src`, patched from `patches/`), self-built NAX-enabled by `scripts/build-mlx.sh` into `lib/mlx/`; a pure-Zig Jinja engine (`src/host/chat/template/`); stb_image and a pure-Zig WebP decoder; safetensors; BPE. Embedded engines: libllama (`lib/llama`, GGUF), the Neural Engine runtime (`lib/ane`), Sushi's patched dylib for STQ packs (`lib/sushi`).
 
 ## Layout (`src/`)
 

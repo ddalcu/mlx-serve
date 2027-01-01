@@ -74,14 +74,13 @@ pub fn load(ctx: *const abi.LoadCtx, c: *const config.Config) !?*Head {
     const rel = for (files) |f| {
         if (ctx.dir.has(f)) break f;
     } else return loadInline(ctx, c);
+    if (!ctx.admitHead(rel)) return error.InsufficientMemory;
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ ctx.model_dir.slice(), rel });
     var res = Resident.adopt(try model.loadWeightsSingleFile(gpa, path));
     defer res.deinit();
     const src = res.source();
-    var lctx = ctx.*;
-    lctx.weights = &src;
-    var r = try reader.Reader.open(&lctx, c.block_json, "");
+    var r = try reader.Reader.openSource(ctx.stream, &src, c.block_json, "");
     defer r.close();
     const names = if (r.has("attn.mixer.q_proj.weight"))
         Names.sevren
@@ -97,9 +96,7 @@ fn loadInline(ctx: *const abi.LoadCtx, c: *const config.Config) !?*Head {
     var res = Resident.adopt(reader.headWeights(ctx, &.{}, "llm.mtp.layers.0.eh_proj.weight", "llm.mtp.") catch return null);
     defer res.deinit();
     const src = res.source();
-    var lctx = ctx.*;
-    lctx.weights = &src;
-    var r = try reader.Reader.open(&lctx, c.block_json, "");
+    var r = try reader.Reader.openSource(ctx.stream, &src, c.block_json, "");
     defer r.close();
     if (!r.has("llm.mtp.layers.0.eh_proj.weight") or !r.has("llm.mtp.layers.1.final_layernorm.weight")) return null;
     return build(&r, c, Names.inline_pack);

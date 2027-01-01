@@ -494,11 +494,18 @@ fn modelPresentInDir(io: std.Io, dir: std.Io.Dir) bool {
     var it = dir.iterate();
     while (it.next(io) catch null) |entry| {
         switch (entry.kind) {
-            .file => {
+            .file, .sym_link => {
                 if (std.mem.endsWith(u8, entry.name, ".partial") or std.mem.eql(u8, entry.name, PULL_MARKER)) return false;
-                if (std.mem.eql(u8, entry.name, "config.json") or std.mem.eql(u8, entry.name, "params.json")) has_config = true;
-                if (std.mem.endsWith(u8, entry.name, ".safetensors")) has_safetensors = true;
-                if (std.mem.endsWith(u8, entry.name, ".gguf")) has_gguf = true;
+                const config = std.mem.eql(u8, entry.name, "config.json") or std.mem.eql(u8, entry.name, "params.json");
+                const weights = std.mem.endsWith(u8, entry.name, ".safetensors");
+                const gguf = std.mem.endsWith(u8, entry.name, ".gguf");
+                if (!config and !weights and !gguf) continue;
+                // HF snapshots link to blobs. Only resolve checkpoint names and never descend through a link.
+                const st = dir.statFile(io, entry.name, .{}) catch return false;
+                if (st.kind != .file or st.size == 0) return false;
+                if (config) has_config = true;
+                if (weights) has_safetensors = true;
+                if (gguf and ggufGroup(entry.name) != null) has_gguf = true;
             },
             .directory => {
                 // One level deep is enough for the pull layouts (mtp/ is the
@@ -507,7 +514,7 @@ fn modelPresentInDir(io: std.Io, dir: std.Io.Dir) bool {
                 defer sub.close(io);
                 var sit = sub.iterate();
                 while (sit.next(io) catch null) |se| {
-                    if (se.kind == .file and std.mem.endsWith(u8, se.name, ".partial")) return false;
+                    if ((se.kind == .file or se.kind == .sym_link) and std.mem.endsWith(u8, se.name, ".partial")) return false;
                 }
             },
             else => {},
@@ -1273,6 +1280,77 @@ test "cli: a media pack's pull keeps its component folders (#362)" {
     const mage = try parseTreeJson(testing.allocator, "[{\"type\":\"file\",\"path\":\"model_index.json\",\"size\":1}]");
     defer freeRepoFiles(testing.allocator, mage);
     try testing.expect(isMediaListing(testing.allocator, mage, null));
+}
+
+test "cli: modelPresentInDir recognizes snapshot files and still rejects unfinished pulls" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "blobs");
+    try tmp.dir.writeFile(io, .{ .sub_path = "blobs/cfg", .data = "{}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "blobs/w", .data = "x" });
+    try tmp.dir.createDirPath(io, "snapshots/rev/mtp");
+    var d = try tmp.dir.openDir(io, "snapshots/rev", .{ .iterate = true });
+    defer d.close(io);
+    try d.symLink(io, "../../blobs/cfg", "config.json", .{});
+    try testing.expect(!modelPresentInDir(io, d));
+    try d.symLink(io, "../../blobs/w", "model.safetensors", .{});
+    try testing.expect(modelPresentInDir(io, d));
+    try d.symLink(io, "gone", "mtp/weights.safetensors.partial", .{});
+    try testing.expect(!modelPresentInDir(io, d));
+    try d.deleteFile(io, "mtp/weights.safetensors.partial");
+    try d.symLink(io, "gone", PULL_MARKER, .{});
+    try testing.expect(!modelPresentInDir(io, d));
+}
+
+test "cli: modelPresentInDir counts only links to regular checkpoint files" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "blob", .data = "x" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = "{}" });
+    try tmp.dir.symLink(io, "gone", "model.safetensors", .{});
+    try testing.expect(!modelPresentInDir(io, tmp.dir));
+    try tmp.dir.deleteFile(io, "model.safetensors");
+    try tmp.dir.symLink(io, ".", "model.safetensors", .{ .is_directory = true });
+    try testing.expect(!modelPresentInDir(io, tmp.dir));
+    try tmp.dir.deleteFile(io, "model.safetensors");
+    try tmp.dir.symLink(io, "blob", "model.safetensors", .{});
+    try testing.expect(modelPresentInDir(io, tmp.dir));
+    try tmp.dir.deleteFile(io, "model.safetensors");
+    try tmp.dir.deleteFile(io, "config.json");
+    try tmp.dir.symLink(io, "blob", "model.gguf", .{});
+    try testing.expect(modelPresentInDir(io, tmp.dir));
+    try tmp.dir.symLink(io, "gone", "tokenizer.json.partial", .{});
+    try testing.expect(!modelPresentInDir(io, tmp.dir));
+}
+
+test "cli: modelPresentInDir rejects empty checkpoints including symlink targets" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = "{}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = "" });
+    try testing.expect(!modelPresentInDir(io, tmp.dir));
+    try tmp.dir.deleteFile(io, "model.safetensors");
+    try tmp.dir.writeFile(io, .{ .sub_path = "blob", .data = "" });
+    try tmp.dir.symLink(io, "blob", "model.safetensors", .{});
+    try testing.expect(!modelPresentInDir(io, tmp.dir));
+    try tmp.dir.deleteFile(io, "model.safetensors");
+    try tmp.dir.writeFile(io, .{ .sub_path = "weights.gguf", .data = "" });
+    try testing.expect(!modelPresentInDir(io, tmp.dir));
+}
+
+test "cli: GGUF sidecars alone do not complete a pull" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    for ([_][]const u8{ "mmproj.gguf", "foo-MTP-Q8.gguf", "imatrix-f16.gguf", "bar-tokenizer.gguf", "foo-Vision.gguf" }) |name| {
+        try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "x" });
+        try testing.expect(!modelPresentInDir(io, tmp.dir));
+    }
+    try tmp.dir.writeFile(io, .{ .sub_path = "foo-Q4_K_M.gguf", .data = "x" });
+    try testing.expect(modelPresentInDir(io, tmp.dir));
 }
 
 test "cli: modelPresentInDir requires a COMPLETE checkpoint" {

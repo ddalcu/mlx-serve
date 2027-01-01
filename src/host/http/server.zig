@@ -230,6 +230,8 @@ pub const Launch = struct {
     ane: bool = false,
     /// Splash Metal 4 + DFlash2 engine on M3+ / macOS 26.4+ (`--no-splash` turns it off).
     splash: bool = true,
+    /// `--max-concurrent` as given, for an engine that runs its own batch; null = not given.
+    max_concurrent: ?u32 = null,
     /// `--drafter`, `--no-drafter` and the `--model` they belong to, as the scheduler holds them (`launchDrafter`).
     drafter_dir: []const u8 = "",
     no_drafter: bool = false,
@@ -835,9 +837,11 @@ fn sampleGauges(ctx: GaugeSamplerCtx) void {
     ctx.metrics.mlx_active_bytes.set(@as(u64, mlx_active));
     ctx.metrics.mlx_cache_bytes.set(@as(u64, mlx_cache));
     const sch = ctx.scheduler;
+    const usage: ModelRegistry.ResidentUsage = if (global_registry) |reg| reg.residentUsage(sch.io) else .{};
+    ctx.metrics.sushi_active_bytes.set(usage.sushi.active);
     ctx.metrics.setMemoryAttribution(.{
         .active = mlx_active,
-        .weights_live = if (global_registry) |reg| reg.residentLiveBytes(sch.io) else 0,
+        .weights_live = usage.weights_live,
         .hot_cache = sch.resident_hot_cache_bytes.load(.monotonic),
         .live_kv = sch.resident_live_kv_bytes.load(.monotonic),
         .parked = sch.hot_cache_parked_bytes.load(.monotonic),
