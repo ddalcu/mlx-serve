@@ -18,15 +18,27 @@ final class ComposerDrafts {
     private var drafts: [UUID: ComposerDraft] = [:]
     private var savedTexts: [UUID: String] = [:]
     private let url: URL
+    /// Where an unreadable store was kept, so the next save cannot destroy it.
+    private(set) var unreadableURL: URL?
+    /// The last read or write failure; nil once a save lands.
+    private(set) var lastError: Error?
     /// The composer on screen: true when it took the attachments itself.
     var onScreen: ((ComposerDraft, UUID) -> Bool)?
 
     init(url: URL = URL(fileURLWithPath: ChatStore.inAppFolder("composer-drafts.json"))) {
         self.url = url
-        if let data = try? Data(contentsOf: url),
-           let texts = try? JSONDecoder().decode([UUID: String].self, from: data) {
+        guard FileManager.default.fileExists(atPath: url.path) else { return }
+        do {
+            let data = try Data(contentsOf: url)
+            let texts = try JSONDecoder().decode([UUID: String].self, from: data)
             savedTexts = texts
             drafts = texts.mapValues { ComposerDraft(text: $0) }
+        } catch {
+            // A save rewrites the whole file: an unreadable one must leave the
+            // path first, or the next draft destroys every other chat's text.
+            lastError = error
+            NSLog("[drafts] %@", "could not read composer drafts: \(error)")
+            quarantineUnreadable()
         }
     }
 
@@ -53,10 +65,45 @@ final class ComposerDrafts {
         save()
     }
 
+    /// Keeps the bytes of a store that would not decode: a move, or a copy when
+    /// the move fails. A name already on disk refuses both, so pick a fresh one.
+    private func quarantineUnreadable() {
+        let stamp = Self.stamp.string(from: Date())
+        let dir = url.deletingLastPathComponent()
+        var dest = dir.appendingPathComponent("\(url.lastPathComponent).unreadable-\(stamp)")
+        var dup = 1
+        while FileManager.default.fileExists(atPath: dest.path) {
+            dup += 1
+            dest = dir.appendingPathComponent("\(url.lastPathComponent).unreadable-\(stamp)-\(dup)")
+        }
+        do {
+            try FileManager.default.moveItem(at: url, to: dest)
+        } catch {
+            guard (try? FileManager.default.copyItem(at: url, to: dest)) != nil else { return }
+        }
+        unreadableURL = dest
+    }
+
+    private static let stamp: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyyMMdd-HHmmss"
+        return formatter
+    }()
+
     private func save() {
         let texts = drafts.filter { !$0.value.isBlank }.mapValues(\.text)
-        guard texts != savedTexts, let data = try? JSONEncoder().encode(texts),
-              (try? data.write(to: url, options: .atomic)) != nil else { return }
+        guard texts != savedTexts else { return }
+        do {
+            let data = try JSONEncoder().encode(texts)
+            try data.write(to: url, options: .atomic)
+        } catch {
+            // savedTexts stays at the last stored state, so the next save retries.
+            lastError = error
+            NSLog("[drafts] %@", "could not save composer drafts: \(error)")
+            return
+        }
         savedTexts = texts
+        lastError = nil
     }
 }

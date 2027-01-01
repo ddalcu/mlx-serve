@@ -47,6 +47,63 @@ final class ComposerDraftsTests: XCTestCase {
         XCTAssertTrue(drafts.draft(for: b).isEmpty, "the composer holds it now")
     }
 
+    /// A store that will not decode is kept aside, not rewritten from the
+    /// empty list it loaded as: the other chats' drafts are still in it.
+    func testAnUnreadableStoreIsKeptAsideSoTheNextSaveCannotOverwriteIt() throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("composer-drafts.json")
+        let original = #"{"not a chat id":"still typed"}"#
+        try Data(original.utf8).write(to: url)
+
+        let drafts = ComposerDrafts(url: url)
+        XCTAssertTrue(drafts.draft(for: UUID()).isEmpty)
+        let kept = try XCTUnwrap(drafts.unreadableURL, "kept nothing")
+        XCTAssertEqual(try String(contentsOf: kept, encoding: .utf8), original)
+        XCTAssertNotNil(drafts.lastError, "the unreadable store is surfaced")
+
+        let c = UUID()
+        drafts.stash(ComposerDraft(text: "new"), for: c)
+        XCTAssertEqual(try String(contentsOf: kept, encoding: .utf8), original,
+                       "the next save must not destroy the unreadable drafts")
+        XCTAssertEqual(ComposerDrafts(url: url).draft(for: c).text, "new")
+    }
+
+    /// Sending clears the draft; a failed write must be surfaced rather than
+    /// dropped, and the next save must retry the clear instead of the old text.
+    func testAFailedClearIsSurfacedAndTheNextSaveRetriesIt() throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("composer-drafts.json")
+        let (a, b) = (UUID(), UUID())
+        let drafts = ComposerDrafts(url: url)
+        drafts.stash(ComposerDraft(text: "sent"), for: a)
+        XCTAssertNil(drafts.lastError)
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: dir.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path) }
+
+        drafts.forget([a])
+        XCTAssertTrue(drafts.draft(for: a).isEmpty)
+        XCTAssertNotNil(drafts.lastError, "a failed clear must not be silent")
+        XCTAssertEqual(ComposerDrafts(url: url).draft(for: a).text, "sent",
+                       "the failed write left the old text on disk")
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+        drafts.stash(ComposerDraft(text: "other"), for: b)
+        XCTAssertNil(drafts.lastError)
+        let next = ComposerDrafts(url: url)
+        XCTAssertEqual(next.draft(for: a).text, "", "the retried save dropped the sent text")
+        XCTAssertEqual(next.draft(for: b).text, "other")
+    }
+
+    private func tempDir() throws -> URL {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("drafts-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
     @MainActor
     func testTheComposerHandleKeepsACompositionAndForgetsUndoOnASwap() throws {
         _ = NSApplication.shared
