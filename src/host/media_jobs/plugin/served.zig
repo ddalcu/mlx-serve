@@ -228,14 +228,14 @@ test "speech choices: each speech plugin answers for its own pack" {
 test "speech choices: a Qwen3-TTS pack's kind decides whether it clones, has speakers or neither" {
     const a = testing.allocator;
     const t = byName("qwen3_tts").?;
-    const talker = "\"talker_config\":{\"vocab_size\":3072,\"codec_language_id\":{\"english\":2050,\"beijing_dialect\":2074,\"chinese\":2055},\"spk_id\":{\"ryan\":3061,\"gone\":9999}}}";
+    const talker = "\"talker_config\":{\"vocab_size\":3072,\"codec_language_id\":{\"english\":2050,\"beijing_dialect\":2074,\"chinese\":2055},\"spk_id\":{\"ryan\":3061,\"dialect_dan\":3062,\"gone\":9999}}}";
     const languages = ",\"languages\":[\"english\",\"chinese\"]";
     const weights = try fixture.safetensors(a, &.{.{ .name = "speaker_encoder.fc.weight", .shape = &.{1}, .data = &.{0} }});
     defer a.free(weights);
     const clip: fixture.File = .{ .name = "model.safetensors", .bytes = weights };
     try expectSpeech(t, &.{ .{ .name = "config.json", .bytes = "{\"tts_model_type\":\"base\"," ++ talker }, clip }, languages ++ ",\"voice_cloning\":true");
     try expectSpeech(t, &.{.{ .name = "config.json", .bytes = "{\"tts_model_type\":\"base\"," ++ talker }}, languages ++ ",\"voice_cloning\":false");
-    try expectSpeech(t, &.{.{ .name = "config.json", .bytes = "{\"tts_model_type\":\"custom_voice\"," ++ talker }}, ",\"voices\":[\"ryan\"]" ++ languages ++ ",\"voice_cloning\":false");
+    try expectSpeech(t, &.{.{ .name = "config.json", .bytes = "{\"tts_model_type\":\"custom_voice\"," ++ talker }}, ",\"voices\":[\"ryan\",\"dialect_dan\"]" ++ languages ++ ",\"voice_cloning\":false");
     try expectSpeech(t, &.{.{ .name = "config.json", .bytes = "{\"tts_model_type\":\"voice_design\"," ++ talker }}, languages ++ ",\"voice_cloning\":false");
 }
 

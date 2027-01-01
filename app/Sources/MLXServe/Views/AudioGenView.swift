@@ -109,12 +109,12 @@ struct SpeechVoicePickers: View {
     var body: some View {
         if !choices.voices.isEmpty {
             Picker("Voice", selection: Binding(get: { choices.voice(voice) }, set: { voice = $0 })) {
-                if choices.clones { Text("Default").tag(String?.none) }
+                if choices.requiredVoice == nil { Text("Default").tag(String?.none) }
                 ForEach(choices.voices, id: \.self) { Text(verbatim: SpeechChoices.voiceName($0)).tag(String?.some($0)) }
             }
             .disabled(clipSetsVoice)
         }
-        if choices.languages.count > 1 {
+        if !choices.languages.isEmpty {
             Picker("Language", selection: Binding(get: { choices.language(language) }, set: { language = $0 })) {
                 Text("Default").tag(String?.none)
                 ForEach(choices.languages, id: \.self) { Text(verbatim: SpeechChoices.languageName($0)).tag(String?.some($0)) }
@@ -289,7 +289,8 @@ struct VoiceGenView: View {
     private var clipSetsVoice: Bool { choices.clones && refAudioURL != nil }
 
     private var selectedVoice: String? {
-        if model.backend == .kokoro { return choices.voice(kokoroVoice) }
+        // Kokoro's menu has no Default, so it always names one.
+        if model.backend == .kokoro { return choices.voice(kokoroVoice) ?? choices.voices.first }
         guard usesPhononCatalog else { return clipSetsVoice ? nil : choices.voice(voices[pickKey]) }
         guard phononGroups.contains(where: { $0.voices.contains { $0.id == phononVoice } }) else { return nil }
         return phononVoice
@@ -313,7 +314,7 @@ struct VoiceGenView: View {
                     modelSection
                     if model.backend == .kokoro {
                         KokoroVoicePicker(
-                            selection: Binding(get: { choices.voice(kokoroVoice) ?? kokoroVoice }, set: { kokoroVoice = $0 }),
+                            selection: Binding(get: { selectedVoice ?? kokoroVoice }, set: { kokoroVoice = $0 }),
                             voices: choices.voices)
                     } else if usesPhononCatalog {
                         PhononVoicePicker(

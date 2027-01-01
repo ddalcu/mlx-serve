@@ -37,15 +37,17 @@ pub const max_names = 32;
 pub const max_name_len = 24;
 
 /// The names one of `talker_config`'s tables (`spk_id`, `codec_language_id`) gives to codec ids inside the
-/// vocabulary, less the dialects: those are their speaker's own, not a request's to name.
+/// vocabulary. A dialect among the languages is its speaker's own, not a request's to name, and is left out.
 pub const CodecNames = struct {
     it: std.json.ObjectMap.Iterator,
     vocab: i64,
     left: usize = max_names,
+    languages: bool,
 
     pub fn of(talker: std.json.ObjectMap, table_name: []const u8, vocab: i64) ?CodecNames {
         const t = talker.get(table_name) orelse return null;
-        return if (t == .object) .{ .it = t.object.iterator(), .vocab = vocab } else null;
+        if (t != .object) return null;
+        return .{ .it = t.object.iterator(), .vocab = vocab, .languages = std.mem.eql(u8, table_name, "codec_language_id") };
     }
 
     pub fn next(self: *CodecNames) ?struct { name: []const u8, id: i32 } {
@@ -54,7 +56,7 @@ pub const CodecNames = struct {
             const name = kv.key_ptr.*;
             const id = kv.value_ptr.*;
             if (id != .integer or id.integer < 0 or id.integer >= self.vocab or name.len > max_name_len) continue;
-            if (std.mem.indexOf(u8, name, "dialect") != null) continue;
+            if (self.languages and std.mem.indexOf(u8, name, "dialect") != null) continue;
             self.left -= 1;
             return .{ .name = name, .id = @intCast(id.integer) };
         }

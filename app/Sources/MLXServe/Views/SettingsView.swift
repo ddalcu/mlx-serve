@@ -4306,6 +4306,12 @@ struct CustomVoiceFields: View {
     let models: [ModelInfo]
     @State private var speakers: [String] = []
 
+    /// What choosing the model `id` sets: a voice only where the pack refuses a request without one.
+    static func picking(_ id: String, from rows: [ModelInfo]) -> CustomVoice {
+        let required = rows.first { $0.name == id }?.requiredVoice
+        return CustomVoice(model: id, voice: required ?? VoicePack.read(id)?.speakers.first ?? "")
+    }
+
     var body: some View {
         let choices = VoiceCloneMenuModel.speechModels(models)
         let selected = choices.first { $0.name == config.model }
@@ -4314,8 +4320,7 @@ struct CustomVoiceFields: View {
                 get: { config.model },
                 set: { id in
                     guard id != config.model else { return }
-                    let voices = choices.first { $0.name == id }?.voices ?? []
-                    config = CustomVoice(model: id, voice: voices.first ?? VoicePack.read(id)?.speakers.first ?? "")
+                    config = Self.picking(id, from: choices)
                 }
             )) {
                 Text("Choose a model").tag("")
@@ -4330,11 +4335,17 @@ struct CustomVoiceFields: View {
                 Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 8) {
                     GridRow {
                         Text("Voice")
-                        if speakers.isEmpty {
+                        // Kokoro takes a blend ("af_bella,af_sky"), which only typing can spell.
+                        if speakers.isEmpty || selected?.architecture == "kokoro" {
                             TextField("Voice name (optional)", text: $config.voice)
                         } else {
                             Picker("Speaker", selection: $config.voice) {
-                                Text("Choose a speaker").tag("")
+                                // With none in the row, these are a CustomVoice pack's own, read from disk.
+                                if selected?.requiredVoice == nil && selected?.voices.isEmpty == false {
+                                    Text("Default").tag("")
+                                } else {
+                                    Text("Choose a speaker").tag("")
+                                }
                                 if !config.voice.isEmpty && !speakers.contains(config.voice) {
                                     Text(verbatim: config.voice).tag(config.voice)
                                 }
@@ -4349,7 +4360,7 @@ struct CustomVoiceFields: View {
                     }
                     GridRow {
                         Text("Language")
-                        if let languages = selected?.languages, languages.count > 1 {
+                        if let languages = selected?.languages, !languages.isEmpty {
                             Picker("Language", selection: $config.language) {
                                 Text("Default").tag("")
                                 if !config.language.isEmpty && !languages.contains(config.language) {
@@ -4377,7 +4388,7 @@ struct CustomVoiceFields: View {
             }
         }
         .task(id: selected?.name) {
-            speakers = selected.map { $0.voices.isEmpty ? VoicePack.read($0.name)?.speakers ?? [] : $0.voices } ?? []
+            speakers = selected.map { $0.voices.isEmpty ? VoicePack.read($0.name)?.speakers ?? [] : $0.namedVoices } ?? []
         }
     }
 }

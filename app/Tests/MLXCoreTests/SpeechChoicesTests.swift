@@ -21,7 +21,7 @@ final class SpeechChoicesTests: XCTestCase {
         XCTAssertEqual(c.languages, ["en", "ko"])
         XCTAssertFalse(c.clones)
         XCTAssertEqual(c.voice("M1"), "M1")
-        XCTAssertEqual(c.voice(nil), "F1")
+        XCTAssertNil(c.voice(nil), "the server picks this pack's default")
         XCTAssertEqual(c.language("ko"), "ko")
         XCTAssertNil(c.language("xx"), "a language of another model is not sent")
     }
@@ -45,6 +45,24 @@ final class SpeechChoicesTests: XCTestCase {
         XCTAssertNil(c.voice(nil))
         XCTAssertEqual(c.voice("US_Emma"), "US_Emma")
         XCTAssertNil(c.voice("ryan"), "another model's voice is not sent")
+    }
+
+    @MainActor
+    func testPickingAModelNamesAVoiceOnlyWhenThePackRequiresOne() {
+        let ming = row("org/ming", arch: "dense", ["voices": ["US_Emma"], "voice_cloning": false])
+        XCTAssertNil(SpeechChoices(.mingTTS8bit.asCustom(id: ming.name), lanModel: nil, rows: [ming]).voice(nil),
+                     "a named voice would stop Ming going by the language")
+        let pack = row("org/tts-CustomVoice", arch: "qwen3_tts", ["voices": ["ryan"], "voice_cloning": false])
+        XCTAssertEqual(CustomVoiceFields.picking(ming.name, from: [ming, pack]).voice, "")
+        XCTAssertEqual(CustomVoiceFields.picking(pack.name, from: [ming, pack]).voice, "ryan")
+    }
+
+    func testDefaultIsNotAlsoListedAsAVoice() {
+        let there = row("local/phonon@studio", arch: "gradium_phonon_tts",
+                        ["voices": ["default", "v1"], "voice_cloning": false, "lan_peer": "studio"])
+        let c = SpeechChoices(.phonon31M.asCustom(id: "local/phonon"), lanModel: there.name, rows: [there])
+        XCTAssertEqual(c.voices, ["v1"])
+        XCTAssertNil(c.voice("default"))
     }
 
     func testAnotherMacsModelReadsItsOwnRow() {

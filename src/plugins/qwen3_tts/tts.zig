@@ -4204,9 +4204,10 @@ test "voices: the kind, the speakers and their dialects come from the config; a 
     const cfg = try parseConfig(std.testing.allocator,
         \\{"tts_model_type":"custom_voice","tts_model_size":"1b7","talker_config":{"vocab_size":3072,
         \\   "codec_language_id":{"chinese":2055,"english":2050,"beijing_dialect":2074},
-        \\   "spk_id":{"ryan":3061,"dylan":2878,"bogus":9999},"spk_is_dialect":{"ryan":false,"dylan":"beijing_dialect"}}}
+        \\   "spk_id":{"ryan":3061,"dylan":2878,"bogus":9999,"dialect_dan":2900},"spk_is_dialect":{"ryan":false,"dylan":"beijing_dialect"}}}
     );
-    try std.testing.expect(cfg.kind == .custom_voice and cfg.takesInstruct() and cfg.n_speakers == 2);
+    try std.testing.expect(cfg.kind == .custom_voice and cfg.takesInstruct() and cfg.n_speakers == 3);
+    try std.testing.expect(cfg.speaker("dialect_dan") != null and cfg.languageId("beijing_dialect") == null);
     const ryan = cfg.speaker("Ryan").?;
     const dylan = cfg.speaker("dylan").?;
     try std.testing.expect(ryan.id == 3061 and ryan.dialect == null and dylan.dialect.? == 2074);

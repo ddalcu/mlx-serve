@@ -5,6 +5,8 @@ struct SpeechChoices: Equatable {
     var voices: [String] = []
     var languages: [String] = []
     var clones: Bool
+    /// The voice to name when none is picked; nil when the model picks its own.
+    private(set) var requiredVoice: String?
 
     /// `lanModel` is the routing id of another Mac's model.
     init(_ model: AudioModelPreset, lanModel: String?, rows: [ModelInfo]) {
@@ -16,15 +18,15 @@ struct SpeechChoices: Equatable {
         }
         guard let row, let reported = row.clonesVoice else { return }
         clones = reported
-        voices = row.voices
+        voices = row.namedVoices
+        requiredVoice = row.requiredVoice
         languages = row.languages
     }
 
-    /// The voice to send for the one picked before. A model that clones can go without one; any other speaks in its
-    /// first voice, which some packs need named.
+    /// The voice to send for the one picked before.
     func voice(_ picked: String?) -> String? {
         if let picked, voices.contains(picked) { return picked }
-        return clones ? nil : voices.first
+        return requiredVoice
     }
 
     func language(_ picked: String?) -> String? {
@@ -48,4 +50,12 @@ struct SpeechChoices: Equatable {
             english.localizedString(forLanguageCode: code.identifier).map { ($0.lowercased(), code.identifier) }
         }, uniquingKeysWith: { first, _ in first })
     }()
+}
+
+extension ModelInfo {
+    /// `default` is the server's spelling of no pick, which the menus offer themselves.
+    var namedVoices: [String] { voices.filter { $0 != "default" } }
+
+    /// A Qwen3-TTS pack lists voices only when it refuses a request without one (CustomVoice).
+    var requiredVoice: String? { architecture == "qwen3_tts" ? namedVoices.first : nil }
 }
