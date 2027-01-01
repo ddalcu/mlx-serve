@@ -330,6 +330,12 @@ struct ChatVideo: Identifiable, Codable, Equatable {
     var frameCount: Int { frames.count }
 }
 
+/// Why the agent loop ended a turn with a notice of its own instead of an
+/// answer. Rows carrying one are failures, whatever their text says.
+enum AgentGiveUp: String, Codable {
+    case noResponse, stuck, roundLimit
+}
+
 struct ChatMessage: Identifiable, Codable, Equatable {
     var contextCheckpoint: ContextCheckpoint? = nil
     let id: UUID
@@ -375,6 +381,9 @@ struct ChatMessage: Identifiable, Codable, Equatable {
     // back to the model as history, and the old in-content banner taught it
     // the warning text. Absent forever on messages saved before the field.
     var truncationNotice: TruncationNotice.Notice? = nil
+    /// Set on the rows the agent loop writes itself when it gives up. Content
+    /// can't tell: a model may answer with the very same words.
+    var agentGiveUp: AgentGiveUp? = nil
     /// Every generated version of this reply, oldest first, populated only
     /// once it has been regenerated at least once. `content` mirrors the
     /// selected one — the transcript, the history builder and every existing
@@ -407,7 +416,7 @@ struct ChatMessage: Identifiable, Codable, Equatable {
         case agentPlan, toolResults, isAgentSummary
         case promptTokens, completionTokens, tokensPerSecond, thinkingSeconds
         case toolCallId, toolName, toolCalls, images, videos, audio, failedRetry, processHandles
-        case errorNotice, media, truncationNotice, revisions, activeRevision, serverError
+        case errorNotice, media, truncationNotice, agentGiveUp, revisions, activeRevision, serverError
     }
 
     init(from decoder: Decoder) throws {
@@ -438,6 +447,7 @@ struct ChatMessage: Identifiable, Codable, Equatable {
         errorNotice = try c.decodeIfPresent(ChatErrorNotice.self, forKey: .errorNotice)
         // Tolerant: a cause this build doesn't know must not fail the message.
         truncationNotice = (try? c.decodeIfPresent(TruncationNotice.Notice.self, forKey: .truncationNotice)) ?? nil
+        agentGiveUp = (try? c.decodeIfPresent(AgentGiveUp.self, forKey: .agentGiveUp)) ?? nil
         serverError = try c.decodeIfPresent(String.self, forKey: .serverError)
         // Tolerant, like every other optional here: a session written by an
         // older build has neither key and decodes as an ordinary reply.

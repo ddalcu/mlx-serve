@@ -97,11 +97,27 @@ final class TaskSchedulerHelpersTests: XCTestCase {
         }
     }
 
-    func testRunTheEngineGaveUpOnFails() {
-        for text in ["The model couldn't generate a response. Try rephrasing or starting a new chat.",
-                     "Stopped: the last 5 tool-call rounds all failed without making progress (often an unrecognized tool name). Tell me how you'd like to proceed.",
-                     "(Agent stopped after 150 tool call rounds)"] {
+    /// A give-up row is a failure because the loop marked it, not because of
+    /// its words — the model can write those very words as its answer.
+    private static let giveUpRows: [(AgentGiveUp, String)] = [
+        (.noResponse, ChatTurnEngine.noResponseText),
+        (.stuck, ChatTurnEngine.stuckText),
+        (.roundLimit, ChatTurnEngine.roundLimitText),
+    ]
+
+    func testAnAnswerWithTheExactWordsOfAGiveUpMessageCompletes() {
+        for (_, text) in Self.giveUpRows {
             let outcome = TaskScheduler.outcome(of: [goal, ChatMessage(role: .assistant, content: text)])
+            XCTAssertEqual(outcome.status, .completed, text)
+            XCTAssertEqual(outcome.summary, text)
+        }
+    }
+
+    func testRunTheEngineGaveUpOnFails() {
+        for (reason, text) in Self.giveUpRows {
+            var row = ChatMessage(role: .assistant, content: text)
+            row.agentGiveUp = reason
+            let outcome = TaskScheduler.outcome(of: [goal, row])
             XCTAssertEqual(outcome.status, .failed, text)
             XCTAssertEqual(outcome.summary, text)
         }

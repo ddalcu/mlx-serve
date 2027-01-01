@@ -482,7 +482,7 @@ final class TaskScheduler: ObservableObject {
             return (.failed, L10n.text("Stopped because the model kept repeating itself."))
         }
         if last.toolCallId != nil { return (.failed, L10n.text("Run ended before the model answered.")) }
-        if last.role == .assistant, ChatTurnEngine.giveUpTexts.contains(last.content) {
+        if last.agentGiveUp != nil {
             return (.failed, String(last.content.prefix(280)))
         }
         if last.role == .assistant, last.media?.isEmpty != false,

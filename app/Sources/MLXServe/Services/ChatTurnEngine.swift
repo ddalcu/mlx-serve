@@ -981,8 +981,6 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
     nonisolated static let noResponseText = "The model couldn't generate a response. Try rephrasing or starting a new chat."
     nonisolated static let stuckText = "Stopped: the last \(AgentEngine.StuckDetector.limit) tool-call rounds all failed without making progress (often an unrecognized tool name). Tell me how you'd like to proceed."
     nonisolated static let roundLimitText = "(Agent stopped after \(maxToolRounds) tool call rounds)"
-    /// Rows the loop writes itself when it gives up; they are not an answer.
-    nonisolated static let giveUpTexts: Set<String> = [noResponseText, stuckText, roundLimitText]
 
     /// The reply placeholder shown while MCP servers connect and the request is
     /// built; the round's own streaming message replaces it. Without it the chat
@@ -1409,7 +1407,8 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
                         try? await Task.sleep(nanoseconds: delay)
                         continue
                     }
-                    let errorMsg = ChatMessage(role: .assistant, content: Self.noResponseText)
+                    var errorMsg = ChatMessage(role: .assistant, content: Self.noResponseText)
+                    errorMsg.agentGiveUp = .noResponse
                     appState.appendMessage(to: sessionId, message: errorMsg)
                     return
                 }
@@ -1679,7 +1678,8 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
             // (every tool call failed/blocked) rather than grinding to the cap.
             stuck.record(outputs: roundOutputs)
             if stuck.isStuck {
-                let msg = ChatMessage(role: .assistant, content: Self.stuckText)
+                var msg = ChatMessage(role: .assistant, content: Self.stuckText)
+                msg.agentGiveUp = .stuck
                 appState.appendMessage(to: sessionId, message: msg)
                 return
             }
@@ -1691,7 +1691,8 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
         }
 
         // Max iterations reached
-        let msg = ChatMessage(role: .assistant, content: Self.roundLimitText)
+        var msg = ChatMessage(role: .assistant, content: Self.roundLimitText)
+        msg.agentGiveUp = .roundLimit
         appState.appendMessage(to: sessionId, message: msg)
     }
 
