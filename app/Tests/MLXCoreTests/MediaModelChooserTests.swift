@@ -11,6 +11,11 @@ import SwiftUI
 @MainActor
 final class MediaModelChooserTests: XCTestCase {
 
+    private var appState: AppState {
+        _ = NSApplication.shared
+        return AppState(startServerAtLaunch: false)
+    }
+
     private func makePane(model: Binding<ImageModelPreset>, lan: Binding<String?>,
                           resolveCustom: @escaping (String) -> ImageModelPreset? = { _ in nil },
                           persist: @escaping () -> Void) -> MediaModelChooser<ImageModelPreset> {
@@ -21,6 +26,7 @@ final class MediaModelChooserTests: XCTestCase {
             resolveCustom: resolveCustom,
             bundleOf: { $0.bundle },
             downloads: DownloadManager(modelsRoot: NSTemporaryDirectory()),
+            appState: appState,
             onDownloadFinished: {},
             persist: persist)
     }

@@ -233,6 +233,7 @@ extension MediaModelChooser {
                      resolveCustom: @escaping (String) -> P?,
                      bundleOf: @escaping (P) -> MediaBundle,
                      downloads: DownloadManager,
+                     appState: AppState,
                      onDownloadFinished: @escaping () -> Void,
                      persist: @escaping () -> Void,
                      status: AnyView? = nil,
@@ -251,6 +252,7 @@ extension MediaModelChooser {
             isDownloaded: { downloads.bundleReady(bundleOf($0)) },
             downloadLabel: { L10n.format("Download %@", bundleOf($0).approxSizeLabel) },
             onSelect: { preset in
+                appState.mediaPick = nil
                 lanModel.wrappedValue = nil
                 selected.wrappedValue = preset
                 // Persist HERE, like onSelectLan: the panes persist on
@@ -261,6 +263,7 @@ extension MediaModelChooser {
             },
             onDownload: { preset in
                 // Downloading also selects — you fetch the one you mean to use.
+                appState.mediaPick = nil
                 lanModel.wrappedValue = nil
                 selected.wrappedValue = preset
                 persist()
@@ -270,6 +273,7 @@ extension MediaModelChooser {
             status: status,
             accessory: accessory,
             onSelectLan: { id in
+                appState.mediaPick = nil
                 lanModel.wrappedValue = id
                 // Adopt the preset the request will be SHAPED by: catalogue
                 // first, then the pane's custom-family resolver — a peer's own

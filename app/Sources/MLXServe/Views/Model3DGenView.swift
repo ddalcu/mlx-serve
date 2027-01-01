@@ -155,7 +155,7 @@ struct Model3DGenView: View {
                 CustomMediaModels.meshPreset(for: $0, from: models)
             },
             bundleOf: { $0.bundle },
-            downloads: downloads,
+            downloads: downloads, appState: appState,
             onDownloadFinished: { appState.refreshModels() },
             persist: persist,
             accessory: keepResidentToggle)
@@ -478,9 +478,7 @@ struct Model3DGenView: View {
     // MARK: - Sticky settings
 
     private func adoptUsePick() {
-        guard let preset = appState.takeMediaPick(.mesh, catalog: Model3DModelPreset.all, custom: {
-            CustomMediaModels.meshPreset(for: $0, from: server.allModels)
-        }) else { return }
+        guard let preset = appState.takeMediaPick(.mesh, catalog: Model3DModelPreset.all, custom: CustomMediaModels.meshPreset(for:from:)) else { return }
         lanModel = nil
         model = preset
         // Saved here as in the chooser: picking the current preset fires no onChange.
@@ -539,6 +537,7 @@ struct Model3DGenView: View {
     // MARK: - Generate
 
     private func tryGenerate() {
+        appState.mediaPick = nil
         guard let photoURL else { return }
         let req = Model3DGenRequest(
             model: model,

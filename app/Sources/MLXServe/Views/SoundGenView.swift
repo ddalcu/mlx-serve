@@ -93,7 +93,7 @@ struct SoundGenView: View {
                 capabilityOf: { _ in "Sound effects" },
                 resolveCustom: { [models = server.allModels] in CustomMediaModels.soundPreset(for: $0, from: models) },
                 bundleOf: { $0.bundle },
-                downloads: downloads,
+                downloads: downloads, appState: appState,
                 onDownloadFinished: { appState.refreshModels() },
                 persist: { snapshot.save() },
                 accessory: AnyView(
@@ -244,6 +244,7 @@ struct SoundGenView: View {
     }
 
     private func generate() {
+        appState.mediaPick = nil
         if RAMChecker.totalGB < model.approxRAMGB {
             showRAMWarning = true
             return
@@ -264,9 +265,7 @@ struct SoundGenView: View {
     }
 
     private func adoptUsePick() {
-        guard let preset = appState.takeMediaPick(.sound, catalog: SoundModelPreset.all, custom: {
-            CustomMediaModels.soundPreset(for: $0, from: server.allModels)
-        }) else { return }
+        guard let preset = appState.takeMediaPick(.sound, catalog: SoundModelPreset.all, custom: CustomMediaModels.soundPreset(for:from:)) else { return }
         lanModel = nil
         model = preset
         // Saved here as in the chooser: picking the current preset fires no onChange.

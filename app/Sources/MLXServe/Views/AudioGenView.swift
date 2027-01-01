@@ -444,7 +444,7 @@ struct VoiceGenView: View {
                 CustomMediaModels.audioPreset(for: $0, from: models)
             },
             bundleOf: { $0.bundle },
-            downloads: downloads,
+            downloads: downloads, appState: appState,
             onDownloadFinished: { appState.refreshModels() },
             persist: persist,
             accessory: keepResidentToggle)
@@ -686,9 +686,7 @@ struct VoiceGenView: View {
     // MARK: - Sticky settings
 
     private func adoptUsePick() {
-        guard let preset = appState.takeMediaPick(.voice, catalog: AudioModelPreset.allIncludingVoiceOnly, custom: {
-            CustomMediaModels.audioPreset(for: $0, from: server.allModels)
-        }) else { return }
+        guard let preset = appState.takeMediaPick(.voice, catalog: AudioModelPreset.allIncludingVoiceOnly, custom: CustomMediaModels.audioPreset(for:from:)) else { return }
         lanModel = nil
         model = preset
         // Saved here as in the chooser: picking the current preset fires no onChange.
@@ -721,6 +719,7 @@ struct VoiceGenView: View {
     // MARK: - Generate
 
     private func tryGenerate() {
+        appState.mediaPick = nil
         stopDictation() // the open mic would pick up the played result
         // A clip the pane is no longer showing must not still shape the
         // request: the same predicate decides both.

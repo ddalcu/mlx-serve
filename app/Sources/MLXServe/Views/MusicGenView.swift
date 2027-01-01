@@ -792,7 +792,7 @@ struct MusicGenView: View {
                 CustomMediaModels.musicPreset(for: $0, from: models)
             },
             bundleOf: { $0.bundle },
-            downloads: downloads,
+            downloads: downloads, appState: appState,
             onDownloadFinished: { appState.refreshModels() },
             persist: persist,
             accessory: keepResidentToggle)
@@ -1128,9 +1128,7 @@ struct MusicGenView: View {
     // MARK: - Sticky settings
 
     private func adoptUsePick() {
-        guard let preset = appState.takeMediaPick(.music, catalog: MusicModelPreset.all, custom: {
-            CustomMediaModels.musicPreset(for: $0, from: server.allModels)
-        }) else { return }
+        guard let preset = appState.takeMediaPick(.music, catalog: MusicModelPreset.all, custom: CustomMediaModels.musicPreset(for:from:)) else { return }
         lanModel = nil
         model = preset
         // Saved here as in the chooser: picking the current preset fires no onChange.
@@ -1331,12 +1329,14 @@ struct MusicGenView: View {
 
     private func startRadio() {
         guard !radioTheme.isBlank else { return }
+        appState.mediaPick = nil
         persist()
         radio.start(theme: radioTheme, template: currentRequest(), service: service, server: server,
                     downloads: downloads, appState: appState)
     }
 
     private func tryGenerate() {
+        appState.mediaPick = nil
         let req = currentRequest()
         persist()
         let total = RAMChecker.totalGB

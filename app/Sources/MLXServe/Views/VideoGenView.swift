@@ -451,7 +451,7 @@ struct VideoGenView: View {
                 CustomMediaModels.videoPreset(for: $0, from: models)
             },
             bundleOf: { $0.bundle },
-            downloads: downloads,
+            downloads: downloads, appState: appState,
             onDownloadFinished: {
                 appState.refreshModels()
                 speechPreset = Self.resolveSpeechPreset(models: server.allModels)
@@ -1890,6 +1890,7 @@ struct VideoGenView: View {
                         .buttonStyle(.bordered)
                     } else {
                         Button {
+                            appState.mediaPick = nil
                             tts.generate(AudioGenRequest(model: preset, text: speechText), server: server)
                         } label: {
                             Label(L10n.text(audioURL == nil ? "Create speech" : "Recreate speech"), systemImage: "waveform")
@@ -2468,7 +2469,7 @@ struct VideoGenView: View {
                 case .failed(let notice):
                     MediaFailureView(
                         notice: notice,
-                        onUnloadAndRetry: { service.unloadOtherModelsAndRetry(server: server) },
+                        onUnloadAndRetry: { appState.mediaPick = nil; service.unloadOtherModelsAndRetry(server: server) },
                         onShowLog: showLogWindow
                     )
                 }
@@ -2524,9 +2525,7 @@ struct VideoGenView: View {
     // MARK: - Sticky settings
 
     private func adoptUsePick() {
-        guard let preset = appState.takeMediaPick(.video, catalog: VideoModelPreset.all, custom: {
-            CustomMediaModels.videoPreset(for: $0, from: server.allModels)
-        }) else { return }
+        guard let preset = appState.takeMediaPick(.video, catalog: VideoModelPreset.all, custom: CustomMediaModels.videoPreset(for:from:)) else { return }
         lanModel = nil
         model = preset
         // Saved here as in the chooser: picking the current preset fires no onChange.
@@ -2747,6 +2746,7 @@ struct VideoGenView: View {
     /// (idle apps get paged out under pressure) — using it as a hard gate
     /// blocked legitimate runs, so we let the user override.
     private func tryGenerate() {
+        appState.mediaPick = nil
         let req = VideoGenRequest(
             model: model,
             prompt: prompt,

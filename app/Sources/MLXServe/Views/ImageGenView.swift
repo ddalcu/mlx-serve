@@ -431,7 +431,7 @@ struct ImageGenView: View {
                 CustomMediaModels.imagePreset(for: $0, from: models)
             },
             bundleOf: { $0.bundle },
-            downloads: downloads,
+            downloads: downloads, appState: appState,
             onDownloadFinished: { appState.refreshModels() },
             persist: persist,
             accessory: keepResidentToggle)
@@ -973,7 +973,7 @@ struct ImageGenView: View {
                 case .failed(let notice):
                     MediaFailureView(
                         notice: notice,
-                        onUnloadAndRetry: { service.unloadOtherModelsAndRetry(server: server) },
+                        onUnloadAndRetry: { appState.mediaPick = nil; service.unloadOtherModelsAndRetry(server: server) },
                         onShowLog: showLogWindow
                     )
                 }
@@ -1021,9 +1021,7 @@ struct ImageGenView: View {
     // MARK: - Sticky settings
 
     private func adoptUsePick() {
-        guard let preset = appState.takeMediaPick(.image, catalog: ImageModelPreset.all, custom: {
-            CustomMediaModels.imagePreset(for: $0, from: server.allModels)
-        }) else { return }
+        guard let preset = appState.takeMediaPick(.image, catalog: ImageModelPreset.all, custom: CustomMediaModels.imagePreset(for:from:)) else { return }
         lanModel = nil
         model = preset
         // Saved here as in the chooser: picking the current preset fires no onChange.
@@ -1145,6 +1143,7 @@ struct ImageGenView: View {
     /// out idle apps under unified-memory pressure, so a "5 GB free" reading
     /// rarely means the system can't allocate the working set.
     private func tryGenerate() {
+        appState.mediaPick = nil
         let req = ImageGenRequest(
             model: model,
             prompt: prompt,
