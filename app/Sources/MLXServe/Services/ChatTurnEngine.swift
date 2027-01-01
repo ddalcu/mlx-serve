@@ -1062,7 +1062,7 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
                         .map { "• **\($0.key)**: \($0.value)" }
                         .joined(separator: "\n")
                     let hint = self.mcpManager.sessions.isEmpty
-                        ? "No MCP servers are connected — the model has no MCP tools available for this turn. Open the gear icon on the MCP pill to fix or disable broken servers."
+                        ? "No MCP servers are connected — the model has no MCP tools available for this turn. In a chat without an agent, right-click the puzzle icon ▸ MCP Marketplace… to fix or disable broken servers."
                         : "Some MCP servers couldn't start. The model will only see tools from the ones that did connect."
                     let warning = ChatMessage(
                         role: .assistant,
@@ -1800,7 +1800,7 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
     private func notDownloadedNotice(repo: String, name: String, approxGB: String,
                                      window: String, lanId: String?) -> String? {
         guard lanId == nil, ServerManager.resolveModelDir(repo: repo) == nil, !appState.server.hasLocalModel(repo) else { return nil }
-        return "The \(window.lowercased()) model “\(name)” isn't downloaded yet, so I can't make that. Open the \(window) generation window once (menu-bar tray ▸ \(window)) to download it (~\(approxGB) GB), then ask me again."
+        return "The \(window.lowercased()) model “\(name)” isn't downloaded yet, so I can't make that. Open the \(window) generation window once (menu-bar tray ▸ \(window == "Music" ? "Audio ▸ Music" : window)) to download it (~\(approxGB) GB), then ask me again."
     }
 
     private func runImageTool(_ args: [String: String],

@@ -141,5 +141,7 @@ final class VoiceMenuEngineTests: XCTestCase {
         let reason = VoiceCloneMenuModel.kokoroUnavailableReason(kokoroDownloaded: false)
         XCTAssertTrue(reason?.lowercased().contains("download") == true,
                       "a dead row must say what to DO about it")
+        XCTAssertTrue(reason?.contains("Settings ▸ \(SettingsCategory.voice.title)") == true,
+                      "it must name the Settings section as the sidebar shows it")
     }
 }

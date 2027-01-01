@@ -654,7 +654,7 @@ struct VoiceGenView: View {
         stopDictation() // one mic user at a time
         Task {
             guard await AudioRecorder.requestPermission() else {
-                refError = "Microphone access denied. Enable it in System Settings ▸ Privacy ▸ Microphone."
+                refError = "Microphone access denied. Enable it in System Settings ▸ Privacy & Security ▸ Microphone."
                 return
             }
             do { try recorder.start() }

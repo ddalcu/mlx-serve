@@ -74,7 +74,7 @@ enum VoiceCloneMenuModel {
     /// Why the Kokoro rows are disabled; nil when it can speak.
     static func kokoroUnavailableReason(kokoroDownloaded: Bool) -> String? {
         kokoroDownloaded ? nil
-            : "Requires the Kokoro voice model — download it in Settings ▸ Voice."
+            : "Requires the Kokoro voice model — download it in Settings ▸ Voice & Transcribe."
     }
 
     /// Longest clip name the tray will render. The label is a FILENAME the user

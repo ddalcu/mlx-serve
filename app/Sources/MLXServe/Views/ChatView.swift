@@ -2735,14 +2735,15 @@ struct ChatDetailView: View {
         let onFork: (() -> Void)? = ChatFork.isForkable(session?.messages ?? [], at: m.id)
             ? { appState.forkSession(sessionId, from: m.id) }
             : nil
+        // The page is the settings file's answer at the CLICK, not the row's:
+        // an override can be written while the card is on screen.
         return MessageBubble(
             message: m,
             sources: sourcesFor(m),
             liveTokens: m.isStreaming ? chatEngine.liveCompletionTokens(for: sessionId) : 0,
             onIncreaseContext: {
                 let path = appState.selectedModelPath
-                let has = ModelSettingsFile.load().override(for: path)?.hasSettings ?? false
-                switch ContextIncreaseTarget.resolve(hasOverride: has) {
+                switch ContextIncreaseTarget.resolve(for: path) {
                 case .modelSettings:
                     modelSettings = ModelSettingsRequest(path: path, title: ModelDisplayName.pretty((path as NSString).lastPathComponent))
                 case .appSettings:
@@ -4485,7 +4486,7 @@ struct MessageBubble: View {
     var sources: [WebSource] = []
     /// Tokens this reply has streamed so far; 0 once it is finished.
     var liveTokens: Int = 0
-    /// Opens Settings at the context control, for the overflow card's button.
+    /// Opens the context control, for the overflow card's button.
     /// Defaults to a no-op so surfaces that only DISPLAY a transcript (the task
     /// run viewer) don't have to route an action they have no window for.
     var onIncreaseContext: () -> Void = {}

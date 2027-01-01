@@ -392,7 +392,7 @@ enum AgentPrompt {
         if !toolListing.isEmpty {
             prompt += "\n\n# Available MCP servers\n\n\(toolListing)"
         } else {
-            prompt += "\n\nNote: no MCP servers are currently connected. The user can enable servers via the gear icon on the MCP toggle."
+            prompt += "\n\nNote: no MCP servers are currently connected. The user can enable servers in a chat without an agent, by right-clicking the puzzle icon ▸ MCP Marketplace…"
         }
         return prompt
     }

@@ -12,7 +12,7 @@ description: Create, build, test, install, update and remove an mlx-serve plugin
 |---|---|---|
 | What | A dylib built OUTSIDE this repo from the plugin kit | A folder in this repo: `src/plugins/<name>/` |
 | Where it lives | The author's machine (`~/.mlx-serve/plugins/`), or the `CommunityServe/plugins` repo | The mlx-serve codebase itself |
-| Availability | Only where installed; the user turns plugins on (Settings ▸ Server, or `plugins.json`) | Always built in, on for every user, every release |
+| Availability | Only where installed; the user turns plugins on (Models ▸ Plugins, or `plugins.json`) | Always built in, on for every user, every release |
 | Sharing | Stay local, or open a PR to https://github.com/CommunityServe/plugins so others can discover it | PR to https://github.com/ddalcu/mlx-serve |
 | Review | Community repo's own bar (its `AGENTS.md`) | Rigorous code review by the maintainers; can be DENIED |
 | Bar to meet | Passes `plugin check`; refuses what it cannot serve | Everything in `AGENTS.md` + `src/plugins/AGENTS.md`: TDD, parity oracle, kernel contracts, lint 0, bf16 + quantized packs, app catalog |
@@ -122,7 +122,7 @@ HOME=$H ./zig-out/bin/mlx-serve --serve --host 127.0.0.1 --port 18083 --model <p
 
 `./zig-out/bin/mlx-serve plugin install <dylib>` (shows hash and signer; `--yes` confirms a quarantined download)
 writes `~/.mlx-serve/plugins/<name>.dylib` + `<name>.json` (the receipt). The user turns plugins on in the app
-(Settings ▸ Server, a switch per plugin) or, with the app quit, `"enabled": true` in `~/.mlx-serve/plugins.json`.
+(Models ▸ Plugins, a switch per plugin) or, with the app quit, `"enabled": true` in `~/.mlx-serve/plugins.json`.
 Plugins load at server start and are never unloaded: restart the server (in-app restart, or `FAST_DEV=1 bash
 app/build.sh ko` when rebuilding the app anyway).
 

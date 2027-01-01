@@ -7,7 +7,7 @@ struct DecisionsWindow: View {
         if let path = appState.decisionsModelPath {
             DecisionsPane(modelPath: path).id(path)
         } else {
-            Text("Pick a decision model in Models \u{2192} Downloaded and press Use.")
+            Text("Pick a decision model in Models \u{2192} My Models and press Use.")
                 .font(.app(.callout))
                 .padding(40)
         }
