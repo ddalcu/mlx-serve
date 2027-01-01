@@ -47,6 +47,8 @@ enum UpdateResult: Equatable {
     case upToDate
     /// The repo is not on Hugging Face (or holds none of the model's files): a local conversion or copy.
     case localCopy
+    /// Hugging Face answers 401 for a private repo and for a name that does not exist.
+    case inaccessible
     case update(PackUpdate)
     case skipped(String)
     case failed
@@ -62,6 +64,8 @@ struct UpdateCheck: Equatable {
 
 enum PackUpdateCheck {
     static let interval: TimeInterval = 24 * 3600
+
+    static func folderKey(_ path: String) -> String { (path as NSString).resolvingSymlinksInPath }
 
     /// What a pack's download would fetch: the whole pack, less its `drafter/`
     /// when the socket is switched off.
@@ -94,13 +98,7 @@ enum PackUpdateCheck {
     /// What to check for a local model. Another tool's folder is never written
     /// into; without a source marker the repo is guessed from the folder name.
     static func target(for m: LocalModel, marker: PackSource?, drafterOff: Bool) -> UpdateTarget {
-        switch m.source {
-        case .lmStudio: return .skipped("managed by LM Studio")
-        case .huggingFace: return .skipped("managed by the Hugging Face cache")
-        case .mtplx: return .skipped("managed by MTPLX")
-        case .osaurus: return .skipped("managed by Osaurus")
-        case .mlxServe, .custom: break
-        }
+        if let reason = ownershipSkipReason(for: m.source) { return .skipped(reason) }
         guard let repo = marker?.repo ?? ModelCard.repoId(localName: m.name) else { return .skipped("no Hugging Face name") }
         if let quant = m.quantFile { return .check(repo: repo, selection: .gguf(quant)) }
         if let sub = marker?.subfolder { return .check(repo: repo, selection: .variant(sub)) }
@@ -110,6 +108,16 @@ enum PackUpdateCheck {
             return .check(repo: repo, selection: .media(comp.selection))
         }
         return .check(repo: repo, selection: .chat(drafter: !drafterOff))
+    }
+
+    static func ownershipSkipReason(for source: LocalModelSource) -> String? {
+        switch source {
+        case .lmStudio: "managed by LM Studio"
+        case .huggingFace: "managed by the Hugging Face cache"
+        case .mtplx: "managed by MTPLX"
+        case .osaurus: "managed by Osaurus"
+        case .mlxServe, .custom: nil
+        }
     }
 
     /// The listing's files a selection covers, as local paths with their sizes.
@@ -154,29 +162,84 @@ enum PackUpdateCheck {
         return lines.joined(separator: "\n") + note
     }
 
-    /// "2 updates, 4 local copies, 3 skipped" for the My Models footer.
+    /// The alert body when nothing has an update: how many are current, then each model that was not compared and why.
+    static func noUpdatesMessage(_ checks: [String: UpdateCheck], models: [LocalModel]) -> String {
+        var current = 0, checked = 0
+        var missing: [String] = [], skipped: [String] = [], denied: [String] = [], failed: [String] = []
+        for m in models {
+            switch checks[m.id]?.result {
+            case .upToDate: current += 1; checked += 1
+            case .localCopy: missing.append(m.displayLabel); checked += 1
+            case .skipped(let why): skipped.append("\(m.displayLabel) (\(L10n.text(why)))"); checked += 1
+            case .inaccessible: denied.append(m.displayLabel); checked += 1
+            case .failed: failed.append(m.displayLabel); checked += 1
+            case .update: checked += 1
+            case nil: skipped.append(m.displayLabel)
+            }
+        }
+        guard checked > 0 else { return L10n.text("No models were checked.") }
+        func section(_ title: String, _ names: [String]) -> String? {
+            guard !names.isEmpty else { return nil }
+            return ([title] + names.prefix(5) + (names.count > 5 ? [L10n.format("and %lld more", Int64(names.count - 5))] : [])).joined(separator: "\n")
+        }
+        let count = current == 0 ? nil
+            : L10n.format(current == 1 ? "%lld model is up to date." : "%lld models are up to date.", Int64(current))
+        let message = [count,
+                section(L10n.text("Hugging Face has no files for this model:"), missing),
+                section(L10n.text("Private or not on Hugging Face:"), denied),
+                section(L10n.text("Not checked:"), skipped),
+                section(L10n.text("Couldn't check. Try again later:"), failed)]
+            .compactMap { $0 }.joined(separator: "\n\n")
+        return message.isEmpty ? L10n.text("No models were checked.") : message
+    }
+
+    /// "2 updates, 9 up to date, 4 with no files on Hugging Face, 3 not checked" for the My Models footer.
     static func summary(_ results: [UpdateResult]) -> String {
-        var counts = [0, 0, 0, 0]
+        summary(results, unchecked: 0)
+    }
+
+    private static func summary(_ results: [UpdateResult], unchecked: Int) -> String {
+        var counts = [0, 0, 0, 0, 0, 0]
         for r in results {
             switch r {
             case .update: counts[0] += 1
-            case .localCopy: counts[1] += 1
-            case .skipped: counts[2] += 1
-            case .failed: counts[3] += 1
-            case .upToDate: break
+            case .upToDate: counts[1] += 1
+            case .localCopy: counts[2] += 1
+            case .skipped: counts[3] += 1
+            case .failed: counts[4] += 1
+            case .inaccessible: counts[5] += 1
             }
         }
+        counts[3] += unchecked
+        guard counts[1] < results.count + unchecked else { return L10n.text("All up to date") }
         var parts: [String] = []
         if counts[0] > 0 { parts.append(L10n.format(counts[0] == 1 ? "%lld update" : "%lld updates", Int64(counts[0]))) }
-        if counts[1] > 0 { parts.append(L10n.format(counts[1] == 1 ? "%lld local copy" : "%lld local copies", Int64(counts[1]))) }
-        if counts[2] > 0 { parts.append(L10n.format("%lld skipped", Int64(counts[2]))) }
-        if counts[3] > 0 { parts.append(L10n.format("%lld failed", Int64(counts[3]))) }
-        return parts.isEmpty ? L10n.text("All up to date") : parts.joined(separator: ", ")
+        if counts[1] > 0 { parts.append(L10n.format("%lld up to date", Int64(counts[1]))) }
+        if counts[2] > 0 { parts.append(L10n.format("%lld with no files on Hugging Face", Int64(counts[2]))) }
+        if counts[3] > 0 { parts.append(L10n.format("%lld not checked", Int64(counts[3]))) }
+        if counts[4] > 0 { parts.append(L10n.format("%lld failed", Int64(counts[4]))) }
+        if counts[5] > 0 { parts.append(L10n.format("%lld private or not on Hugging Face", Int64(counts[5]))) }
+        return parts.joined(separator: ", ")
+    }
+
+    static func summary(_ checks: [String: UpdateCheck], models: [LocalModel]) -> String? {
+        let results = models.compactMap { checks[$0.id]?.result }
+        return results.isEmpty ? nil : summary(results, unchecked: models.count - results.count)
+    }
+
+    static func uncheckedTag(_ result: UpdateResult?) -> (label: String, help: String)? {
+        switch result {
+        case .skipped(let why): return (L10n.text("Not checked"), L10n.text("Not checked:") + " " + L10n.text(why))
+        case .inaccessible: return (L10n.text("Private or missing"), L10n.text("Hugging Face has no public repo with this name. It may be private, or a copy that is only on this Mac."))
+        case .failed: return (L10n.text("Check failed"), L10n.text("Couldn't check for updates. Try again later."))
+        default: return nil
+        }
     }
 
     /// A listing's HTTP status and the wanted files, judged against `dir`.
     static func classify(status: Int, wanted: [(String, Int64)], inDir dir: String) -> UpdateResult {
-        if status == 401 || status == 404 { return .localCopy }
+        if status == 401 || status == 403 { return .inaccessible }
+        if status == 404 { return .localCopy }
         guard status == 200 else { return .failed }
         guard !wanted.isEmpty else { return .localCopy }
         return pending(wanted, inDir: dir).map { .update($0) } ?? .upToDate
@@ -235,7 +298,7 @@ extension DownloadManager {
         if case .chat(true) = selection, !wanted.contains(where: { $0.0.hasPrefix(DrafterGems.packFolder + "/") }) {
             selection = .chat(drafter: false)
         }
-        var dir = m.path
+        var dir = base
         if case .gguf = selection, let rel = wanted.first?.0 {
             dir = m.path.hasSuffix("/" + rel) ? String(m.path.dropLast(rel.count + 1)) : base
         }
@@ -244,16 +307,33 @@ extension DownloadManager {
     }
 
     /// Refresh one pack's listing and pending update. `force` skips the daily gate.
-    func checkPackUpdate(repoId: String, dir: String, force: Bool = false) async {
-        guard Self.isCheckable(repoId: repoId, dir: dir) else { return }
-        let key = "packUpdateChecked." + repoId
+    func checkPackUpdate(repoId: String, dir: String, source: LocalModelSource? = nil, force: Bool = false) async {
+        guard PackUpdateCheck.isChecked(repoId: repoId),
+              FileManager.default.fileExists(atPath: (dir as NSString).appendingPathComponent("config.json")) else { return }
+        let key = "packUpdateChecked." + PackUpdateCheck.folderKey(dir)
         let last = UserDefaults.standard.object(forKey: key) as? Date
         guard force || PackUpdateCheck.isDue(lastChecked: last) else { return }
         guard let entries = await fetchListing(repoId: repoId) else { return }
         UserDefaults.standard.set(Date(), forKey: key)
         packListings[repoId] = PackUpdateCheck.sizes(entries)
-        let drafterOff = ModelSettingsFile.load().override(for: dir)?.drafter == "off"
-        packUpdates[repoId] = PackUpdateCheck.pending(PackUpdateCheck.wanted(entries, withDrafter: !drafterOff), inDir: dir)
+        // Another app's pack is never offered an update, but its drafter menu still needs the listing.
+        if let source, PackUpdateCheck.ownershipSkipReason(for: source) != nil { return }
+        judge(repoId: repoId, dir: dir, entries: entries, packUpdateRequested: true)
+    }
+
+    /// Rechecks this folder's pack and model updates against a fresh listing and today's drafter setting.
+    func judge(repoId: String, dir: String, entries: [[String: Any]], drafterOff override: Bool? = nil, packUpdateRequested: Bool = false) {
+        let key = PackUpdateCheck.folderKey(dir)
+        let drafterOff = override ?? (ModelSettingsFile.load().override(for: key)?.drafter == "off")
+        if packUpdateRequested || packUpdates[key] != nil {
+            packUpdates[key] = PackUpdateCheck.pending(PackUpdateCheck.wanted(entries, withDrafter: !drafterOff), inDir: dir)
+        }
+        let drafter = !drafterOff && entries.contains { ($0["path"] as? String)?.hasPrefix(DrafterGems.packFolder + "/") == true }
+        for (id, var check) in updateChecks where check.repo == repoId && PackUpdateCheck.folderKey(check.dir) == key {
+            if case .chat = check.selection { check.selection = .chat(drafter: drafter) }
+            check.result = PackUpdateCheck.classify(status: 200, wanted: PackUpdateCheck.wanted(entries, selection: check.selection), inDir: dir)
+            updateChecks[id] = check
+        }
     }
 
     /// Daily sweep over every local chat pack and downloaded gem worth checking.
@@ -262,14 +342,10 @@ extension DownloadManager {
         packSweepRunning = true
         defer { packSweepRunning = false }
         for m in models where m.quantFile == nil && m.isChatPickable {
-            await checkPackUpdate(repoId: m.name, dir: m.path)
+            await checkPackUpdate(repoId: m.name, dir: m.path, source: m.source)
         }
         for repo in Self.downloadedGemRepos() {
             await checkPackUpdate(repoId: repo, dir: Self.gemDir(repo: repo))
         }
-    }
-
-    private static func isCheckable(repoId: String, dir: String) -> Bool {
-        PackUpdateCheck.isChecked(repoId: repoId) && FileManager.default.fileExists(atPath: (dir as NSString).appendingPathComponent("config.json"))
     }
 }

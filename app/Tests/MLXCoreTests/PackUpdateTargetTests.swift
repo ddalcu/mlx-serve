@@ -55,9 +55,104 @@ final class PackUpdateTargetTests: XCTestCase {
     func testMissingOnHuggingFaceIsALocalCopy() throws {
         let dir = try tempDir()
         XCTAssertEqual(PackUpdateCheck.classify(status: 404, wanted: [], inDir: dir), .localCopy)
-        XCTAssertEqual(PackUpdateCheck.classify(status: 401, wanted: [], inDir: dir), .localCopy)
+        XCTAssertEqual(PackUpdateCheck.classify(status: 401, wanted: [], inDir: dir), .inaccessible)
+        XCTAssertEqual(PackUpdateCheck.classify(status: 403, wanted: [], inDir: dir), .inaccessible)
         XCTAssertEqual(PackUpdateCheck.classify(status: 200, wanted: [], inDir: dir), .localCopy, "a repo with none of our files is not our source")
         XCTAssertEqual(PackUpdateCheck.classify(status: 503, wanted: [("config.json", 1)], inDir: dir), .failed)
+    }
+
+    func testARepoHoldingOnlyOtherQuantsSaysItHasNoFilesForThisModel() throws {
+        let dir = try tempDir()
+        let entries = [entry("m-Q4_K_M.gguf", 4), entry("README.md", 1)]
+        let wanted = PackUpdateCheck.wanted(entries, selection: .gguf("m-Q8_0.gguf"))
+        XCTAssertTrue(wanted.isEmpty, "the public repo exists, but not the selected quant")
+        let m = model("org/m", quantFile: "m-Q8_0.gguf")
+        let check = UpdateCheck(result: PackUpdateCheck.classify(status: 200, wanted: wanted, inDir: dir),
+                                repo: "org/m", dir: dir, selection: .gguf("m-Q8_0.gguf"))
+        let checks = [m.id: check]
+        XCTAssertEqual(PackUpdateCheck.noUpdatesMessage(checks, models: [m]), """
+            Hugging Face has no files for this model:
+            org/m · Q8_0
+            """)
+        XCTAssertEqual(PackUpdateCheck.summary(checks, models: [m]), "1 with no files on Hugging Face")
+    }
+
+    func testAnInaccessibleRepoHasItsOwnResult() throws {
+        let m = model("org/private")
+        let checks = [m.id: UpdateCheck(result: .inaccessible)]
+        XCTAssertEqual(PackUpdateCheck.noUpdatesMessage(checks, models: [m]), """
+            Private or not on Hugging Face:
+            org/private
+            """)
+        XCTAssertEqual(PackUpdateCheck.summary(checks, models: [m]), "1 private or not on Hugging Face")
+        XCTAssertEqual(PackUpdateCheck.uncheckedTag(.inaccessible)?.label, "Private or missing")
+        XCTAssertEqual(PackUpdateCheck.uncheckedTag(.inaccessible)?.help,
+                       "Hugging Face has no public repo with this name. It may be private, or a copy that is only on this Mac.")
+    }
+
+    func testAModelWithNoCheckResultIsNotDroppedFromTheSummary() {
+        let checked = model("org/checked"), added = model("org/added")
+        let checks = [checked.id: UpdateCheck(result: .upToDate)]
+        XCTAssertEqual(PackUpdateCheck.summary(checks, models: [checked, added]), "1 up to date, 1 not checked")
+        XCTAssertEqual(PackUpdateCheck.noUpdatesMessage(checks, models: [checked, added]), """
+            1 model is up to date.
+
+            Not checked:
+            org/added
+            """)
+    }
+
+    func testNoUpdatesNamesEveryModelItCouldNotCheckAndWhy() {
+        let models = [model("org/current"), model("mine/copy"), model("org/theirs", source: .mtplx), model("org/offline")]
+        let results: [UpdateResult] = [.upToDate, .localCopy, .skipped("managed by MTPLX"), .failed]
+        let checks = Dictionary(uniqueKeysWithValues: zip(models, results).map { ($0.id, UpdateCheck(result: $1)) })
+        XCTAssertEqual(PackUpdateCheck.noUpdatesMessage(checks, models: models), """
+            1 model is up to date.
+
+            Hugging Face has no files for this model:
+            mine/copy
+
+            Not checked:
+            org/theirs (managed by MTPLX)
+
+            Couldn't check. Try again later:
+            org/offline
+            """)
+    }
+
+    func testALongListOfUncheckedModelsIsCutWithACount() {
+        let models = (1...7).map { model("mine/copy\($0)") }
+        let checks = Dictionary(uniqueKeysWithValues: models.map { ($0.id, UpdateCheck(result: .localCopy)) })
+        let message = PackUpdateCheck.noUpdatesMessage(checks, models: models)
+        XCTAssertTrue(message.hasSuffix("mine/copy5\nand 2 more"), message)
+        XCTAssertFalse(message.contains("up to date"), "nothing was compared")
+    }
+
+    func testTheFooterSaysHowManyAreCurrent() {
+        XCTAssertEqual(PackUpdateCheck.summary([.upToDate, .upToDate, .localCopy, .skipped("x")]),
+                       "2 up to date, 1 with no files on Hugging Face, 1 not checked")
+        XCTAssertEqual(PackUpdateCheck.summary([.upToDate]), "All up to date")
+    }
+
+    func testNoUpdatesStillSaysSomethingWhenNothingWasChecked() {
+        XCTAssertEqual(PackUpdateCheck.noUpdatesMessage([:], models: []), "No models were checked.")
+        XCTAssertEqual(PackUpdateCheck.noUpdatesMessage([:], models: [model()]), "No models were checked.")
+    }
+
+    func testTheFooterCountsOnlyModelsThatStillExist() {
+        let kept = model("org/kept"), deleted = model("org/deleted")
+        let checks = [kept.id: UpdateCheck(result: .upToDate), deleted.id: UpdateCheck(result: .localCopy)]
+        XCTAssertEqual(PackUpdateCheck.summary(checks, models: [kept]), "All up to date")
+        XCTAssertNil(PackUpdateCheck.summary(checks, models: []))
+    }
+
+    func testARowSaysWhenItsCheckFailedOrWasSkipped() {
+        XCTAssertEqual(PackUpdateCheck.uncheckedTag(.failed)?.label, "Check failed")
+        XCTAssertEqual(PackUpdateCheck.uncheckedTag(.failed)?.help, "Couldn't check for updates. Try again later.")
+        XCTAssertEqual(PackUpdateCheck.uncheckedTag(.skipped("managed by MTPLX"))?.label, "Not checked")
+        XCTAssertEqual(PackUpdateCheck.uncheckedTag(.skipped("managed by MTPLX"))?.help, "Not checked: managed by MTPLX")
+        XCTAssertNil(PackUpdateCheck.uncheckedTag(.upToDate))
+        XCTAssertNil(PackUpdateCheck.uncheckedTag(nil))
     }
 
     func testAddedAndReplacedFilesAreCountedApart() throws {

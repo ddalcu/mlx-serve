@@ -909,8 +909,8 @@ private struct MyModelsPane: View {
                     .buttonStyle(.link)
                     .font(.app(.caption))
                     .help("Compare every model with its Hugging Face repo")
-                    if !downloads.updateChecks.isEmpty {
-                        Text(verbatim: PackUpdateCheck.summary(downloads.updateChecks.values.map(\.result)))
+                    if let line = PackUpdateCheck.summary(downloads.updateChecks, models: appState.localModels) {
+                        Text(verbatim: line)
                             .font(.app(.caption))
                             .foregroundStyle(.secondary)
                     }
@@ -930,7 +930,7 @@ private struct MyModelsPane: View {
                 } else {
                     Button("Update All") {
                         for item in sweepItems {
-                            downloads.applyUpdate(item.check, for: item.model) { appState.refreshModels() }
+                            downloads.startUpdate(item.check) { appState.refreshModels() }
                         }
                     }
                     .keyboardShortcut(.defaultAction)
@@ -938,7 +938,7 @@ private struct MyModelsPane: View {
                 }
             } message: {
                 Text(verbatim: sweepItems.isEmpty
-                     ? PackUpdateCheck.summary(downloads.updateChecks.values.map(\.result))
+                     ? PackUpdateCheck.noUpdatesMessage(downloads.updateChecks, models: appState.localModels)
                      : PackUpdateCheck.sweepMessage(sweepItems))
             }
         }
@@ -2137,14 +2137,14 @@ private struct LocalModelRow: View {
     /// The manual check's verdict, else the daily check's pending update.
     private var updateCheck: UpdateCheck? {
         if let check = downloads.updateChecks[model.id] { return check }
-        guard let update = downloads.packUpdates[model.name] else { return nil }
+        guard let update = downloads.packUpdates[PackUpdateCheck.folderKey(model.path)] else { return nil }
         let drafter = downloads.packListings[model.name]?.keys.contains { $0.hasPrefix(DrafterGems.packFolder + "/") } ?? false
         let off = settingsOverride?.drafter == "off"
         return UpdateCheck(result: .update(update), repo: model.name, dir: model.path, selection: .chat(drafter: drafter && !off))
     }
 
     private func applyUpdate(_ check: UpdateCheck) {
-        downloads.applyUpdate(check, for: model) { appState.refreshModels() }
+        downloads.startUpdate(check) { appState.refreshModels() }
     }
 
     private func performDelete() {
@@ -2236,7 +2236,15 @@ private struct LocalModelRow: View {
                         .foregroundStyle(.secondary)
                         .padding(.horizontal, 5).padding(.vertical, 1)
                         .background(Color.secondary.opacity(0.12), in: Capsule())
-                        .help("Not on Hugging Face under this name, so there is nothing to update from.")
+                        .help("Hugging Face has no files for this model, so there is nothing to update from.")
+                }
+                if let tag = PackUpdateCheck.uncheckedTag(downloads.updateChecks[model.id]?.result) {
+                    Text(verbatim: tag.label)
+                        .font(.app(.caption2).weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 5).padding(.vertical, 1)
+                        .background(Color.secondary.opacity(0.12), in: Capsule())
+                        .help(tag.help)
                 }
                 if model.kind != .drafter, !model.isSupportedArchitecture {
                     Text("Unsupported")
