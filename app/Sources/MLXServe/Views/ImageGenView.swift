@@ -69,6 +69,7 @@ struct ImageGenView: View {
     /// applyQualityDefaults) which would clobber the just-restored
     /// steps/resolution — so every reset + persist is guarded on this.
     @State private var hydrating: Bool = false
+    @State private var unresolvedId: String?
     /// Hydrate exactly once per window lifetime (the first `.onAppear`).
     @State private var didHydrate: Bool = false
     /// True while a drag carrying a file is hovering the source-image section
@@ -99,7 +100,10 @@ struct ImageGenView: View {
             // the picker (discovery lands seconds after the server boots).
             if server.status == .running { Task { await server.refreshModels() } }
         }
-        .onChange(of: server.allModels.map(\.name)) { _, _ in adoptUsePick() }
+        .onChange(of: appState.mediaRowsKey(busy: service.isRunning)) { _, _ in
+            adoptUsePick()
+            appState.reselect($unresolvedId, $model, $hydrating, busy: service.isRunning, ImageGenSettings.load().resolvedModel)
+        }
         .onDisappear { appState.mediaPick = nil }
         // One persistence site for every sticky control: what is captured in
         // `stickySnapshot` is sticky by construction.
@@ -433,7 +437,7 @@ struct ImageGenView: View {
             bundleOf: { $0.bundle },
             downloads: downloads, appState: appState,
             onDownloadFinished: { appState.refreshModels() },
-            persist: persist,
+            persist: { unresolvedId = nil; persist() },
             accessory: keepResidentToggle)
         .onChange(of: model) { _, _ in guard !hydrating else { return }; applyModelDefaults() }
     }
@@ -1023,6 +1027,7 @@ struct ImageGenView: View {
     private func adoptUsePick() {
         guard let preset = appState.takeMediaPick(.image, catalog: ImageModelPreset.all, custom: CustomMediaModels.imagePreset(for:from:)) else { return }
         lanModel = nil
+        unresolvedId = nil
         model = preset
         // Saved here as in the chooser: picking the current preset fires no onChange.
         persist()
@@ -1036,6 +1041,7 @@ struct ImageGenView: View {
         let s = ImageGenSettings.load()
         model = s.resolvedModel(models: appState.mediaRows())
         lanModel = LanPick.lanId(s.modelId)
+        unresolvedId = lanModel != nil || model.id == s.modelId ? nil : s.modelId
         quality = s.quality
         // The fields are the canvas. A blob that stored a PRESET row rather
         // than a typed size opens on that row's numbers, so nobody's saved
@@ -1079,7 +1085,7 @@ struct ImageGenView: View {
     /// to persist, and by `persist()` to save.
     private var stickySnapshot: ImageGenSettings {
         var s = ImageGenSettings()
-        s.modelId = LanPick.persisted(lanModel: lanModel, presetId: model.id)
+        s.modelId = unresolvedId ?? LanPick.persisted(lanModel: lanModel, presetId: model.id)
         s.quality = quality
         // The typed pair IS the canvas, saved as the Custom sentinel that every
         // reader wanting numbers (the chat's `generate_image` among them)

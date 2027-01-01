@@ -176,6 +176,7 @@ struct VoiceGenView: View {
     @State private var keepResident: Bool = false
     /// Hydration guard — see ImageGenView for the full rationale.
     @State private var hydrating: Bool = false
+    @State private var unresolvedId: String?
     @State private var didHydrate: Bool = false
 
     var body: some View {
@@ -199,16 +200,9 @@ struct VoiceGenView: View {
         }
         .onChange(of: model) { _, _ in guard !hydrating else { return }; persist() }
         .onChange(of: stickySnapshot) { _, _ in guard !hydrating else { return }; persist() }
-        .onChange(of: server.allModels.map(\.name)) { _, _ in
+        .onChange(of: appState.mediaRowsKey(busy: service.isRunning)) { _, _ in
             adoptUsePick()
-            let s = AudioGenSettings.load()
-            guard lanModel == nil, model.id != s.modelId else { return }
-            let resolved = s.resolvedModel(models: appState.mediaRows())
-            if resolved.id != model.id {
-                hydrating = true
-                model = resolved
-                DispatchQueue.main.async { hydrating = false }
-            }
+            appState.reselect($unresolvedId, $model, $hydrating, busy: service.isRunning, AudioGenSettings.load().resolvedModel)
         }
         .onChange(of: service.phase) { _, phase in
             // A new generation stops whatever is still playing.
@@ -446,7 +440,7 @@ struct VoiceGenView: View {
             bundleOf: { $0.bundle },
             downloads: downloads, appState: appState,
             onDownloadFinished: { appState.refreshModels() },
-            persist: persist,
+            persist: { unresolvedId = nil; persist() },
             accessory: keepResidentToggle)
         .onChange(of: model) { _, _ in guard !hydrating else { return }; persist() }
     }
@@ -688,6 +682,7 @@ struct VoiceGenView: View {
     private func adoptUsePick() {
         guard let preset = appState.takeMediaPick(.voice, catalog: AudioModelPreset.allIncludingVoiceOnly, custom: CustomMediaModels.audioPreset(for:from:)) else { return }
         lanModel = nil
+        unresolvedId = nil
         model = preset
         // Saved here as in the chooser: picking the current preset fires no onChange.
         persist()
@@ -697,6 +692,7 @@ struct VoiceGenView: View {
         let s = AudioGenSettings.load()
         model = s.resolvedModel(models: appState.mediaRows())
         lanModel = LanPick.lanId(s.modelId)
+        unresolvedId = lanModel != nil || model.id == s.modelId ? nil : s.modelId
         keepResident = s.keepResident
         text = s.text
         // The clip is a temp transcode; only restore it while it still exists.
@@ -707,7 +703,7 @@ struct VoiceGenView: View {
     /// blob, so a single `onChange` persists all of it.
     private var stickySnapshot: AudioGenSettings {
         var s = AudioGenSettings()
-        s.modelId = LanPick.persisted(lanModel: lanModel, presetId: model.id)
+        s.modelId = unresolvedId ?? LanPick.persisted(lanModel: lanModel, presetId: model.id)
         s.keepResident = keepResident
         s.text = text
         s.refAudioPath = refAudioURL?.path

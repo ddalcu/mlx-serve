@@ -109,6 +109,7 @@ struct VideoGenView: View {
     @State private var turbo: Bool = false
     /// Hydration guard — see ImageGenView for the full rationale.
     @State private var hydrating: Bool = false
+    @State private var unresolvedId: String?
     @State private var didHydrate: Bool = false
     /// True while a drag carrying a file hovers the first-frame section —
     /// drives that section's dashed-border highlight (see `MediaDropTarget`).
@@ -153,7 +154,10 @@ struct VideoGenView: View {
             // the picker (discovery lands seconds after the server boots).
             if server.status == .running { Task { await server.refreshModels() } }
         }
-        .onChange(of: server.allModels.map(\.name)) { _, _ in adoptUsePick() }
+        .onChange(of: appState.mediaRowsKey(busy: service.isRunning)) { _, _ in
+            adoptUsePick()
+            appState.reselect($unresolvedId, $model, $hydrating, busy: service.isRunning, VideoGenSettings.load().resolvedModel)
+        }
         .onDisappear { appState.mediaPick = nil }
         // ONE observation of the whole blob (the Music pane's mechanism):
         // anything in `stickySnapshot` is sticky by construction.
@@ -456,7 +460,7 @@ struct VideoGenView: View {
                 appState.refreshModels()
                 speechPreset = Self.resolveSpeechPreset(models: server.allModels)
             },
-            persist: persist,
+            persist: { unresolvedId = nil; persist() },
             status: AnyView(residencyRow),
             accessory: keepResidentToggle)
         .onChange(of: model) { _, _ in guard !hydrating else { return }; applyModelDefaults(); persist() }
@@ -2527,6 +2531,7 @@ struct VideoGenView: View {
     private func adoptUsePick() {
         guard let preset = appState.takeMediaPick(.video, catalog: VideoModelPreset.all, custom: CustomMediaModels.videoPreset(for:from:)) else { return }
         lanModel = nil
+        unresolvedId = nil
         model = preset
         // Saved here as in the chooser: picking the current preset fires no onChange.
         persist()
@@ -2536,6 +2541,7 @@ struct VideoGenView: View {
         let s = VideoGenSettings.load()
         model = s.resolvedModel(models: appState.mediaRows())
         lanModel = LanPick.lanId(s.modelId)
+        unresolvedId = lanModel != nil || model.id == s.modelId ? nil : s.modelId
         quality = s.quality
         // The fields are the canvas now. A blob from a build that stored a
         // PRESET row rather than a typed size opens on that row's numbers, so
@@ -2628,7 +2634,7 @@ struct VideoGenView: View {
     /// one `onChange` covers all of them.
     private var stickySnapshot: VideoGenSettings {
         var s = VideoGenSettings()
-        s.modelId = LanPick.persisted(lanModel: lanModel, presetId: model.id)
+        s.modelId = unresolvedId ?? LanPick.persisted(lanModel: lanModel, presetId: model.id)
         s.quality = quality
         // Always the Custom sentinel: the typed pair IS the canvas, and every
         // reader that wants numbers (the chat's `generate_video` among them)

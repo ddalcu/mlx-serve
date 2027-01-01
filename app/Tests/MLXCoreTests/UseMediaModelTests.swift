@@ -12,6 +12,8 @@ final class UseMediaModelTests: XCTestCase {
     override func setUp() {
         super.setUp()
         _ = NSApplication.shared
+        // SwiftUI builds its accessibility tree only when asked, and `shown` reads it.
+        setAccessibility(true)
         saved = keys.reduce(into: [:]) { $0[$1] = UserDefaults.standard.object(forKey: $1) }
         keys.forEach { UserDefaults.standard.removeObject(forKey: $0) }
         // Enough for any pack, so Generate starts on a small Mac too.
@@ -20,8 +22,13 @@ final class UseMediaModelTests: XCTestCase {
 
     override func tearDown() {
         RAMChecker.totalGBOverride = nil
+        setAccessibility(false)
         keys.forEach { UserDefaults.standard.set(saved[$0], forKey: $0) }
         super.tearDown()
+    }
+
+    private func setAccessibility(_ on: Bool) {
+        NSApp.accessibilitySetValue(on, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
     }
 
     /// Mounts a pane and lets its hydrate and deferred work run.
@@ -106,19 +113,286 @@ final class UseMediaModelTests: XCTestCase {
     }
 
     /// Presets the pane does not list by name are still the family of the folder on disk.
-    func testUnlistedCatalogPacksAreSelectedWithTheServerStopped() throws {
-        for (preset, modelType) in [(ImageModelPreset.mageFlowTurbo, "mage_flow"),
-                                    (.mageFlowEditTurbo, "mage_flow"), (.krea2Raw, "krea2_raw")] {
+    func testAnUnlistedCatalogPackIsSelectedWithTheServerStopped() throws {
+        let preset = ImageModelPreset.krea2Raw
+        let app = AppState(startServerAtLaunch: false)
+        _ = try use(.image, preset.repo, "krea2_raw", app)
+        mount(ImageGenView().environmentObject(app.imageGen), app)
+
+        let s = ImageGenSettings.load()
+        XCTAssertEqual(s.modelId, preset.repo)
+        XCTAssertEqual(s.steps, preset.settings(preset.defaultQuality).steps)
+    }
+
+    /// Mage-Flow ships no config.json, so the folder scan does not list it: only the server can say what it is.
+    func testAPackWithNoConfigIsSelectedOnceTheServerListsIt() throws {
+        for preset in [ImageModelPreset.mageFlowTurbo, .mageFlowEditTurbo] {
             UserDefaults.standard.removeObject(forKey: "imageGenSettings")
             let app = AppState(startServerAtLaunch: false)
-            _ = try use(.image, preset.repo, modelType, app)
-            mount(ImageGenView().environmentObject(app.imageGen), app)
+            let root = NSTemporaryDirectory() + "use-media-" + UUID().uuidString
+            addTeardownBlock { try? FileManager.default.removeItem(atPath: root) }
+            let dir = root + "/" + preset.repo
+            try FileManager.default.createDirectory(atPath: dir + "/transformer", withIntermediateDirectories: true)
+            try "{}".write(toFile: dir + "/model_index.json", atomically: true, encoding: .utf8)
+            try Data(count: 2 << 20).write(to: URL(fileURLWithPath: dir + "/transformer/model.safetensors"))
+            app.downloads.customRoot = root
 
-            let s = ImageGenSettings.load()
-            XCTAssertEqual(s.modelId, preset.repo)
-            XCTAssertEqual(s.steps, preset.settings(preset.defaultQuality).steps, preset.repo)
-            XCTAssertEqual(s.resolvedModel(models: [row(preset.repo, modelType)]).variant, preset.variant)
+            app.pickMediaModel(.image, id: preset.repo)
+            mount(ImageGenView().environmentObject(app.imageGen), app) { _ in
+                app.server.allModels = [row(preset.repo, "mage_flow")]
+                settle()
+            }
+            XCTAssertEqual(ImageGenSettings.load().modelId, preset.repo)
+            XCTAssertEqual(ImageGenSettings.load().steps, preset.settings(preset.defaultQuality).steps, preset.repo)
         }
+    }
+
+    /// Every string the window shows, as accessibility reads it.
+    private func shown(_ element: Any) -> [String] {
+        guard let node = element as? NSObject else { return [] }
+        func read(_ name: String) -> Any? {
+            let selector = NSSelectorFromString(name)
+            return node.responds(to: selector) ? node.perform(selector)?.takeUnretainedValue() : nil
+        }
+        let own = ["accessibilityLabel", "accessibilityValue"].compactMap { read($0) as? String }
+        return own + (read("accessibilityChildren") as? [Any] ?? []).flatMap { shown($0) }
+    }
+
+    /// The saved model is unknown when the page opens and known while it is still open.
+    private func openThenArrive<V: View>(_ view: V, _ app: AppState, _ id: String, fallback: String,
+                                         saved: () -> String, edit: (NSWindow) -> Void, arrive: () throws -> Void,
+                                         file: StaticString = #filePath, line: UInt = #line) {
+        mount(view, app) { window in
+            XCTAssertTrue(shown(window).contains(fallback), "default not shown", file: file, line: line)
+            XCTAssertFalse(shown(window).contains(id), "claims the saved model", file: file, line: line)
+            edit(window)
+            XCTAssertEqual(saved(), id, "the default was saved over the pick", file: file, line: line)
+            do { try arrive() } catch { XCTFail("\(error)", file: file, line: line) }
+            settle()
+            XCTAssertTrue(shown(window).contains(id), "did not move to the saved model", file: file, line: line)
+            XCTAssertEqual(saved(), id, file: file, line: line)
+        }
+        app.server.allModels = []
+    }
+
+    private func pickResolution(_ window: NSWindow) {
+        guard let control = window.contentView.flatMap({ find(NSSegmentedControl.self, in: $0) }) else {
+            return XCTFail("no segmented control")
+        }
+        control.selectedSegment = 1
+        control.sendAction(control.action, to: control.target)
+        settle()
+    }
+
+    func testAnUnknownSavedModelIsKeptAndSelectedWhenItArrives() throws {
+        let app = AppState(startServerAtLaunch: false)
+
+        var image = ImageGenSettings()
+        image.modelId = "me/late-image"
+        image.save()
+        openThenArrive(ImageGenView().environmentObject(app.imageGen), app, "me/late-image",
+                       fallback: ImageModelPreset.flux2Klein4B_Q4.name,
+                       saved: { ImageGenSettings.load().modelId }, edit: typeIntoTheDraft,
+                       // The first folder scan landing after the page opened.
+                       arrive: { _ = try onDisk("me/late-image", "krea2_turbo", app) })
+
+        var video = VideoGenSettings()
+        video.modelId = "me/late-video"
+        video.save()
+        openThenArrive(VideoGenView().environmentObject(app.videoGen), app, "me/late-video",
+                       fallback: VideoModelPreset.ltx23Q4.name,
+                       saved: { VideoGenSettings.load().modelId }, edit: typeIntoTheDraft,
+                       arrive: { app.server.allModels = [row("me/late-video", "minimax_h3")] })
+
+        var voice = AudioGenSettings()
+        voice.modelId = "me/late-voice"
+        voice.save()
+        openThenArrive(VoiceGenView().environmentObject(app.audioGen), app, "me/late-voice",
+                       fallback: AudioModelPreset.qwen3TTS06B8bit.name,
+                       saved: { AudioGenSettings.load().modelId }, edit: typeIntoTheDraft,
+                       arrive: { app.server.allModels = [row("me/late-voice", "kokoro")] })
+
+        var music = MusicGenSettings()
+        music.modelId = "me/late-music"
+        music.save()
+        openThenArrive(MusicGenView().environmentObject(app.musicGen), app, "me/late-music",
+                       fallback: MusicModelPreset.acestepXLTurbo8bit.name,
+                       saved: { MusicGenSettings.load().modelId }, edit: typeIntoTheDraft,
+                       arrive: { app.server.allModels = [row("me/late-music", "yue2")] })
+
+        var sound = SoundGenSettings()
+        sound.modelId = "me/late-sound"
+        sound.save()
+        openThenArrive(SoundGenView().environmentObject(app.soundGen), app, "me/late-sound",
+                       fallback: SoundModelPreset.stableAudio3SmallSFX.name,
+                       saved: { SoundGenSettings.load().modelId }, edit: typeIntoTheDraft,
+                       arrive: { app.server.allModels = [row("me/late-sound", "stable_audio3")] })
+
+        var mesh = Model3DGenSettings()
+        mesh.modelId = "me/late-mesh"
+        mesh.showAdvanced = true
+        mesh.save()
+        openThenArrive(Model3DGenView().environmentObject(app.model3dGen), app, "me/late-mesh",
+                       fallback: Model3DModelPreset.recommended.name,
+                       saved: { Model3DGenSettings.load().modelId }, edit: pickResolution,
+                       arrive: { app.server.allModels = [row("me/late-mesh", "hunyuan3d")] })
+    }
+
+    /// An edit's typed canvas is not restored from disk, so selecting the late model must not restore again.
+    func testSelectingALateModelKeepsTypedCanvasAndPrompt() throws {
+        let app = AppState(startServerAtLaunch: false)
+        let source = NSTemporaryDirectory() + "use-media-" + UUID().uuidString + ".png"
+        addTeardownBlock { try? FileManager.default.removeItem(atPath: source) }
+        let bitmap = try XCTUnwrap(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 640, pixelsHigh: 640,
+                                                    bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                                                    colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0))
+        try XCTUnwrap(bitmap.representation(using: .png, properties: [:])).write(to: URL(fileURLWithPath: source))
+        var image = ImageGenSettings()
+        image.modelId = "me/late-image"
+        image.sourcePath = source
+        image.save()
+
+        mount(ImageGenView().environmentObject(app.imageGen), app) { window in
+            func fields(_ view: NSView) -> [NSTextField] {
+                ((view as? NSTextField).map { [$0] } ?? []) + view.subviews.flatMap(fields)
+            }
+            guard let width = window.contentView.flatMap({ fields($0).first { $0.isEditable && $0.stringValue == "640" } }) else {
+                return XCTFail("no width field")
+            }
+            window.makeFirstResponder(width)
+            guard let editor = width.currentEditor() as? NSTextView else { return XCTFail("width is not editable") }
+            editor.selectAll(nil)
+            editor.insertText("768", replacementRange: editor.selectedRange())
+            settle()
+            typeIntoTheDraft(window)
+            app.server.allModels = [row("me/late-image", "flux2")]
+            settle()
+            XCTAssertTrue(shown(window).contains("me/late-image"), "did not move to the saved model")
+            XCTAssertEqual(width.stringValue, "768")
+            let prompt = window.contentView.flatMap { find(NSTextView.self, in: $0)?.string }
+            XCTAssertTrue(prompt?.contains("edited") == true)
+        }
+    }
+
+    /// Generate ran with the default, so the row must not switch to the saved model until it ends.
+    func testARunningGenerationKeepsItsModelOnScreen() throws {
+        let app = AppState(startServerAtLaunch: false)
+        // "Starting" makes a generation wait instead of launching a server.
+        app.server.status = .starting
+        func check<V: View, S: Encodable>(_ view: V, _ key: String, _ settings: S, _ id: String, _ architecture: String,
+                                          running: () -> Bool, start: () -> Void, cancel: () -> Void) throws {
+            UserDefaults.standard.set(try JSONEncoder().encode(settings), forKey: key)
+            mount(view, app) { window in
+                start()
+                settle()
+                app.server.allModels = [row(id, architecture)]
+                settle()
+                XCTAssertTrue(running(), "\(key) generation ended early")
+                XCTAssertFalse(shown(window).contains(id), "\(key) claims the saved model mid-generation")
+                cancel()
+                settle()
+                XCTAssertTrue(shown(window).contains(id), "\(key) did not move to it afterwards")
+            }
+            app.server.allModels = []
+        }
+        let peer = "m@studio"
+
+        var image = ImageGenSettings()
+        image.modelId = "me/late-image"
+        try check(ImageGenView().environmentObject(app.imageGen), "imageGenSettings", image, image.modelId, "krea2_turbo",
+                  running: { app.imageGen.isRunning },
+                  start: { app.imageGen.generate(ImageGenRequest(model: .flux2Klein4B_Q4, prompt: "a fox", width: 512,
+                                                                 height: 512, steps: 4, lanModelId: peer), server: app.server) },
+                  cancel: { app.imageGen.cancel() })
+
+        var video = VideoGenSettings()
+        video.modelId = "me/late-video"
+        try check(VideoGenView().environmentObject(app.videoGen), "videoGenSettings", video, video.modelId, "minimax_h3",
+                  running: { app.videoGen.isRunning },
+                  start: { app.videoGen.generate(VideoGenRequest(model: .ltx23Q4, prompt: "a fox", width: 512, height: 512,
+                                                                 numFrames: 25, fps: 24, mode: .oneStage, steps: 8,
+                                                                 cfgScale: 1, lanModelId: peer), server: app.server) },
+                  cancel: { app.videoGen.cancel() })
+
+        var voice = AudioGenSettings()
+        voice.modelId = "me/late-voice"
+        try check(VoiceGenView().environmentObject(app.audioGen), "audioGenSettings", voice, voice.modelId, "kokoro",
+                  running: { app.audioGen.isRunning },
+                  start: { app.audioGen.generate(AudioGenRequest(model: .qwen3TTS06B8bit, text: "hello", lanModelId: peer),
+                                                 server: app.server) },
+                  cancel: { app.audioGen.cancel() })
+
+        var music = MusicGenSettings()
+        music.modelId = "me/late-music"
+        try check(MusicGenView().environmentObject(app.musicGen), "musicGenSettings", music, music.modelId, "yue2",
+                  running: { app.musicGen.isRunning },
+                  start: { app.musicGen.generate(MusicGenRequest(model: .acestepXLTurbo8bit, prompt: "a waltz",
+                                                                 instrumental: true, lanModelId: peer), server: app.server) },
+                  cancel: { app.musicGen.cancel() })
+
+        var sound = SoundGenSettings()
+        sound.modelId = "me/late-sound"
+        try check(SoundGenView().environmentObject(app.soundGen), "soundGenSettings", sound, sound.modelId, "stable_audio3",
+                  running: { app.soundGen.isRunning },
+                  start: { app.soundGen.generate(SoundGenRequest(model: .stableAudio3SmallSFX, prompt: "rain", lanModelId: peer),
+                                                 server: app.server) },
+                  cancel: { app.soundGen.cancel() })
+
+        var mesh = Model3DGenSettings()
+        mesh.modelId = "me/late-mesh"
+        try check(Model3DGenView().environmentObject(app.model3dGen), "model3dGenSettings", mesh, mesh.modelId, "hunyuan3d",
+                  running: { app.model3dGen.isRunning },
+                  start: { app.model3dGen.generate(Model3DGenRequest(model: .recommended, photoPath: #filePath,
+                                                                     lanModelId: peer), server: app.server) },
+                  cancel: { app.model3dGen.cancel() })
+    }
+
+    /// A deleted model must not hold the page, even when the choice is the default already shown.
+    func testUsingAnotherModelReplacesADeletedOne() throws {
+        let app = AppState(startServerAtLaunch: false)
+        func replace<V: View, S: Codable>(_ view: V, _ modality: MediaModality, _ key: String,
+                                          _ settings: S, _ repo: String, saved: () -> String, _ id: String) throws {
+            UserDefaults.standard.set(try JSONEncoder().encode(settings), forKey: key)
+            app.pickMediaModel(modality, id: repo)
+            mount(view, app)
+            XCTAssertEqual(saved(), id, key)
+        }
+
+        let image = ImageModelPreset.flux2Klein4B_Q4
+        var imageSettings = ImageGenSettings()
+        imageSettings.modelId = "me/deleted"
+        try replace(ImageGenView().environmentObject(app.imageGen), .image, "imageGenSettings", imageSettings,
+                    image.repo, saved: { ImageGenSettings.load().modelId }, image.id)
+
+        let video = VideoModelPreset.ltx23Q4
+        var videoSettings = VideoGenSettings()
+        videoSettings.modelId = "me/deleted"
+        try replace(VideoGenView().environmentObject(app.videoGen), .video, "videoGenSettings", videoSettings,
+                    video.repo, saved: { VideoGenSettings.load().modelId }, video.id)
+
+        let voice = AudioModelPreset.qwen3TTS06B8bit
+        var voiceSettings = AudioGenSettings()
+        voiceSettings.modelId = "me/deleted"
+        try replace(VoiceGenView().environmentObject(app.audioGen), .voice, "audioGenSettings", voiceSettings,
+                    voice.repo, saved: { AudioGenSettings.load().modelId }, voice.id)
+
+        let music = MusicModelPreset.acestepXLTurbo8bit
+        var musicSettings = MusicGenSettings()
+        musicSettings.modelId = "me/deleted"
+        try replace(MusicGenView().environmentObject(app.musicGen), .music, "musicGenSettings", musicSettings,
+                    music.repo, saved: { MusicGenSettings.load().modelId }, music.id)
+
+        let sound = SoundModelPreset.stableAudio3SmallSFX
+        var soundSettings = SoundGenSettings()
+        soundSettings.modelId = "me/deleted"
+        try replace(SoundGenView().environmentObject(app.soundGen), .sound, "soundGenSettings", soundSettings,
+                    sound.repo, saved: { SoundGenSettings.load().modelId }, sound.id)
+
+        let mesh = Model3DModelPreset.recommended
+        var meshSettings = Model3DGenSettings()
+        meshSettings.modelId = "me/deleted"
+        try replace(Model3DGenView().environmentObject(app.model3dGen), .mesh, "model3dGenSettings", meshSettings,
+                    mesh.repo, saved: { Model3DGenSettings.load().modelId }, mesh.id)
     }
 
     private func find<T: NSView>(_ type: T.Type, in view: NSView) -> T? {
@@ -372,6 +646,13 @@ final class UseMediaModelTests: XCTestCase {
         app.server.allModels = [ModelInfo(name: "me/my-krea", quantBits: 4, layers: 0, hiddenSize: 0,
                                           vocabSize: 0, contextLength: 0, modelMaxTokens: 0, architecture: "krea2")]
         app.pickMediaModel(.image, id: "my-krea", path: "/models/me/my-krea")
+        mount(ImageGenView().environmentObject(app.imageGen), app)
+
+        XCTAssertEqual(ImageGenSettings.load().modelId, "me/my-krea")
+
+        // A flat folder of the same last name, listed first, is a different model.
+        app.server.allModels.insert(row("my-krea", "flux2"), at: 0)
+        app.pickMediaModel(.image, id: "me/my-krea", path: "/models/me/my-krea")
         mount(ImageGenView().environmentObject(app.imageGen), app)
 
         XCTAssertEqual(ImageGenSettings.load().modelId, "me/my-krea")

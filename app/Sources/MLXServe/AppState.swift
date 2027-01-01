@@ -588,12 +588,27 @@ class AppState: ObservableObject {
         return server.allModels.filter { $0.lanPeer == nil } + standIns + server.allModels.filter { $0.lanPeer != nil }
     }
 
+    /// Changes when an unknown saved model may be selectable: new server rows or folders, or a generation ending.
+    func mediaRowsKey(busy: Bool) -> [[String]] { [server.allModels.map(\.name), localModels.map(\.path), ["\(busy)"]] }
+
+    /// Selects a saved model once it can be found, without restoring fields edited since the pane opened.
+    func reselect<P: Identifiable>(_ unresolved: Binding<String?>, _ model: Binding<P>, _ hydrating: Binding<Bool>,
+                                   busy: Bool, _ resolve: ([ModelInfo]) -> P) where P.ID == String {
+        guard let id = unresolved.wrappedValue, !busy else { return }
+        let found = resolve(mediaRows())
+        guard found.id == id else { return }
+        hydrating.wrappedValue = true
+        model.wrappedValue = found
+        unresolved.wrappedValue = nil
+        DispatchQueue.main.async { hydrating.wrappedValue = false }
+    }
+
     /// The model a "Use" click named, until its pane selects it.
     var mediaPick: (modality: MediaModality, id: String, path: String?)?
 
-    /// `path` names a pack on disk: the server's own id for it wins over the folder's name.
+    /// An id the server lists is used as is. Otherwise its own id for the pack at `path` wins over the folder's name.
     func pickMediaModel(_ modality: MediaModality, id: String, path: String? = nil) {
-        let served = path.flatMap { ModelSettingsApply.row(for: $0, in: server.allModels.filter { $0.lanPeer == nil })?.name }
+        let served = server.hasLocalModel(id) ? nil : path.flatMap { ModelSettingsApply.row(for: $0, in: server.allModels.filter { $0.lanPeer == nil })?.name }
         mediaPick = (modality, served ?? id, path)
     }
 

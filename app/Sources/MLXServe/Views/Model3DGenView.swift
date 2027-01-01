@@ -44,6 +44,7 @@ struct Model3DGenView: View {
     @State private var pendingRequest: Model3DGenRequest? = nil
     /// Hydration guard — see ImageGenView for the full rationale.
     @State private var hydrating: Bool = false
+    @State private var unresolvedId: String?
     @State private var didHydrate: Bool = false
     /// True while a drag carrying a file hovers the photo section — drives its
     /// dashed-border highlight and the well's fill (see `MediaDropTarget`).
@@ -64,7 +65,10 @@ struct Model3DGenView: View {
             // the picker (discovery lands seconds after the server boots).
             if server.status == .running { Task { await server.refreshModels() } }
         }
-        .onChange(of: server.allModels.map(\.name)) { _, _ in adoptUsePick() }
+        .onChange(of: appState.mediaRowsKey(busy: service.isRunning)) { _, _ in
+            adoptUsePick()
+            appState.reselect($unresolvedId, $model, $hydrating, busy: service.isRunning, Model3DGenSettings.load().resolvedModel)
+        }
         .onDisappear { appState.mediaPick = nil }
         // ONE observation of the whole blob (the Music pane's mechanism):
         // anything in `stickySnapshot` is sticky by construction.
@@ -157,7 +161,7 @@ struct Model3DGenView: View {
             bundleOf: { $0.bundle },
             downloads: downloads, appState: appState,
             onDownloadFinished: { appState.refreshModels() },
-            persist: persist,
+            persist: { unresolvedId = nil; persist() },
             accessory: keepResidentToggle)
     }
 
@@ -480,6 +484,7 @@ struct Model3DGenView: View {
     private func adoptUsePick() {
         guard let preset = appState.takeMediaPick(.mesh, catalog: Model3DModelPreset.all, custom: CustomMediaModels.meshPreset(for:from:)) else { return }
         lanModel = nil
+        unresolvedId = nil
         model = preset
         // Saved here as in the chooser: picking the current preset fires no onChange.
         persist()
@@ -489,6 +494,7 @@ struct Model3DGenView: View {
         let s = Model3DGenSettings.load()
         model = s.resolvedModel(models: appState.mediaRows())
         lanModel = LanPick.lanId(s.modelId)
+        unresolvedId = lanModel != nil || model.id == s.modelId ? nil : s.modelId
         steps = s.steps
         guidance = s.guidance
         resolution = s.resolution
@@ -512,7 +518,7 @@ struct Model3DGenView: View {
     /// `onChange` watches this rather than each field.
     private var stickySnapshot: Model3DGenSettings {
         var s = Model3DGenSettings()
-        s.modelId = LanPick.persisted(lanModel: lanModel, presetId: model.id)
+        s.modelId = unresolvedId ?? LanPick.persisted(lanModel: lanModel, presetId: model.id)
         s.steps = steps
         s.guidance = guidance
         s.resolution = resolution
