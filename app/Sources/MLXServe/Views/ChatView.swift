@@ -3193,6 +3193,7 @@ struct ChatDetailView: View {
         // it must land on the incoming chat's draft, not the outgoing one's.
         .onChange(of: sessionId) { _, _ in
             pendingIntentPrompt = nil
+            guard draftChat != nil else { return }   // closed: `onAppear` loads it
             stashDraft()
             restoreDraft()
         }
@@ -4037,12 +4038,14 @@ struct ChatDetailView: View {
 
     private func restoreDraft() {
         draftChat = sessionId
-        appState.composerDrafts.onScreen = { items, chat in
-            guard chat == draftChat else { return false }
-            pendingImages += items.images
-            pendingDocs += items.docs
-            pendingVideos += items.videos
-            pendingAudio += items.audio
+        // Bindings, not `self`: this outlives the view, and holding its recorder would leave the microphone on.
+        appState.composerDrafts.onScreen = { [draftChat = $draftChat, images = $pendingImages, docs = $pendingDocs,
+                                              videos = $pendingVideos, audio = $pendingAudio] items, chat in
+            guard chat == draftChat.wrappedValue else { return false }
+            images.wrappedValue += items.images
+            docs.wrappedValue += items.docs
+            videos.wrappedValue += items.videos
+            audio.wrappedValue += items.audio
             return true
         }
         let draft = appState.composerDrafts.draft(for: sessionId)
@@ -4083,6 +4086,8 @@ struct ChatDetailView: View {
     }
 
     private func restoreSteeringNote() {
+        // Off screen it waits in the engine: coming back reloads the draft over this field.
+        guard draftChat == sessionId else { return }
         guard let draft = chatEngine.restoreSteeringNote(
             for: sessionId, into: inputText, hasMarkedText: composerHasMarkedText) else { return }
         inputText = draft

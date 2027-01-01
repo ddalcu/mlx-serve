@@ -611,6 +611,19 @@ extension ToolsToggleLiveTests {
         }
     }
 
+    func testANoteWhoseReplyStopsWhileTheWindowIsClosedComesBack() async throws {
+        let (dir, _) = try workspace()
+        let appState = try windowApp(script: [["content": "done", "delay": 20]])
+        let a = agentChat(appState, dir: dir, title: "A")
+        let window = chatWindow(appState)
+        defer { window.close(); appState.chatEngine.stop() }
+        try await open(a, appState)
+        try await regenerate(a, appState, window)
+        appState.chatEngine.setSteeringNote("also check the tests", for: a)
+        try await closedMeanwhile(window) { appState.chatEngine.stop(sessionId: a) }
+        XCTAssertEqual(try composer(in: window).string, "also check the tests")
+    }
+
     /// Drops a picture on the middle of the chat, the way a drag ends.
     private func dropPicture(on window: NSWindow) throws {
         let bitmap = try XCTUnwrap(NSBitmapImageRep(
