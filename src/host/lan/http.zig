@@ -125,7 +125,7 @@ const LAN_PEER_WAIT_MS: i64 = 15_000;
 pub fn handleLanProxy(allocator: std.mem.Allocator, stream: *Conn, l: *lan_mod.Lan, method: []const u8, raw_path: []const u8, headers: []const u8, body: []const u8, raw_model: ?[]const u8, full_id: []const u8) !void {
     const rid = lan_mod.splitRemoteId(full_id).?;
     if (!l.discover) {
-        try sendErrorResponse(allocator, stream, "404 Not Found", "model_not_found", "This id names a LAN peer's model, but LAN discovery is off on this server — start it with --lan-discover (app: Settings > LAN Sharing > Use models shared by other Macs)", 404);
+        try sendErrorResponse(allocator, stream, "404 Not Found", "model_not_found", "This id names a LAN peer's model, but LAN discovery is off on this server — start it with --lan-discover (app: Settings > Cluster > Use models shared by other Macs)", 404);
         return;
     }
     const deadline = nowMsMonotonic(stream.io) + LAN_PEER_WAIT_MS;

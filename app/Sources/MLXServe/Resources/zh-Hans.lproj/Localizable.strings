@@ -1578,7 +1578,7 @@
 "Speaking… (tap the orb to interrupt)" = "正在说话…（点按圆球可打断）";
 "Speaks with the app's voice (Settings ▸ Voice & Transcribe)." = "使用应用的语音（设置 ▸ 语音与转写）。";
 "Speculative Decoding" = "投机解码";
-"Speculative-decoding drafter — pairs with a Gemma 4 base model in Settings, not loadable on its own." = "投机解码草稿模型 —— 需在设置中与 Gemma 4 基础模型搭配使用，无法单独加载。";
+"Speculative-decoding drafter — pairs with a base model in Model Settings ▸ Speculation, not loadable on its own." = "投机解码草稿模型 —— 需在“模型设置 ▸ 推测解码”中与基础模型搭配使用，无法单独加载。";
 "Speech & sound" = "语音与声音";
 "Speech recognition unavailable for this locale." = "当前语言区域不支持语音识别。";
 "Spotlight-style prompt panel on %@: summon it from any app, ask the local model, and press ⌘↩ to continue in the chat window. If nothing happens on %@, macOS may be using it for input-source switching (System Settings → Keyboard → Keyboard Shortcuts → Input Sources)." = "%@ 上的 Spotlight 式提示词面板：在任何应用中唤出它，向本地模型提问，按 ⌘↩ 即可在聊天窗口中继续。如果在 %@ 上没有任何反应，macOS 可能把它用于切换输入法（系统设置 → 键盘 → 键盘快捷键 → 输入法）。";

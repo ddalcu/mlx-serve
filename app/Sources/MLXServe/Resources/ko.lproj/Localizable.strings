@@ -380,7 +380,7 @@
 "End the %@ session?" = "%@ 세션을 종료하겠습니까?";
 "Autonomy" = "자율 실행";
 "Engine the selected model runs on" = "선택한 모델이 실행되는 엔진";
-"Speculative-decoding drafter — pairs with a Gemma 4 base model in Settings, not loadable on its own." = "추측 디코딩용 드래프트 모델입니다. 설정에서 Gemma 4 기본 모델과 함께 사용하며, 단독으로는 로드할 수 없습니다.";
+"Speculative-decoding drafter — pairs with a base model in Model Settings ▸ Speculation, not loadable on its own." = "추측 디코딩용 드래프트 모델입니다. 모델 설정 ▸ Speculation에서 기본 모델과 함께 지정하며, 단독으로는 로드할 수 없습니다.";
 "until the server restarts. Higher values use more memory." = "서버가 다시 시작될 때까지 유지합니다. 값이 클수록 메모리를 더 사용합니다.";
 "Slack Team ID" = "Slack 팀 ID";
 "Select or create a working directory" = "작업 디렉토리 선택 또는 생성";

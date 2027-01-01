@@ -2190,7 +2190,7 @@ private struct LocalModelRow: View {
                         .foregroundStyle(.purple)
                         .padding(.horizontal, 5).padding(.vertical, 1)
                         .background(Color.purple.opacity(0.15), in: Capsule())
-                        .help("Speculative-decoding drafter — pairs with a Gemma 4 base model in Settings, not loadable on its own.")
+                        .help("Speculative-decoding drafter — pairs with a base model in Model Settings ▸ Speculation, not loadable on its own.")
                 }
             }
             // The id itself, under the readable name.
