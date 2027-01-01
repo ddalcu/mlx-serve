@@ -21,9 +21,19 @@ pub const mix_nax_source = kernelSource("plugins/deepseek_v41/kernels/hc_mix_nax
 pub const mix_nax_threads = 512;
 pub const prefill_key = "hc_mix_nax+trunk_int8_g64_t6_lt8192";
 
+pub const mix_simd_source = kernelSource("plugins/deepseek_v41/kernels/hc_mix_simd.metal");
+pub const mix_simd_threads = 512;
+pub const mix_simd_rows = 32;
+pub const mix_simd_key = "hc_mix_simd_f32";
+
 pub fn mixNaxDevice() bool {
     const dev = @import("../../../mlx/device.zig").device();
     return dev.nax and dev.gen == 17 and dev.dies == 2;
+}
+
+pub fn mixSimdDevice() bool {
+    const dev = @import("../../../mlx/device.zig").device();
+    return !dev.nax and dev.gen >= 15;
 }
 
 /// The attention side's launch (hc_mix's threadgroups, then each row group's hc_norm threadgroup).

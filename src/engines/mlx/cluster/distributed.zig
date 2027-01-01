@@ -812,7 +812,7 @@ fn mib(b: u64) i32 {
 /// `OP_FORWARD`'s header: the hidden rows' shape, the position they start at, their dtype, and whether the last rank
 /// sends the result back to rank 0 (field 7: 1 = it does not).
 fn forwardHeader(sh: []const c_int, offset: usize, dtype: mlx.mlx_dtype, returns: bool) Msg {
-    return .{ OP_FORWARD, sh[0], sh[1], @intCast(offset & 0x7fffffff), @intCast(offset >> 31), sh[2], @backingInt(dtype), @intFromBool(!returns) };
+    return .{ OP_FORWARD, sh[0], sh[1], splitLo(offset), splitHi(offset), sh[2], @backingInt(dtype), @intFromBool(!returns) };
 }
 
 /// What a worker reports on joining: its memory, then its host name (`name_len` bytes).
@@ -1402,7 +1402,7 @@ pub fn propsJson(allocator: std.mem.Allocator) ![]u8 {
     const g = cluster().group orelse return allocator.dupe(u8, "");
     var mb: [64]u8 = undefined;
     return std.fmt.allocPrint(allocator, ",\"cluster\":{{\"mode\":\"{s}\",\"model\":{f},\"joined\":{},\"planned\":false,\"worker_ready\":false,\"worker_model\":\"{s}\",\"worker_gone\":{},\"size\":{d},\"missing_ranks\":\"{s}\",\"lost_rank\":{d}}}", .{
-        @tagName(g.mode),                                   std.json.fmt(std.fs.path.basename(g.model), .{}), cluster().joined.load(.acquire), workerCopyName(), worker_gone.load(.acquire), g.size,
+        @tagName(g.mode),                                               std.json.fmt(std.fs.path.basename(g.model), .{}), cluster().joined.load(.acquire), workerCopyName(), worker_gone.load(.acquire), g.size,
         missingRanks(cluster().bells_seen.load(.acquire), g.size, &mb), cluster().lost_rank.load(.acquire),
     });
 }
@@ -1446,9 +1446,9 @@ fn clusterJson(allocator: std.mem.Allocator, p: *const Peer) ![]u8 {
     const w = p.worker();
     const w1 = workerSpan(p, 1);
     return std.fmt.allocPrint(allocator, ",\"cluster\":{{\"mode\":\"{s}\",\"model\":{f},\"joined\":{},\"planned\":{},\"worker_ready\":{},\"layers\":{d},\"here\":[{d},{d}],\"worker\":[{d},{d}],\"expert_shards\":{d},\"worker_free_mib\":{d},\"worker_total_mib\":{d},\"exchanges\":{d},\"worker_name\":{f},\"worker_speed\":{d:.2},\"link_gbps\":{d:.1},\"last_job\":{f},\"split_rows\":[{d},{d}],\"worker_model\":\"{s}\",\"worker_gone\":{},\"size\":{d},\"lost_rank\":{d},\"workers\":[{s}]}}", .{
-        @tagName(p.mode),           std.json.fmt(std.fs.path.basename(p.model), .{}),                     cluster().joined.load(.acquire),  p.planned,               p.ready,              sp.total,                  sp.start,                          sp.end,
-        w1.start,                   w1.end,                                                               if (p.shard) |sh| sh.size else 0, w.hello.avail_mib,       w.hello.total_mib,    p.exchanges,               std.json.fmt(p.workerName(), .{}), speed,
-        p.link_bytes_per_us / 1000, std.json.fmt(cluster().last_job_buf[0..cluster().last_job_len], .{}), cluster().last_split[0],          cluster().last_split[1], workerCopyName(),     worker_gone.load(.acquire), p.link.size,                       cluster().lost_rank.load(.acquire),
+        @tagName(p.mode),           std.json.fmt(std.fs.path.basename(p.model), .{}),                     cluster().joined.load(.acquire),  p.planned,               p.ready,           sp.total,                   sp.start,                          sp.end,
+        w1.start,                   w1.end,                                                               if (p.shard) |sh| sh.size else 0, w.hello.avail_mib,       w.hello.total_mib, p.exchanges,                std.json.fmt(p.workerName(), .{}), speed,
+        p.link_bytes_per_us / 1000, std.json.fmt(cluster().last_job_buf[0..cluster().last_job_len], .{}), cluster().last_split[0],          cluster().last_split[1], workerCopyName(),  worker_gone.load(.acquire), p.link.size,                       cluster().lost_rank.load(.acquire),
         workers.written(),
     });
 }
@@ -1975,7 +1975,7 @@ fn plan(self: *Peer, config: *const model_mod.ModelConfig, model_dir: []const u8
 /// DeepSeek-V4.1 tensor: what rank 0 tells every worker, its choices for the group as its own load makes them.
 fn dsv41TensorPlan(config: *const model_mod.ModelConfig, stages: bool) !Plan {
     const n = config.num_hidden_layers;
-    return .{ .mode = .tensor, .span = .{ .start = 0, .end = n, .total = n }, .hidden = @intCast(config.hidden_size), .experts = @intCast(config.num_experts), .stages = stages, .sum = @intFromEnum(try dsv41_mod.tpSumWanted()), .head8 = dsv41_mod.head8Wanted(), .moe_rows = @intCast(dsv41_mod.tpMoeRowsWanted()) };
+    return .{ .mode = .tensor, .span = .{ .start = 0, .end = n, .total = n }, .hidden = @intCast(config.hidden_size), .experts = @intCast(config.num_experts), .stages = stages, .sum = @backingInt(try dsv41_mod.tpSumWanted()), .head8 = dsv41_mod.head8Wanted(), .moe_rows = @intCast(dsv41_mod.tpMoeRowsWanted()) };
 }
 
 /// DeepSeek-V4.1: the worker takes a run of layers its share of the memory holds, cut where
@@ -2056,7 +2056,7 @@ fn noteTpStep(p0: usize, rows: usize) void {
 }
 
 /// Host, DeepSeek-V4.1 tensor: one step's ids to the worker, which runs the same forward on its halves.
-fn dsv41TpStep(ids: []const u32, p0: usize, snap: bool, all: bool, verify: bool, gen: u64, images: ?mlx.mlx_array) anyerror!void {
+fn dsv41TpStep(ids: []const u32, p0: usize, snap: bool, all: bool, verify: bool, encode: bool, gen: u64, images: ?mlx.mlx_array) anyerror!void {
     const self = peer() orelse return error.DistWorkerNotJoined;
     if (!self.ready) try self.awaitReady();
     noteTpStep(p0, ids.len);
@@ -2064,7 +2064,7 @@ fn dsv41TpStep(ids: []const u32, p0: usize, snap: bool, all: bool, verify: bool,
     const a = mlx.mlx_array_new_data(ids.ptr, &[_]c_int{@intCast(ids.len)}, 1, .int32);
     defer _ = mlx.mlx_array_free(a);
     self.exchanges += 1;
-    const flags = @as(i32, @intFromBool(snap)) | @as(i32, @intFromBool(all)) << 1 | @as(i32, @intFromBool(verify)) << 2 | @as(i32, @intFromBool(images != null)) << 3;
+    const flags = @as(i32, @intFromBool(snap)) | @as(i32, @intFromBool(all)) << 1 | @as(i32, @intFromBool(verify)) << 2 | @as(i32, @intFromBool(images != null)) << 3 | @as(i32, @intFromBool(encode)) << 4;
     // Sent now, on the CPU stream alone: `sendOrdered` chains its sends through the GPU stream, and a GPU wait on a send
     // that blocks until the worker's receive deadlocked MLX's fast fences. Each worker gets its whole step before the
     // next, and all of them before this rank builds the step's first sum: a worker blocks only in a sum, which needs
@@ -2164,7 +2164,7 @@ fn dsv41TpDraft(gens: []const u64, p0s: []const usize, t1s: []const u32) anyerro
 fn dsv41TpFree(gen: u64) void {
     const self = peer() orelse return;
     if (!self.ready) return;
-    sendAll(&self.link, .{ OP_DSV41_TP_FREE, @intCast(gen & 0x7fffffff), @intCast(gen >> 31), 0, 0, 0, 0, 0 });
+    sendAll(&self.link, .{ OP_DSV41_TP_FREE, splitLo(gen), splitHi(gen), 0, 0, 0, 0, 0 });
 }
 
 /// Host: the state `gen` runs under `w`'s ablation (null: none); every worker arms its copy before the state's next step.
@@ -2179,8 +2179,8 @@ fn dsv41TpArm(gen: u64, w: ?*const dsv41_mod.AblationWire) anyerror!void {
 
 /// The `OP_DSV41_TP_ARM` header for state `gen` under `w` (null: none).
 fn tpArmHeader(gen: u64, w: ?*const dsv41_mod.AblationWire) Msg {
-    const lo: i32 = @intCast(gen & 0x7fffffff);
-    const hi: i32 = @intCast(gen >> 31);
+    const lo: i32 = splitLo(gen);
+    const hi: i32 = splitHi(gen);
     const x = w orelse return .{ OP_DSV41_TP_ARM, lo, hi, -1, 0, 0, 0, 0 };
     const key_lo: u32 = @truncate(x.key);
     const key_hi: u32 = @truncate(x.key >> 32);
@@ -2217,27 +2217,41 @@ fn dsv41TpLoad(id: u64, ids: []const u32, tensors: []const mlx.mlx_array) anyerr
     // One worker after another, each its whole snapshot.
     for (1..self.link.size) |k| {
         const dst: u32 = @intCast(k);
-        try sendMsg(&self.link, .{ OP_DSV41_TP_LOAD, @intCast(id & 0x7fffffff), @intCast(id >> 31), @intCast(ids.len & 0x7fffffff), @intCast(ids.len >> 31), @intCast(tensors.len), 0, 0 }, dst);
+        try sendMsg(&self.link, .{ OP_DSV41_TP_LOAD, splitLo(id), splitHi(id), splitLo(ids.len), splitHi(ids.len), @intCast(tensors.len), 0, 0 }, dst);
         try sendNow(&self.link, a, dst);
         for (tensors) |t| try sendNow(&self.link, t, dst);
     }
     if (self.link.size > 2) log.info("[dist] snapshot {d}: {d} MiB to {d} workers in {d} ms\n", .{ id, bytes >> 20, self.link.size - 1, @divTrunc(io_util.nowUsMonotonic(cluster().group.?.io) - t0, 1000) });
 }
 
+fn tpSnapHeader(op: dsv41_mod.SnapOp, a: u64, b: u64) Msg {
+    return .{ OP_DSV41_TP_SNAP, @backingInt(op), splitLo(a), splitHi(a), splitLo(b), splitHi(b), 0, 0 };
+}
+
 /// Host: what it did with a snapshot (`dsv41.SnapOp`); the worker does the same with its copy.
 fn dsv41TpSnap(op: dsv41_mod.SnapOp, a: u64, b: u64) void {
     const self = peer() orelse return;
     if (!self.ready) return;
-    sendAll(&self.link, .{ OP_DSV41_TP_SNAP, @intFromEnum(op), @intCast(a & 0x7fffffff), @intCast(a >> 31), @intCast(b & 0x7fffffff), @intCast(b >> 31), 0, 0 });
+    sendAll(&self.link, tpSnapHeader(op, a, b));
 }
 
 /// A tensor step's header: its rows, position, flags, the state it advances and, for one row, the id itself.
 fn tpHeader(ids: []const u32, p0: usize, flags: i32, gen: u64) Msg {
-    return .{ OP_DSV41_TP, @intCast(ids.len), @intCast(p0 & 0x7fffffff), @intCast(p0 >> 31), flags, if (ids.len == 1) @intCast(ids[0]) else 0, @intCast(gen & 0x7fffffff), @intCast(gen >> 31) };
+    return .{ OP_DSV41_TP, @intCast(ids.len), splitLo(p0), splitHi(p0), flags, if (ids.len == 1) @intCast(ids[0]) else 0, splitLo(gen), splitHi(gen) };
+}
+
+fn splitLo(x: u64) i32 {
+    return @intCast(x & 0x7fffffff);
+}
+
+fn splitHi(x: u64) i32 {
+    return @intCast((x >> 31) & 0x7fffffff);
 }
 
 fn joined(lo: i32, hi: i32) u64 {
-    return @as(u64, @intCast(lo)) | (@as(u64, @intCast(hi)) << 31);
+    const u_lo: u64 = @as(u32, @bitCast(lo)) & 0x7fffffff;
+    const u_hi: u64 = @as(u32, @bitCast(hi)) & 0x7fffffff;
+    return u_lo | (u_hi << 31);
 }
 
 /// A batched step's body: per state its gen and position (two halves each) and its row count, then every row's id.
@@ -2248,7 +2262,7 @@ fn tpBatchLen(states: usize, rows: usize) usize {
 fn tpBatchPack(out: []i32, gens: []const u64, p0s: []const usize, chunks: []const []const u32) void {
     var at = 5 * gens.len;
     for (gens, p0s, chunks, 0..) |g, p, ch, k| {
-        out[5 * k ..][0..5].* = .{ @intCast(g & 0x7fffffff), @intCast(g >> 31), @intCast(p & 0x7fffffff), @intCast(p >> 31), @intCast(ch.len) };
+        out[5 * k ..][0..5].* = .{ splitLo(g), splitHi(g), splitLo(p), splitHi(p), @intCast(ch.len) };
         for (ch, out[at..][0..ch.len]) |t, *o| o.* = @intCast(t);
         at += ch.len;
     }
@@ -2301,6 +2315,17 @@ test "tensor arm header: what rank 0 sends reads back; rows, sites or a strength
     }
 }
 
+test "tensor snap header: take and restore decode identical snapshot ids without sign-bit UB" {
+    for ([_]u64{ 1, (1 << 33) + 5, 0x3fffffff_ffffffff, 0x735f6261_636f7623, 0xf35f6261_636f7623 }) |raw_id| {
+        const take_msg = tpSnapHeader(.take, 1, raw_id);
+        const restore_msg = tpSnapHeader(.restore, raw_id, 2);
+        try std.testing.expect(take_msg[4] >= 0 and take_msg[5] >= 0);
+        try std.testing.expect(restore_msg[2] >= 0 and restore_msg[3] >= 0);
+        try std.testing.expectEqual(raw_id & 0x3fffffff_ffffffff, joined(take_msg[4], take_msg[5]));
+        try std.testing.expectEqual(joined(take_msg[4], take_msg[5]), joined(restore_msg[2], restore_msg[3]));
+    }
+}
+
 test "tensor step header: one id and the state's gen ride in it" {
     const m = tpHeader(&.{129279}, (1 << 33) + 5, 4, (1 << 40) + 3);
     try std.testing.expectEqual(@as(i32, 129279), m[5]);
@@ -2340,7 +2365,7 @@ fn dsv41Exchange(x: mlx.mlx_array, pre: mlx.mlx_array, p0: usize, snap: bool, ve
     const xs = mlx.getShape(x);
     const t0 = io_util.nowUsMonotonic(cluster().group.?.io);
     defer noteRoundTrip(io_util.nowUsMonotonic(cluster().group.?.io) - t0);
-    try self.sendOrdered(1, .{ OP_DSV41, xs[0], @intCast(p0 & 0x7fffffff), @intCast(p0 >> 31), @as(i32, @intFromBool(snap)) | @as(i32, @intFromBool(verify)) << 1, xs[1], @backingInt(mlx.mlx_array_dtype(x)), @backingInt(mlx.mlx_array_dtype(pre)) }, &.{ x, pre });
+    try self.sendOrdered(1, .{ OP_DSV41, xs[0], splitLo(p0), splitHi(p0), @as(i32, @intFromBool(snap)) | @as(i32, @intFromBool(verify)) << 1, xs[1], @backingInt(mlx.mlx_array_dtype(x)), @backingInt(mlx.mlx_array_dtype(pre)) }, &.{ x, pre });
     self.exchanges += 1;
     const xo = try queuedRecv(&self.link, xs, mlx.mlx_array_dtype(x), 1);
     errdefer _ = mlx.mlx_array_free(xo);
@@ -2363,7 +2388,7 @@ fn noteRoundTrip(us: i64) void {
 
 /// What a worker loads DeepSeek-V4.1 with: its part (`config`), and rank 0's choices for the group from its plan.
 fn dsv41WorkerOpts(config: *const model_mod.ModelConfig, pl: Plan, dir: []const u8) dsv41_mod.InitOpts {
-    return .{ .pair = config.dist_dsv41, .tp = config.dist_shard, .dspark = pl.stages, .draft_shard = pl.stages, .tp_sum = @enumFromInt(pl.sum), .head_8bit = pl.head8, .tp_moe_rows = pl.moe_rows, .pack_dir = if (pl.mode == .tensor) dir else null };
+    return .{ .pair = config.dist_dsv41, .tp = config.dist_shard, .dspark = pl.stages, .draft_shard = pl.stages, .tp_sum = @fromBackingInt(@intCast(pl.sum)), .head_8bit = pl.head8, .tp_moe_rows = pl.moe_rows, .pack_dir = if (pl.mode == .tensor) dir else null };
 }
 
 /// Worker, DeepSeek-V4.1: its run of layers (`pl.span`) and one step per OP_DSV41, or the whole model on its half of
@@ -2421,7 +2446,7 @@ fn serveDsv41(io: std.Io, allocator: std.mem.Allocator, link: *const Link, dir: 
             OP_STOP => break,
             OP_RELEASE => return true,
             OP_DSV41 => {
-                const p0: usize = @as(usize, @intCast(msg[2])) | (@as(usize, @intCast(msg[3])) << 31);
+                const p0: usize = @intCast(joined(msg[2], msg[3]));
                 const x = try queuedRecv(link, &.{ msg[1], msg[5], d }, @fromBackingInt(@intCast(msg[6])), 0);
                 defer _ = mlx.mlx_array_free(x);
                 const pre = try queuedRecv(link, &.{ msg[1], msg[5] }, @fromBackingInt(@intCast(msg[7])), 0);
@@ -2440,7 +2465,7 @@ fn serveDsv41(io: std.Io, allocator: std.mem.Allocator, link: *const Link, dir: 
                 if (msg[1] > 1 or steps % 256 == 0) log.info("[dist] worker: step {d}: {d} rows at {d}\n", .{ steps, msg[1], p0 });
             },
             OP_DSV41_TP => {
-                const p0: usize = @as(usize, @intCast(msg[2])) | (@as(usize, @intCast(msg[3])) << 31);
+                const p0: usize = @intCast(joined(msg[2], msg[3]));
                 const L: usize = @intCast(msg[1]);
                 var one = [_]u32{@intCast(msg[5])};
                 var sent: mlx.mlx_array = .{ .ctx = null };
@@ -2459,7 +2484,7 @@ fn serveDsv41(io: std.Io, allocator: std.mem.Allocator, link: *const Link, dir: 
                 };
                 if (msg[4] & 8 != 0) images = try queuedRecv(link, &.{ @intCast(m.imageRows(ids)), @intCast(m.cfg.hidden_size) }, m.act, 0);
                 noteTpStep(p0, L);
-                try dsv41_mod.tpWorkerStep(m, allocator, &parked, joined(msg[6], msg[7]), ids, p0, msg[4] & 1 != 0, if (msg[4] & 2 != 0) .all else .last, msg[4] & 4 != 0, if (images.ctx != null) images else null);
+                try dsv41_mod.tpWorkerStep(m, allocator, &parked, joined(msg[6], msg[7]), ids, p0, msg[4] & 1 != 0, if (msg[4] & 16 != 0) .encode else if (msg[4] & 2 != 0) .all else .last, msg[4] & 4 != 0, if (images.ctx != null) images else null);
                 steps += 1;
             },
             OP_DSV41_TP_PIPE => {
@@ -2943,7 +2968,7 @@ fn servePlan(io: std.Io, allocator: std.mem.Allocator, link: *const Link, roots:
             OP_STOP => break,
             OP_RELEASE => return true,
             OP_FORWARD => {
-                const offset: usize = @as(usize, @intCast(m[3])) | (@as(usize, @intCast(m[4])) << 31);
+                const offset: usize = @intCast(joined(m[3], m[4]));
                 if (offset == 0) {
                     try xfm.reset();
                 } else if (offset != xfm.off) {
@@ -3040,7 +3065,7 @@ fn servePluginPipeline(io: std.Io, allocator: std.mem.Allocator, link: *const Li
             OP_RELEASE => return true,
             OP_FORWARD => {
                 if (m[1] != 1 or m[2] <= 0 or m[3] < 0 or m[4] < 0 or m[5] <= 0 or m[7] < 0 or m[7] > 1) return error.DistBadMessage;
-                const offset: usize = @as(usize, @intCast(m[3])) | (@as(usize, @intCast(m[4])) << 31);
+                const offset: usize = @intCast(joined(m[3], m[4]));
                 const pos_u32 = std.math.cast(u32, offset) orelse return error.DistBadMessage;
                 const dtype = std.enums.fromInt(mlx.mlx_dtype, m[6]) orelse return error.DistBadMessage;
                 if (offset == 0) {
@@ -3231,8 +3256,8 @@ pub fn broadcastPluginTpStep(self: *Peer, f: *const abi.Forward) !void {
         const pos = f.positions.slice()[0];
         const tok0: i32 = if (rows == 1) @intCast(tokens[0]) else 0;
         try sendPluginStep(self.split_link, .{
-            OP_PLUGIN_TP,        rows, @intCast(pos & 0x7fffffff), @intCast(pos >> 31),
-            @backingInt(f.mode), tok0, @backingInt(f.logits),      flags,
+            OP_PLUGIN_TP,        rows, splitLo(pos),          splitHi(pos),
+            @backingInt(f.mode), tok0, @backingInt(f.logits), flags,
         }, if (rows == 1) &.{} else @ptrCast(tokens), media);
     }
     self.exchanges += 1;
@@ -4992,7 +5017,7 @@ test "dist: after a failed DeepSeek-V4.1 step no later one goes out, by header o
     }
     dsv41TpFailed();
     try std.testing.expect(!try dsv41TpPipe(7, 3));
-    try std.testing.expectError(error.DistWorkerLoadFailed, dsv41TpStep(&.{5}, 3, false, false, false, 7, null));
+    try std.testing.expectError(error.DistWorkerLoadFailed, dsv41TpStep(&.{5}, 3, false, false, false, false, 7, null));
 }
 
 test "dist N-rank: a load before every worker joined fails at once, as forming until the join timeout and late after it" {

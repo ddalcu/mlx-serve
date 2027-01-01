@@ -22,7 +22,7 @@ if constexpr (NR == 4) {
   float tile[16] = {};
   if constexpr (BITS != 0) {
     dsv41_nax_affine<BITS, GS, K, NSG, R, true>(tile, w_q, (const device bfloat*)scales, wo_bias,
-        oa + (live ? fm : 0) * K, tg * 32 + fm, k, live);
+        oa + (live ? fm : 0) * K, tg * 32 + fm, k, live, ushort(lane));
   } else {
     dsv41_nax_rows rows;
     for (int j = 0; j < 4; ++j) {
@@ -31,7 +31,7 @@ if constexpr (NR == 4) {
       rows.s[j] = (const device uchar*)scales + row * KG + k / 32;
     }
     dsv41_nax_mxfp8<K / (64 * NSG), 4 * NSG, 2 * NSG, 8 * NSG>(tile, rows, dsv41_nax_head(rows),
-        (const device uint4*)oa + (live ? fm : 0) * (K / 8) + k / 8, live);
+        (const device uint4*)oa + (live ? fm : 0) * (K / 8) + k / 8, live, ushort(lane));
   }
   if (live) {
     threadgroup float* dst = ys + (sg * R + fm) * 32 + f4 * 4;

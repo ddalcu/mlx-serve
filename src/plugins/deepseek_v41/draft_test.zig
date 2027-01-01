@@ -359,7 +359,7 @@ test "dsv41 tensor: a step rank 0 fails once it is sent fails the group, a refus
         fn draft(_: []const u64, _: []const usize, _: []const u32) anyerror!void {
             sent += 1;
         }
-        fn step(_: []const u32, _: usize, _: bool, _: bool, _: bool, _: u64, _: ?A) anyerror!void {
+        fn step(_: []const u32, _: usize, _: bool, _: bool, _: bool, _: bool, _: u64, _: ?A) anyerror!void {
             sent += 1;
         }
         fn batch(_: []const u64, _: []const usize, _: []const []const u32, _: bool) anyerror!void {
