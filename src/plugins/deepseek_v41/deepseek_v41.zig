@@ -28,6 +28,8 @@ const clampedSwiGLU = @import("../../sdk/blocks/mlp/activations.zig").clampedSwi
 const engram = @import("engram.zig");
 const system = @import("../../sdk/util/system.zig");
 const cache_codec = @import("cache_codec.zig");
+/// A layer's compressed rows or index keys, held once for the live state and its snapshots.
+pub const Rows = @import("../../sdk/kv/shared_rows.zig").Rows;
 const cache_abi = @import("../../abi/plugin.zig");
 const glm5 = @import("../glm5_next/glm5_next.zig");
 const mxfp8_qmv = @import("../../sdk/blocks/qmm/mxfp8_qmv.zig");
@@ -2639,58 +2641,6 @@ fn initEngram(m: *Dsv41Model, w: *Weights, dir: []const u8) !void {
 
 // ── per-request state ────────────────────────────────────────────────────
 
-/// Append-only rows on the GPU, growing by a quarter; a rollback is offset-only.
-pub const Rows = struct {
-    buf: A = none,
-    used: usize = 0,
-    cap: usize = 0,
-    width: usize,
-    dtype: mlx.mlx_dtype,
-
-    fn deinit(self: *Rows) void {
-        if (self.buf.ctx != null) _ = mlx.mlx_array_free(self.buf);
-    }
-
-    fn append(self: *Rows, x: A, s: S) !void {
-        const n = dim(x, 0);
-        if (n == 0) return;
-        const end = try std.math.add(usize, self.used, n);
-        if (end > self.cap) {
-            const cap = try cache_codec.rowCapacity(self.cap, end);
-            var z = mlx.mlx_array_new();
-            try mlx.check(mlx.mlx_zeros(&z, &[_]c_int{ ci(cap), ci(self.width) }, 2, self.dtype, s));
-            if (self.used > 0) {
-                const old = try self.view(self.used, s);
-                defer _ = mlx.mlx_array_free(old);
-                const zeros = z;
-                defer _ = mlx.mlx_array_free(zeros);
-                var up = mlx.mlx_array_new();
-                try mlx.check(mlx.mlx_slice_update(&up, zeros, old, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ ci(self.used), ci(self.width) }, 2, &[_]c_int{ 1, 1 }, 2, s));
-                z = up;
-            }
-            if (self.buf.ctx != null) _ = mlx.mlx_array_free(self.buf);
-            self.buf = z;
-            self.cap = cap;
-        }
-        var xc = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(xc);
-        try mlx.check(mlx.mlx_astype(&xc, x, self.dtype, s));
-        var up = mlx.mlx_array_new();
-        try mlx.check(mlx.mlx_slice_update(&up, self.buf, xc, &[_]c_int{ ci(self.used), 0 }, 2, &[_]c_int{ ci(end), ci(self.width) }, 2, &[_]c_int{ 1, 1 }, 2, s));
-        _ = mlx.mlx_array_free(self.buf);
-        self.buf = up;
-        self.used = end;
-    }
-
-    /// Rows [0, n) (caller frees).
-    fn view(self: *const Rows, n: usize, s: S) !A {
-        var o = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(o);
-        try mlx.check(mlx.mlx_slice(&o, self.buf, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ ci(n), ci(self.width) }, 2, &[_]c_int{ 1, 1 }, 2, s));
-        return o;
-    }
-};
-
 /// The window's rows by absolute position in a ring of window + slack rows.
 pub const Ring = struct {
     buf: A,
@@ -2832,17 +2782,17 @@ fn arrayBytes(a: A) u64 {
 }
 
 /// The decode state's resident bytes: every layer's window ring, compressed and indexer rows (their
-/// capacity, as allocated), open pooling group, and the DSpark windows. What `kv_cache_bytes` reports for
+/// capacity, as allocated, shared ones once), open pooling group, and the DSpark windows. What `kv_cache_bytes` reports for
 /// this module, whose state lives outside the KVCache.
 pub fn stateBytes(st: *const State) u64 {
     var bytes: u64 = 0;
     for (st.layers) |*l| {
         bytes += arrayBytes(l.win.buf) + arrayBytes(l.pend_kv) + arrayBytes(l.pend_gate);
-        if (l.comp) |r| bytes += arrayBytes(r.buf);
-        if (l.idx_k) |r| bytes += arrayBytes(r.buf);
+        if (l.comp) |r| bytes += r.billed();
+        if (l.idx_k) |r| bytes += r.billed();
     }
     for (st.ds) |r| bytes += arrayBytes(r.buf);
-    if (st.snap) |*sn| bytes += sn.bytes();
+    if (st.snap) |*sn| bytes += sn.bytes(.once);
     return bytes + arrayBytes(st.mh) + abl.retainedBytes(st.ablation);
 }
 
@@ -5309,12 +5259,12 @@ fn commitEarly(sc: *Scope, idx: A, sy: A, early: Early) !A {
     if (early.ls) |ls| {
         tail[n] = ls.win.buf;
         n += 1;
-        if (ls.comp) |rw| if (rw.buf.ctx != null) {
-            tail[n] = rw.buf;
+        if (ls.comp) |rw| if (rw.at != null) {
+            tail[n] = rw.array();
             n += 1;
         };
-        if (ls.idx_k) |rw| if (rw.buf.ctx != null) {
-            tail[n] = rw.buf;
+        if (ls.idx_k) |rw| if (rw.at != null) {
+            tail[n] = rw.array();
             n += 1;
         };
         if (ls.pend_kv.ctx != null) {
@@ -7389,8 +7339,8 @@ fn hold(slot: *A, x: A) void {
 
 fn appendLayerState(gpa: std.mem.Allocator, ev: *std.ArrayList(A), ls: *const LState) !void {
     try ev.append(gpa, ls.win.buf);
-    if (ls.comp) |r| if (r.buf.ctx != null) try ev.append(gpa, r.buf);
-    if (ls.idx_k) |r| if (r.buf.ctx != null) try ev.append(gpa, r.buf);
+    if (ls.comp) |r| if (r.at != null) try ev.append(gpa, r.array());
+    if (ls.idx_k) |r| if (r.at != null) try ev.append(gpa, r.array());
     if (ls.pend_kv.ctx != null) try ev.append(gpa, ls.pend_kv);
     if (ls.pend_gate.ctx != null) try ev.append(gpa, ls.pend_gate);
 }
@@ -7443,7 +7393,8 @@ pub fn extendAllResumable(m: *Dsv41Model, gpa: std.mem.Allocator, ids: []const u
 
 // ── prompt snapshots ────────────────────────────────────────────────────
 
-/// Every GPU handle is retained: appends and ring writes replace handles, so a donor may grow or disappear.
+/// Every GPU handle is retained: ring writes replace handles, so a donor may go on or disappear. The compressed rows and
+/// index keys are the donor's own buffers (`Rows`), so a snapshot copies none.
 pub const Snap = struct {
     gen: u64,
     /// Under a tensor split, the id the other ranks keep their copy of this snapshot under (`tpSnap`); 0: none.
@@ -7466,7 +7417,12 @@ pub const Snap = struct {
 
     const LSnap = struct { win: A, comp: ?Rows, idx_k: ?Rows, pend_kv: A, pend_gate: A };
 
-    /// Tokens its compressed rows hold before an append regrows them; 0 for a slice, whose restore rebuilds them.
+    /// An error of MLX, or a hold that failed, can have cost it its rows.
+    fn checkRows(self: *const Snap) !void {
+        for (self.layers) |l| for ([_]?Rows{ l.comp, l.idx_k }) |rows| if (rows) |r| if (!r.whole()) return error.RowsLost;
+    }
+
+    /// Tokens its compressed rows hold before an append regrows or copies them; 0 for a slice, whose restore rebuilds them.
     pub fn capacity(self: *const Snap, m: *const Dsv41Model) usize {
         if (!self.whole) return 0;
         var cap: usize = std.math.maxInt(usize);
@@ -7474,7 +7430,7 @@ pub const Snap = struct {
             const r = m.ratio(li);
             if (r == 0) continue;
             for ([_]?Rows{ l.comp, l.idx_k }) |rows| if (rows) |rw| {
-                cap = @min(cap, rw.cap * r);
+                cap = @min(cap, rw.capacity() * r);
             };
         }
         return if (cap == std.math.maxInt(usize)) 0 else cap;
@@ -7499,12 +7455,14 @@ pub const Snap = struct {
         gpa.free(self.ids);
     }
 
-    pub fn bytes(self: *const Snap) u64 {
+    /// Its buffers' bytes. `.once` leaves out the rows another state answers for (`Rows.billed`).
+    pub fn bytes(self: *const Snap, count: enum { whole, once }) u64 {
         var n = arrayBytes(self.mh);
         for (self.layers) |l| {
             n += arrayBytes(l.win) + arrayBytes(l.pend_kv) + arrayBytes(l.pend_gate);
-            if (l.comp) |r| n += arrayBytes(r.buf);
-            if (l.idx_k) |r| n += arrayBytes(r.buf);
+            for ([_]?Rows{ l.comp, l.idx_k }) |rows| if (rows) |r| {
+                n += if (count == .whole) r.bytes() else r.billed();
+            };
         }
         for (self.ds) |a| n += arrayBytes(a);
         return n + abl.retainedBytes(self.ablation);
@@ -7520,8 +7478,8 @@ pub const Snap = struct {
         const hist = try gpa.dupe(u32, self.hist);
         for (layers, self.layers) |*o, l| o.* = .{
             .win = ref(l.win),
-            .comp = refRows(l.comp),
-            .idx_k = refRows(l.idx_k),
+            .comp = refRows(l.comp, .kept),
+            .idx_k = refRows(l.idx_k, .kept),
             .pend_kv = ref(l.pend_kv),
             .pend_gate = ref(l.pend_gate),
         };
@@ -7561,8 +7519,8 @@ pub fn sliceSnap(m: *const Dsv41Model, gpa: std.mem.Allocator, sn: *const Snap, 
     out.n = n;
     out.whole = false;
     for (out.layers, m.layers[0..out.layers.len]) |*l, *ly| {
-        if (l.comp) |*r| try cutRows(r, n / ly.ratio, m.s);
-        if (l.idx_k) |*r| try cutRows(r, n / ly.ratio, m.s);
+        if (l.comp) |*r| r.cut(n / ly.ratio);
+        if (l.idx_k) |*r| r.cut(n / ly.ratio);
         for ([_]*A{ &l.pend_kv, &l.pend_gate }) |a| hold(a, none);
     }
     return out;
@@ -7627,7 +7585,8 @@ pub fn snapshotImportPlan(m: *const Dsv41Model, header: []const u8) !cache_codec
 fn checkSnapshotRows(r: ?Rows, expected: bool, used: usize, width: usize, dt: mlx.mlx_dtype) !void {
     if ((r != null) != expected) return error.Dsv41CacheGeometry;
     const rows = r orelse return;
-    if (rows.used != used or rows.width != width or rows.dtype != dt or rows.cap < used) return error.Dsv41CacheGeometry;
+    if (rows.used != used or rows.width != width or rows.dtype != dt) return error.Dsv41CacheGeometry;
+    if (!rows.whole()) return error.RowsLost;
 }
 
 fn snapshotPlan(m: *const Dsv41Model, sn: *const Snap) !cache_codec.Plan {
@@ -7714,22 +7673,7 @@ fn importedRows(used: usize, width: usize, dt: mlx.mlx_dtype, s: S) !Rows {
     errdefer _ = mlx.mlx_array_free(buf);
     try mlx.check(mlx.mlx_zeros(&buf, &[_]c_int{ ci(cap), ci(width) }, 2, dt, s));
     try evalImported(buf);
-    return .{ .buf = buf, .used = used, .cap = cap, .width = width, .dtype = dt };
-}
-
-/// Keeps rows [0, n) in a buffer sized for them: a cut that kept its donor's would hold, bill and copy all of it.
-fn cutRows(rows: *Rows, n: usize, s: S) !void {
-    if (try cache_codec.rowCapacity(n, n + 1) >= rows.cap) {
-        rows.used = n;
-        return;
-    }
-    const kept = try rows.view(n, s);
-    defer _ = mlx.mlx_array_free(kept);
-    var out = try importedRows(n, rows.width, rows.dtype, s);
-    errdefer out.deinit();
-    try fillImportedRows(&out, kept, s);
-    rows.deinit();
-    rows.* = out;
+    return Rows.adopt(buf, used, .kept, s);
 }
 
 fn evalImported(x: A) !void {
@@ -7748,10 +7692,9 @@ fn copyImported(x: A, s: S) !A {
 fn fillImportedRows(rows: *Rows, x: A, s: S) !void {
     var out = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(out);
-    try mlx.check(mlx.mlx_slice_update(&out, rows.buf, x, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ ci(rows.used), ci(rows.width) }, 2, &[_]c_int{ 1, 1 }, 2, s));
+    try mlx.check(mlx.mlx_slice_update(&out, rows.array(), x, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ ci(rows.used), ci(rows.width) }, 2, &[_]c_int{ 1, 1 }, 2, s));
     try evalImported(out);
-    _ = mlx.mlx_array_free(rows.buf);
-    rows.buf = out;
+    rows.replace(out);
 }
 
 fn importTensor(sn: *Snap, spec: cache_codec.Spec, x: A, gpa: std.mem.Allocator, s: S) !void {
@@ -7808,10 +7751,10 @@ pub fn importSnapshot(m: *const Dsv41Model, gpa: std.mem.Allocator, ids: []const
     return sn;
 }
 
-fn refRows(rows: ?Rows) ?Rows {
-    var r = rows orelse return null;
-    r.buf = ref(r.buf);
-    return r;
+/// One more hold on a layer's rows. Where it fails they are missing, as `Rows.whole` tells.
+fn refRows(rows: ?Rows, use: Rows.Use) ?Rows {
+    const r = rows orelse return null;
+    return r.hold(use) catch .{ .used = r.used, .width = r.width, .dtype = r.dtype };
 }
 
 fn ref(x: A) A {
@@ -7912,11 +7855,12 @@ fn applySnap(st: *State, sn: *const Snap) !void {
         hold(&l.win.buf, s.win);
         if (l.comp) |*r| r.deinit();
         if (l.idx_k) |*r| r.deinit();
-        l.comp = refRows(s.comp);
-        l.idx_k = refRows(s.idx_k);
+        l.comp = refRows(s.comp, .live);
+        l.idx_k = refRows(s.idx_k, .live);
         hold(&l.pend_kv, s.pend_kv);
         hold(&l.pend_gate, s.pend_gate);
     }
+    try sn.checkRows();
     for (st.ds, sn.ds) |*r, b| hold(&r.buf, b);
     hold(&st.mh, sn.mh);
     st.hist.clearRetainingCapacity();
@@ -7928,6 +7872,7 @@ fn applySnap(st: *State, sn: *const Snap) !void {
 /// Constructs the full replacement before the caller installs it in a slot.
 pub fn stateFromSnapshot(m: *const Dsv41Model, gpa: std.mem.Allocator, sn: *const Snap) !State {
     if (sn.layers.len != m.n_layers or sn.ds.len != m.n_mtp) return error.Dsv41SnapshotGeometry;
+    try sn.checkRows();
     const layers = try gpa.alloc(LState, sn.layers.len);
     errdefer gpa.free(layers);
     const ds = try gpa.alloc(Ring, sn.ds.len);
@@ -7937,8 +7882,8 @@ pub fn stateFromSnapshot(m: *const Dsv41Model, gpa: std.mem.Allocator, sn: *cons
     try hist.appendSlice(gpa, sn.hist);
     for (layers, sn.layers) |*l, saved| l.* = .{
         .win = .{ .buf = ref(saved.win), .cap = dim(saved.win, 0), .width = dim(saved.win, 1) },
-        .comp = refRows(saved.comp),
-        .idx_k = refRows(saved.idx_k),
+        .comp = refRows(saved.comp, .live),
+        .idx_k = refRows(saved.idx_k, .live),
         .pend_kv = ref(saved.pend_kv),
         .pend_gate = ref(saved.pend_gate),
     };
@@ -7962,8 +7907,8 @@ pub fn snapshotStateIfDue(st: *State, gen: u64) !void {
     const hist = try st.gpa.dupe(u32, st.hist.items);
     for (layers, st.layers) |*o, *l| o.* = .{
         .win = ref(l.win.buf),
-        .comp = refRows(l.comp),
-        .idx_k = refRows(l.idx_k),
+        .comp = refRows(l.comp, .kept),
+        .idx_k = refRows(l.idx_k, .kept),
         .pend_kv = ref(l.pend_kv),
         .pend_gate = ref(l.pend_gate),
     };
@@ -9140,8 +9085,8 @@ fn rollbackVerify(m: *Dsv41Model, st: *State, keep_n: usize) !void {
     const end = v.n0 + keep_n;
     for (st.layers, 0..) |*ls, li| {
         const r = m.ratio(li);
-        if (ls.comp) |*rows| rows.used = v.comp_used[li] + (end / r - v.n0 / r);
-        if (ls.idx_k) |*rows| rows.used = v.idx_used[li] + (end / r - v.n0 / r);
+        if (ls.comp) |*rows| rows.used = @min(rows.used, v.comp_used[li] + (end / r - v.n0 / r));
+        if (ls.idx_k) |*rows| rows.used = @min(rows.used, v.idx_used[li] + (end / r - v.n0 / r));
         if (r > 1 and v.pend_kv[li].ctx != null) {
             const first = v.n0 - v.n0 % r; // position of pend_kv[li] row 0
             const lo = end - end % r - first;
@@ -10954,9 +10899,10 @@ test "dsv41 tp sp_index: row-sharded wide indexer matches unsharded picks across
     var idx_keys = mlx.mlx_array_new();
     try mlx.check(mlx.mlx_random_normal(&idx_keys, &[_]c_int{ ci(total_keys), ci(ihd) }, 2, .bfloat16, 0, 1.0, key, s));
     var lstates = [_]LState{
-        .{ .win = .{ .buf = none, .cap = 0, .width = 0 }, .idx_k = .{ .buf = try sc.keep(idx_keys), .used = total_keys, .cap = total_keys, .width = ihd, .dtype = .bfloat16 } },
+        .{ .win = .{ .buf = none, .cap = 0, .width = 0 }, .idx_k = try Rows.adopt(idx_keys, total_keys, .live, s) },
         .{ .win = .{ .buf = none, .cap = 0, .width = 0 } },
     };
+    defer lstates[0].idx_k.?.deinit();
     var st: State = .{ .gpa = gpa, .n = total_keys, .layers = &lstates };
 
     // Independent oracle for wide gather pick reconstruction (blk * bs + off) against bool-masked full-scan scores.
@@ -11668,7 +11614,7 @@ fn hcTestModelFree(m: *Dsv41Model) void {
     for ([_]mlx.mlx_fast_metal_kernel{ m.hc_mix_kernel, m.hc_norm_kernel, m.hc_stage_kernel, m.hc_stage_x_kernel, m.hc_split_kernel }) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
 }
 
-test "dsv41 state bytes: snapshots bill window, compressed and index capacities until transferred" {
+test "dsv41 state bytes: a state bills its window, compressed and index capacities, a snapshot of it the rows only when alone" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend()) return error.SkipZigTest;
     const gpa = testing.allocator;
     const s = mlx.gpuStream();
@@ -11690,12 +11636,14 @@ test "dsv41 state bytes: snapshots bill window, compressed and index capacities 
     st.snap_at = 1;
     st.snap_ids = try gpa.dupe(u32, &.{3});
     try snapshotStateIfDue(&st, 1);
-    try testing.expectEqual(2 * retained_bytes, stateBytes(&st));
+    // The rings bill twice, the shared rows once.
+    try testing.expectEqual(retained_bytes + 2 * 144 * 512 * 2, stateBytes(&st));
     var sn = st.snap.?;
     st.snap = null;
     defer sn.deinit(gpa);
-    try testing.expectEqual(retained_bytes, sn.bytes());
+    try testing.expectEqual(retained_bytes, sn.bytes(.whole));
     try testing.expectEqual(retained_bytes, stateBytes(&st));
+    try testing.expectEqual(@as(u64, 2 * 144 * 512 * 2), sn.bytes(.once));
 }
 
 test "dsv41 router: the wide f32 matmul gives the logits the decode kernel gives" {
@@ -12337,8 +12285,8 @@ test "dsv41 snapshot: survives origin destruction, row growth and verify rollbac
         @memset(extra, 5);
         _ = mlx.mlx_array_free(try extendResumable(m, gpa, extra, null));
         for (m.dec_state.?.layers, sn.layers) |l, saved| {
-            if (saved.comp) |r| try testing.expect(l.comp.?.cap > r.cap);
-            if (saved.idx_k) |r| try testing.expect(l.idx_k.?.cap > r.cap);
+            if (saved.comp) |r| try testing.expect(l.comp.?.used > r.used and l.comp.?.array().ctx == r.array().ctx);
+            if (saved.idx_k) |r| try testing.expect(l.idx_k.?.used > r.used and l.idx_k.?.array().ctx == r.array().ctx);
         }
         try armVerify(&m.dec_state.?, m.n_layers);
         _ = mlx.mlx_array_free(try extendAllResumable(m, gpa, &.{ 7, 9, 11 }));
@@ -12931,6 +12879,100 @@ test "dsv41 rows: growth keeps every appended row" {
     const got = try hostF32(v);
     defer testing.allocator.free(got);
     try testing.expectEqualSlices(f32, want[0 .. at * 4], got);
+}
+
+/// The released model's sizes, no weights: what its states need.
+fn sizesOnly() !Dsv41Model {
+    var m: Dsv41Model = undefined;
+    m.cfg = try @import("decode/fixture.zig").releaseConfig();
+    m.n_layers = m.cfg.num_hidden_layers;
+    m.n_mtp = 0;
+    m.act = .bfloat16;
+    m.s = mlx.gpuStream();
+    return m;
+}
+
+/// Zero rows for the next `n` tokens in every layer of `st` that keeps some, evaluated.
+fn appendZeroTokens(m: *const Dsv41Model, st: *State, n: usize) !void {
+    var ev: std.ArrayList(A) = .empty;
+    defer ev.deinit(testing.allocator);
+    for (st.layers, 0..) |*l, li| {
+        for ([_]*?Rows{ &l.comp, &l.idx_k }) |rows| if (rows.*) |*r| {
+            var x = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(x);
+            try mlx.check(mlx.mlx_zeros(&x, &[_]c_int{ ci(n / m.ratio(li)), ci(r.width) }, 2, r.dtype, m.s));
+            try r.append(x, m.s);
+        };
+        try appendLayerState(testing.allocator, &ev, l);
+    }
+    try evalAll(ev.items);
+    st.n += n;
+}
+
+test "dsv41 snapshot: the saved states of a chat hold its compressed rows once" {
+    const gpa = testing.allocator;
+    const m = try sizesOnly();
+    // Without MLX's cache of free buffers, active memory is what the states hold.
+    var cache: usize = 0;
+    try mlx.check(mlx.mlx_set_cache_limit(&cache, 0));
+    defer _ = mlx.mlx_set_cache_limit(&cache, cache);
+    var st = try initState(&m, gpa);
+    defer st.deinit();
+    try appendZeroTokens(&m, &st, 0);
+    const before = system.memoryNow().active;
+    try appendZeroTokens(&m, &st, 16384);
+    var saved: [5]Snap = undefined;
+    for (&saved) |*sn| {
+        try appendZeroTokens(&m, &st, 64);
+        st.snap_at = st.n;
+        try snapshotStateIfDue(&st, 1);
+        sn.* = st.snap.?;
+        st.snap = null;
+        // The answer goes on in the state, and the next turn in what was saved.
+        try appendZeroTokens(&m, &st, 128);
+        const next = try stateFromSnapshot(&m, gpa, sn);
+        st.deinit();
+        st = next;
+    }
+    defer for (&saved) |*sn| sn.deinit(gpa);
+    try appendZeroTokens(&m, &st, 64);
+    try mlx.check(mlx.mlx_synchronize(m.s));
+    const held = system.memoryNow().active - before;
+    const one = 3200 * st.n;
+    errdefer std.debug.print("dsv41 snapshot: {d} saved states and a running request hold {d} MB of rows, a chat of {d} tokens has {d} MB\n", .{ saved.len, held / 1_000_000, st.n, one / 1_000_000 });
+    try testing.expect(held <= one * 3 / 2);
+}
+
+test "dsv41 legacy resume: a chat goes on from its prompt after an error of others, and is read again after one of its own" {
+    const plugin = @import("plugin.zig");
+    var m = try sizesOnly();
+    m.gpa = std.heap.c_allocator;
+    m.tp = null;
+    m.pair = null;
+    m.ahead = null;
+    m.prompt = &.{};
+    m.gens = 0;
+    // With streamed experts a finished state waits in the module.
+    var model: plugin.Model = undefined;
+    model.mdl = &m;
+    model.bank_streams = true;
+    model.parked = .empty;
+    const prompt: [4097]u32 = @splat(3);
+    for ([_]usize{ 4096, 0 }) |kept| {
+        defer mlx.dropLatchedErrorUnless(false);
+        model.owner = 0;
+        model.idle = null;
+        m.dec_state = null;
+        try testing.expectEqual(0, plugin.resumePrompt(&model, 1, .of(&prompt), .{}));
+        defer m.dec_state.?.deinit();
+        try appendZeroTokens(&m, &m.dec_state.?, 4096);
+        try snapshotIfDue(&m);
+        try appendZeroTokens(&m, &m.dec_state.?, 128);
+        if (kept == 0) mlx.latchErrorForTest("[METAL] Command buffer execution failed: Insufficient Memory");
+        plugin.table.release_slot.?(&model, 1);
+        if (kept > 0) mlx.latchErrorForTest("[metal::malloc] unable to allocate");
+        try testing.expectEqual(kept, plugin.resumePrompt(&model, 2, .of(&prompt), .{}));
+    }
 }
 
 test "dsv41 pair: DSpark on the host drafts what the whole model drafts, rollbacks included (DSV41_TINY)" {

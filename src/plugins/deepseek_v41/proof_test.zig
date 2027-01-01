@@ -296,7 +296,7 @@ test "deepseek_v41 aux: overlapping captures survive either release order and re
     }
 }
 
-test "deepseek_v41 aux: a cut of a long snapshot holds buffers sized for its own rows" {
+test "deepseek_v41 aux: a cut shares a long snapshot's buffers" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -320,9 +320,8 @@ test "deepseek_v41 aux: a cut of a long snapshot holds buffers sized for its own
     var longer: usize = 0;
     for (short.layers, src.layers) |cl, sl| inline for (.{ "comp", "idx_k" }) |f| if (@field(cl, f)) |rows| {
         const donor = @field(sl, f).?;
-        try testing.expect(rows.cap <= 64);
-        try expectRowsEqual(rows.buf, donor.buf, 0, rows.used, rows.used);
-        if (donor.cap > 64) longer += 1;
+        try testing.expectEqual(donor.array().ctx, rows.array().ctx);
+        if (mlx.getShape(donor.array())[0] > 64) longer += 1;
     };
     try testing.expect(longer > 0);
 }
@@ -389,8 +388,8 @@ test "deepseek_v41 aux: a snapshot sliced short of its end restores there by rep
                 try testing.expect(wl.pend_kv.ctx == null and wl.pend_gate.ctx == null);
                 inline for (.{ "comp", "idx_k" }) |f| if (@field(wl, f)) |rows| {
                     try testing.expectEqual(@field(cl, f).?.used, rows.used);
-                    try expectRowsEqual(rows.buf, @field(sl, f).?.buf, 0, rows.used, rows.used);
-                    if (n <= 24) try expectRowsEqual(rows.buf, @field(cl, f).?.buf, 0, rows.used, rows.used);
+                    try expectRowsEqual(rows.array(), @field(sl, f).?.array(), 0, rows.used, rows.used);
+                    if (n <= 24) try expectRowsEqual(rows.array(), @field(cl, f).?.array(), 0, rows.used, rows.used);
                 };
                 if (n == w) try expectRowsEqual(wl.win.buf, cl.win.buf, n - w, n, wl.win.cap) else try expectFinite(wl.win.buf);
             }
@@ -469,7 +468,7 @@ test "deepseek_v41 CED: a lead chunk that skips the decoder leaves what the chun
         for (sts[0].layers, sts[1].layers) |*a, *b| {
             inline for (.{ "comp", "idx_k" }) |f| if (@field(a, f)) |rows| {
                 try testing.expectEqual(rows.used, @field(b, f).?.used);
-                try expectRowsEqual(@field(b, f).?.buf, rows.buf, 0, rows.used, rows.used);
+                try expectRowsEqual(@field(b, f).?.array(), rows.array(), 0, rows.used, rows.used);
             };
             try expectRowsEqual(b.win.buf, a.win.buf, n - w, n, a.win.cap);
         }
@@ -524,7 +523,7 @@ test "deepseek_v41 CED encode interior: multi-chunk prefill skips decoder on int
     for (st_a.layers, st_b.layers) |*a, *b| {
         inline for (.{ "comp", "idx_k" }) |f| if (@field(a, f)) |rows| {
             try testing.expectEqual(rows.used, @field(b, f).?.used);
-            try expectRowsEqual(@field(b, f).?.buf, rows.buf, 0, rows.used, rows.used);
+            try expectRowsEqual(@field(b, f).?.array(), rows.array(), 0, rows.used, rows.used);
         };
         try expectRowsEqual(b.win.buf, a.win.buf, p.len - w, p.len, a.win.cap);
     }
@@ -1367,13 +1366,13 @@ fn codecRoundTrip(files: []const sdk.fixture.File, p: []const u32, dspark: bool)
     try testing.expect(peak > aux.bytes(t.m, sn));
     try testing.expect(aux.restore_at(t.m, 1, sn, info.n).isOk());
     var caps: [64][2]usize = @splat(.{ 0, 0 });
-    for (m.mdl.dec_state.?.layers, 0..) |l, i| caps[i] = .{ if (l.comp) |r| r.cap else 0, if (l.idx_k) |r| r.cap else 0 };
+    for (m.mdl.dec_state.?.layers, 0..) |l, i| caps[i] = .{ if (l.comp) |r| r.capacity() else 0, if (l.idx_k) |r| r.capacity() else 0 };
     try testing.expect(aux.begin_prompt(t.m, 1, .of(p), .{}, info.n, false).isOk());
     const warm = try slotForward(t, .prefill, &.{1}, p[info.n..], &.{@intCast(info.n)});
     defer testing.allocator.free(warm);
     for (m.mdl.dec_state.?.layers, 0..) |l, i| {
-        if (l.comp) |r| try testing.expectEqual(caps[i][0], r.cap);
-        if (l.idx_k) |r| try testing.expectEqual(caps[i][1], r.cap);
+        if (l.comp) |r| try testing.expectEqual(caps[i][0], r.capacity());
+        if (l.idx_k) |r| try testing.expectEqual(caps[i][1], r.capacity());
     }
     const reference = try Twin.open(files, "");
     defer reference.close();

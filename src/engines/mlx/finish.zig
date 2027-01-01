@@ -34,6 +34,7 @@ pub fn releasePluginSlot(slot: *Slot) void {
     }
     xfm.discardDeferredPle(&slot.ctx);
     plugin_settle.release(xfm, &slot.ctx);
+    if (slot.prefix_cache) |hc| hc.rebill();
 }
 
 /// The terminator a finishing slot publishes, and the only caller of `Slot.markFinished`.

@@ -2712,6 +2712,13 @@ pub fn auxBytes(xfm: *const Transformer, snap: abi.Handle) u64 {
     return b.hooks.bytes(b.model, snap);
 }
 
+/// What `snap` adds to the states kept now (`AuxHooks.held_bytes`); null where the plugin's states share nothing.
+pub fn auxHeldBytes(xfm: *const Transformer, snap: abi.Handle) ?u64 {
+    const b = auxBinding(xfm) orelse return null;
+    if (snap == null or b.hooks.size < @offsetOf(abi.AuxHooks, "held_bytes") + @sizeOf(@FieldType(abi.AuxHooks, "held_bytes"))) return null;
+    return (b.hooks.held_bytes orelse return null)(b.model, snap);
+}
+
 pub fn auxFree(xfm: *const Transformer, snap: abi.Handle) void {
     const b = auxBinding(xfm) orelse return;
     if (snap == null) return;
@@ -3121,6 +3128,10 @@ const AuxFake = struct {
         f.calls += 1;
         return f.resident;
     }
+    /// As if a request ran in the snapshot's rows.
+    fn heldBytes(_: *anyopaque, _: abi.Handle) callconv(.c) u64 {
+        return 7;
+    }
     fn free(m: *anyopaque, snap: abi.Handle) callconv(.c) void {
         const f = get(m);
         std.debug.assert(snap == m);
@@ -3185,6 +3196,7 @@ const AuxFake = struct {
         .import_plan = &importPlan,
         .export_arrays = &exportArrays,
         .import_arrays = &importArrays,
+        .held_bytes = &heldBytes,
     };
     const weights: abi.WeightHooks = .{};
 
@@ -4098,7 +4110,11 @@ test "tensor prefix restores one generation on every rank between another's step
     try r.step(&.{2}, &.{2}, &.{15});
     // The snapshot is of the generation that ends, whichever stepped last. 2 has not passed its boundary.
     try t.expect(!try r.commit(&b));
+    // Billed whole, for the fullest rank, and still so later: a worker's bytes come with the save only.
+    r.models[0].resident = 8192;
     try t.expect(try r.commit(&a));
+    hc.rebill();
+    try t.expectEqual(8192, hc.residentBytes());
     for (r.models) |m| try t.expectEqual(1, m.slot);
     settle.release(&r.xs[0], &a.ctx);
     try r.step(&.{2}, &.{3}, &.{16});
@@ -4292,7 +4308,7 @@ test "a table that ends before the optional import_plan_details plans through im
     }
 }
 
-test "plugin aux: a table that ends at import_plan_details binds and contributes no settings key" {
+test "plugin aux: a table that ends at import_plan_details binds, with no settings key and no shared states" {
     const t = std.testing;
     const Key = struct {
         fn settingsKey(_: *anyopaque) callconv(.c) u64 {
@@ -4308,7 +4324,9 @@ test "plugin aux: a table that ends at import_plan_details binds and contributes
     var x: Transformer = undefined;
     x.plugin = &bound;
     try t.expectEqual(@as(?u64, 99), auxSettingsKey(&x));
+    try t.expectEqual(@as(?u64, 7), auxHeldBytes(&x, &fake));
     hooks.size = @offsetOf(abi.AuxHooks, "settings_key");
+    try t.expectEqual(@as(?u64, null), auxHeldBytes(&x, &fake));
     try t.expect(auxBinding(&x) != null);
     try t.expect(auxEnabled(&x));
     try t.expectEqual(@as(?u64, null), auxSettingsKey(&x));

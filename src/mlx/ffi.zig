@@ -1819,6 +1819,8 @@ const LatchState = struct {
     gpu_context_lost: std.atomic.Value(bool) = .init(false),
 };
 pub const latch_shared = @import("../sdk/util/shared.zig").Shared(LatchState, "mlx_error_latch", .{}, @This());
+/// A cell of its own: a cell's symbol follows its layout, so a field in `LatchState` would refuse every built plugin.
+pub const error_count_shared = @import("../sdk/util/shared.zig").Shared(std.atomic.Value(u64), "mlx_error_count", .init(0), @This());
 inline fn latch() *LatchState {
     return latch_shared.get();
 }
@@ -1913,6 +1915,7 @@ fn latchMlxError(msg: [*:0]const u8, data: ?*anyopaque) callconv(.c) void {
         latch().gpu_context_lost.store(true, .release);
         log.err("[mlx] GPU context lost: every request is refused until the server restarts\n", .{});
     }
+    _ = error_count_shared.get().fetchAdd(1, .monotonic);
     // First error wins: follow-on noise from a poisoned stream must not hide the cause.
     if (!latch().mlx_error_latched.load(.acquire)) {
         const n = @min(span.len, latch().mlx_error_buf.len);
@@ -1928,6 +1931,11 @@ fn latchMlxError(msg: [*:0]const u8, data: ?*anyopaque) callconv(.c) void {
 /// Install the latching handler. Called once from `main()`.
 pub fn installErrorHandler() void {
     mlx_set_error_handler(latchMlxError, null, null);
+}
+
+/// MLX errors since the start, also those `takeError` took.
+pub fn errorCount() u64 {
+    return error_count_shared.get().load(.monotonic);
 }
 
 /// True when an MLX call has failed since the last `takeError`.

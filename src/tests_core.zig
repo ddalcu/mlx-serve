@@ -89,6 +89,7 @@ test {
     _ = @import("engines/mlx/admission/prefill_chunk.zig");
     _ = @import("sdk/kv/media_span.zig");
     _ = @import("sdk/quant/mxfp8.zig");
+    _ = @import("sdk/kv/shared_rows.zig");
     _ = @import("host/api/generation_settings.zig");
     _ = @import("sdk/config/model.zig");
     _ = @import("engines/mlx/generate.zig");

@@ -764,7 +764,7 @@ test "dsv41 dec attn: rows 1, 2, 4, 5, 6 on the fixture equal today's split and 
             if (ly.ratio > 0) for (c.lo..li + 1) |l| {
                 if (st.layers[l].comp != null) src = l;
             };
-            const comp_rows = if (src) |l| try sliceRows(&sc, st.layers[l].comp.?.buf, 0, st.layers[l].comp.?.used) else none;
+            const comp_rows = if (src) |l| try sliceRows(&sc, st.layers[l].comp.?.array(), 0, st.layers[l].comp.?.used) else none;
             const nc: usize = if (src) |l| st.layers[l].comp.?.used else 0;
             const k: usize = if (src != null) 512 else 0;
             for ([_]usize{ 1, 2, 4, 5, 6 }) |R| {

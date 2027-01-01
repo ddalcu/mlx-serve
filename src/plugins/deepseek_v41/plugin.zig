@@ -140,6 +140,7 @@ fn keepIdle(m: *Model, k: Kept) void {
         dsv41.tpFree(m.mdl, old.gen);
     }
     m.idle = k;
+    for (k.st.layers) |*l| for ([_]*?dsv41.Rows{ &l.comp, &l.idx_k }) |rows| if (rows.*) |*r| r.rest();
 }
 
 /// Makes `slot`'s state the module's. A slot new here claims an unclaimed state (the prompt `resumePrompt` just
@@ -870,6 +871,7 @@ const aux_hooks = abi.AuxHooks{
     .free = &auxFree,
     .bytes = &auxBytes,
     .settings_key = &auxSettingsKey,
+    .held_bytes = &auxHeldBytes,
 };
 
 fn auxSettingsKey(mp: *anyopaque) callconv(.c) u64 {
@@ -1029,7 +1031,12 @@ fn auxFree(mp: *anyopaque, handle: abi.Handle) callconv(.c) void {
 
 fn auxBytes(_: *anyopaque, handle: abi.Handle) callconv(.c) u64 {
     const sn = snapOf(handle) orelse return 0;
-    return sn.bytes();
+    return sn.bytes(.whole);
+}
+
+fn auxHeldBytes(_: *anyopaque, handle: abi.Handle) callconv(.c) u64 {
+    const sn = snapOf(handle) orelse return 0;
+    return sn.bytes(.once);
 }
 
 fn auxImportPlan(mp: *anyopaque, header: abi.Str, out: *u64) callconv(.c) Verdict {

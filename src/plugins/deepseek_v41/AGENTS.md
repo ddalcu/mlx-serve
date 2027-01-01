@@ -54,7 +54,8 @@ OpensourceWTF's EXL3 streaming repacks through the `turboexl3_ds41` quant plugin
 - `prefix_cache` for unpaired instances whose bank holds every expert; a streaming bank (fewer prompt or decode slot
   rows than `num_experts`, `bankStreams`) and a Thunderbolt pair keep legacy resume.
   Snapshots retain every buffer and restore whole only at their own position; the engine owns finished history. Pairs
-  keep legacy resume.
+  keep legacy resume. A chat's states hold its compressed rows and index keys once (`Rows`, `sdk/kv/shared_rows.zig`):
+  one appends behind them all, and a second one that goes on from the middle copies.
 - A prompt abandoned mid-prefill hands over the state where its last forwarded chunk ended (`snapshotStateAtChunk`
   through `AuxHooks.snapshot`: any chunk end restores whole; not with an image past it, not under a tensor pair).
 - A snapshot is cut to a shorter prefix (`sliceSnap`: global rows and index keys kept, where every pooling group is

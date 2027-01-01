@@ -153,6 +153,8 @@ pub const spec = struct {
     /// A drafter's round widths (`Calibration`, `chooseRows`, `Costs`): a native drafter that cuts its own block.
     pub const rounds = @import("sdk/spec/rounds.zig");
 };
+/// Rows a chat's states hold together, for a plugin that keeps its own decode state (`AuxHooks`, `held_bytes`).
+pub const shared_rows = @import("sdk/kv/shared_rows.zig");
 pub const vision = struct {
     pub const mrope = @import("sdk/vision/mrope.zig");
     pub const qwen_vision = @import("sdk/vision/qwen_vision.zig");
