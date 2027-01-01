@@ -136,6 +136,7 @@ fn onEvent(ctx: *anyopaque, _: u64, ev: *const abi.Event) callconv(.c) abi.Actio
             _ = s.gauges.prefilling.fetchSub(1, .monotonic);
             slot.prompt_tokens = @intCast(slot.full_prompt.len);
             slot.cached_tokens = ev.cached;
+            if (s.metrics) |m| if (!s.reports_prefill.load(.monotonic)) m.prefillEnded(null, slot.prompt_tokens -| ev.cached);
             slot.first_token_ns = @intCast(slot.request_start_ts.untilNow(slot.io, .boot).nanoseconds);
             slot.state = .decoding;
             if (s.kind == .splash) {
@@ -393,9 +394,13 @@ test "submit: the engine's events land in the slot from its thread — prefilled
     try testing.expectEqual(@as(u64, 0), gauges.prefilling.load(.monotonic) + gauges.generated.load(.monotonic));
     // The usage dashboard counts an embedded engine's traffic like MLX's: one row, under the model's id.
     try testing.expectEqual(@as(u32, 1), metrics.usage_count.load(.acquire));
+    try testing.expectEqual(@as(u64, 3), metrics.prefill_tokens_ended.load());
     const row = &metrics.usage[0];
     try testing.expectEqualStrings("org/gguf-model", row.name[0..row.name_len]);
     try testing.expectEqual(@as(u64, 1), row.requests.load());
     try testing.expectEqual(@as(u64, 3), row.prompt_tokens.load());
     try testing.expectEqual(@as(u64, 5), row.generation_tokens.load());
+    // What an engine kept from an earlier prompt is not read again.
+    _ = onEvent(slot, 0, &.{ .kind = .prefilled, .cached = 2 });
+    try testing.expectEqual(@as(u64, 3 + 1), metrics.prefill_tokens_ended.load());
 }

@@ -71,6 +71,54 @@ describe("Monitoring pane", () => {
     expect(rows[1]!.querySelector("meter")?.getAttribute("value")).toBe("25");
   });
 
+  describe("while a prompt is read", () => {
+    const prefill = async (gauges: Record<string, number>) => {
+      const ui = await monitoring();
+      for (const s of [4, 5]) {
+        vi.setSystemTime(START + s * 1000);
+        const f = feed(s);
+        ui.app.monitor.accept({ ...f, gauges: { ...f.gauges, requests_prefilling: 1, prefill_tokens_forwarded: 800 + s * 9000, ...gauges } });
+      }
+      flushSync();
+      return { ui, detail: text(ui.q("#detail-prefill")), meter: ui.q<HTMLMeterElement>("#bar-prefill meter")! };
+    };
+
+    it("in one chunk: how many tokens are being read, the rate of what was read, and no bar at 0 %", async () => {
+      const { ui, detail, meter } = await prefill({ prefill_tokens_live: 0, prefill_tokens_expected: 8192 });
+      expect(detail).toMatch(/^Prefilling · reading 8,192 tokens · /);
+      expect(meter.hasAttribute("hidden")).toBe(true);
+      expect(text(ui.q("#metric-prefill"))).toBe("9,000");
+    });
+
+    it("in many chunks: how far it is, on the bar as well", async () => {
+      const { detail, meter } = await prefill({ prefill_tokens_live: 16384, prefill_tokens_expected: 32768 });
+      expect(detail).toMatch(/^Prefilling · 16,384 forwarded · /);
+      expect([meter.hasAttribute("hidden"), meter.getAttribute("value")]).toEqual([false, "50"]);
+    });
+
+    it("on an engine that does not say how much: only that it prefills", async () => {
+      const { detail, meter } = await prefill({ prefill_tokens_live: 0, prefill_tokens_expected: 0 });
+      expect(detail).toMatch(/^Prefilling · [\d,.—]+ tok\/s avg/);
+      expect(meter.hasAttribute("hidden")).toBe(true);
+    });
+  });
+
+  it("live charts run on over a missed second and break in an outage", async () => {
+    const ui = await monitoring();
+    // Pieces of each chart's line: the baseline has a path of its own.
+    const pieces = () => ["decode", "prefill", "requests", "errors"].map((id) => ui.q(`#chart-${id} path:last-of-type`)!.getAttribute("d")!.split("M").length - 1);
+    const at = (ms: number) => {
+      vi.setSystemTime(START + ms);
+      ui.app.monitor.accept(feed(ms / 1000));
+      flushSync();
+    };
+    // Second 4 has two answers, second 5 none.
+    for (const ms of [4000, 4900, 6100, 7000]) at(ms);
+    expect(pieces()).toEqual([1, 1, 1, 1]);
+    for (const ms of [14_000, 15_000]) at(ms);
+    expect(pieces()).toEqual([2, 2, 2, 2]);
+  });
+
   it("charts the last minute and reads a point with the arrow keys", async () => {
     const ui = await monitoring();
     const chart = ui.q("#chart-decode")!;

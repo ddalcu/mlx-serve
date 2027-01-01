@@ -178,6 +178,8 @@ pub fn readSharedStart(sch: *Scheduler, slot: *Slot, binding: prefix_cache_mod.M
         read.prompt_ids_owned = &.{};
         read.deinit(slot.allocator);
     } else try readWhole(slot, ids[from..]);
+    // The rest is a prefill of its own, whose progress begins at 0.
+    if (sch.metrics) |m| m.prefillEnded(chunks.prefill_progress, ids.len - from);
     const hc = slot.prefix_cache.?;
     // A prompt's last token runs too.
     var at = ids.len;
@@ -348,12 +350,13 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
     }
     // The progress gauges are the outer prefill's while a request admitted at its boundary runs.
     const publish_progress = observe and sch.boundary_depth == 0;
-    defer if (observe) {
+    defer if (sch.metrics) |m| {
         _ = sch.requests_prefilling.fetchSub(1, .monotonic);
-        if (publish_progress) {
-            sch.inflight_prefill_tokens.store(0, .monotonic);
-            sch.inflight_prefill_expected.store(0, .monotonic);
-        }
+        m.prefillEnded(
+            if (publish_progress) &sch.inflight_prefill_tokens else null,
+            if (slot.state == .decoding) slot.legacy_gen.?.prompt_tokens else null,
+        );
+        if (publish_progress) sch.inflight_prefill_expected.store(0, .monotonic);
     };
 
     const sampling = slot.sampling;
@@ -1176,6 +1179,10 @@ test "readSharedStart: the first prompt to share a start saves it on both ranks,
         defer hc.deinit();
         var sch = @import("commit.zig").cacheScheduler(a);
         defer sch.pending.deinit(a);
+        var m = @import("../../host/metrics/metrics.zig").Metrics.init();
+        sch.metrics = &m;
+        sch.registry = try @import("../../host/registry/registry.zig").ModelRegistry.init(a, testing.io, null, 4, 0, null);
+        defer sch.registry.deinit();
         var lm: std.meta.Child(@FieldType(Slot, "model")) = undefined;
         lm.transformer = &xfm;
         lm.config = &xfm.config;
@@ -1215,12 +1222,14 @@ test "readSharedStart: the first prompt to share a start saves it on both ranks,
         for (&slots, cuts, took) |*slot, want_cut, want_took| {
             if (std.mem.indexOfScalar(*Slot, sch.pending.items, slot)) |i| _ = sch.pending.orderedRemove(i);
             for (&ranks) |*r| r.read = 0;
+            m.prefill_tokens_ended = .init();
             const restored = try restoreModulePrompt(&sch, slot, binding);
             try testing.expectEqual(want_took, restored);
             const cut = sharedCut(&sch, slot, binding, restored);
             try testing.expectEqual(want_cut, cut);
             const at = if (cut) |c| try readSharedStart(&sch, slot, binding, restored, c, .{}) else restored;
             if (cut) |c| try testing.expectEqual(if (over) 0 else c, at);
+            try testing.expectEqual(@as(u64, ranks[0].read), m.prefill_tokens_ended.load());
             // The rest, as the generator reads it.
             const rest = mlx.mlx_array_new_data(slot.full_prompt[at..].ptr, &.{ 1, @intCast(len - at) }, 2, .int32);
             defer _ = mlx.mlx_array_free(rest);
@@ -1314,7 +1323,14 @@ test "a prompt takes the room of another model's old prompts, the oldest first, 
             try testing.expect(t.model[1].state == .ready);
             _ = scheduler_mod.loop.drainSideQueues(&t.sch);
         }
+        // What a prefill had read when it ended early stays counted.
+        var m = @import("../../host/metrics/metrics.zig").Metrics.init();
+        t.sch.metrics = &m;
+        defer t.sch.metrics = null;
+        t.sch.inflight_prefill_tokens = .init(4096);
         try testing.expectError(if (c.fits) error.Cancelled else error.PrefillDoesNotFit, runPrefill(&t.sch, slot));
+        try testing.expectEqual(@as(u64, 0), t.sch.inflight_prefill_tokens.load(.monotonic));
+        try testing.expectEqual(@as(u64, 4096), m.prefill_tokens_ended.load());
         if (c.b) |b| try t.expectHeld(1, b) else try testing.expect(t.model[1].state == .unloaded);
         try t.expectHeld(0, c.a);
     };

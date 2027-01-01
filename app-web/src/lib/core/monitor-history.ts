@@ -7,7 +7,8 @@ export type Feed = { counters: Numbers; gauges: Numbers; histograms: Record<stri
 export type Sample = { t: number; p: number | null; m: string | null; c: Numbers; };
 export type Row = { key: string; model: string; client: string; phase: string; startT: number; endT: number | null; lastT: number; ctx: number | null; cached: number | null; generated: number | null; };
 export type Doc = { samples: Sample[]; rows: Row[]; };
-export type LiveSample = { t: number; live: number | null; pre: number | null; req: number | null; };
+/** `at` is the server's clock when it took `live` and `pre`. */
+export type LiveSample = { t: number; at: number | null; live: number | null; pre: number | null; req: number | null; };
 const HISTORY_KEYS = [
   "requests_success_total",
   "requests_failed_total",
@@ -89,6 +90,9 @@ function rateSeries(samples: Sample[], key: string, from: number, to: number, n:
   }
   return sums.map((v, i) => (cut[i] || !time[i] ? null : v / time[i]));
 }
+/** A second without a value shows the last one for at most three seconds; the first `lead` values are only looked at. */
+const holdLast = (values: (number | null)[], lead: number) =>
+  values.map((_, i) => values.slice(Math.max(0, i - 3), i + 1).findLast((v) => v !== null) ?? null).slice(lead);
 function totals(samples: Sample[], from: number, to: number, byModel: boolean = false) {
    const out: Record<string, Numbers> = Object.create(null);
   for (const { a, b } of pairs(samples, from, to)) {
@@ -113,26 +117,29 @@ function liveRates(samples: LiveSample[], d: Feed, now: number) {
   const c = d.counters,
     g = d.gauges,
     live = g.generation_tokens_live ?? c.generation_tokens_total ?? null,
-    pre = g.prefill_tokens_live ?? null;
+    pre = g.prefill_tokens_forwarded ?? c.prefill_tokens_total ?? null,
+    at = g.live_sampled_ms ?? null;
   const rate = (window: number, key: 'live' | 'pre' | 'req', value: number | null) => {
     let first = samples[0];
     for (const s of samples) {
       if (now - s.t >= window) first = s;
       else break;
     }
+    // The server samples its token gauges on its own beat: poll times would bend a steady rate.
+    const ms = !first ? 0 : key !== "req" && at !== null && first.at !== null ? at - first.at : now - first.t;
     return !first ||
       value == null ||
       first[key] == null ||
-      now <= first.t ||
+      ms <= 0 ||
       now - first.t > GAP ||
       value < first[key]
       ? null
-      : (value - first[key]) / ((now - first.t) / 1000);
+      : (value - first[key]) / (ms / 1000);
   };
   const sum = d.histograms.prefill_time_seconds?.sum;
   return {
     decode: g.requests_running === 0 ? 0 : rate(4000, "live", live),
-    prefill: pre === 0 ? 0 : rate(30000, "pre", pre),
+    prefill: g.requests_running === 0 ? 0 : rate(30000, "pre", pre),
     requests: rate(60000, "req", c.requests_success_total),
     averagePrefill:
       sum != null &&
@@ -366,4 +373,4 @@ class HistoryStorage {
   }
 }
 
-export { HISTORY_KEYS, number, emptyDoc, makeSample, resetBetween, rateSeries, windowTotals, modelTotals, liveRates, trackRequests, rangeRows, mergeDocs, HistoryStorage };
+export { HISTORY_KEYS, number, emptyDoc, makeSample, resetBetween, rateSeries, holdLast, windowTotals, modelTotals, liveRates, trackRequests, rangeRows, mergeDocs, HistoryStorage };

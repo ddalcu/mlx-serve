@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **The Monitoring page shows prompt speed for prompts read in one go** instead of 0 tok/s, and its live charts no longer break up when one update comes late.
+
 ## v27.1.1 — Bigger models. Faster answers.
 
 ![MLX-Serve v27.1.1 — Panda holding sushi and a wave. Qwen4 35B on a 24 GB Mac, HY4.1 Flash on a 96 GB Mac. Sushi is back. Meet Splash.](https://raw.githubusercontent.com/ddalcu/mlx-serve/main/media/v27.1.1/banner.png)

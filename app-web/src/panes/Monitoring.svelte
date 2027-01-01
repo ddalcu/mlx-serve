@@ -3,7 +3,7 @@
   import DataTable, { type Cell } from "../components/DataTable.svelte";
   import Meter from "../components/Meter.svelte";
   import type { App } from "../lib/app.svelte";
-  import { number, modelTotals, rangeRows, rateSeries, windowTotals, type Numbers } from "../lib/core/monitor-history";
+  import { holdLast, number, modelTotals, rangeRows, rateSeries, windowTotals, type Numbers } from "../lib/core/monitor-history";
   import { bytes, fmt, level } from "../lib/format";
   import { displayName, N, t } from "../lib/i18n/i18n";
   import { RANGES } from "../lib/state/monitor-workspace.svelte";
@@ -43,10 +43,16 @@
     memory: g.memory_mb,
     generated: rates?.live,
   });
+  // One chunk can be the whole prompt: until it ends the server only knows how much it is reading.
+  const prefilling = $derived(
+    !g.requests_prefilling
+      ? ""
+      : t("Prefilling · ") + (g.prefill_tokens_live ? fmt(g.prefill_tokens_live) + t(" forwarded · ") : g.prefill_tokens_expected ? t("reading %@ tokens · ", [fmt(g.prefill_tokens_expected)]) : ""),
+  );
   const details = $derived<Record<string, string>>({
     decode: t("%@ ms avg · %@", [fmt(avg("decode_time_seconds")), g.generation_tokens_live == null ? t("completed-token fallback") : t("includes in-flight tokens")]),
     prefill: t("%@%@ tok/s avg · %@ ms avg", [
-      (g.requests_prefilling ?? 0) > 0 ? t("Prefilling · ") + fmt(g.prefill_tokens_live) + t(" forwarded · ") : "",
+      prefilling,
       fmt(rates?.averagePrefill),
       fmt(avg("prefill_time_seconds")),
     ]),
@@ -57,7 +63,7 @@
     memory: t("Physical footprint · MLX %@ active · %@ pool", [bytes(g.mlx_active_bytes), bytes(g.mlx_cache_bytes)]),
     generated: t("%@ successful requests", [fmt(c.requests_success_total)]),
   });
-  const prefillBar = $derived((g.requests_prefilling ?? 0) > 0 && g.prefill_tokens_expected != null && g.prefill_tokens_expected > 0 && g.prefill_tokens_live != null ? (100 * g.prefill_tokens_live) / g.prefill_tokens_expected : null);
+  const prefillBar = $derived(g.requests_prefilling && g.prefill_tokens_expected && g.prefill_tokens_live ? (100 * g.prefill_tokens_live) / g.prefill_tokens_expected : null);
   const badge = $derived(ws.feed ? t("Live") : !ws.status || ws.status === "Connecting to metrics…" ? t("Connecting") : t("Unavailable"));
   const phase = (name: string) => ({ prefill: t("Prefilling"), decode: t("Decoding"), cached: t("In cache") })[name] ?? name;
 
@@ -65,10 +71,13 @@
   const from = $derived(now - ws.range);
   const samples = $derived(ws.doc.samples);
   const live = $derived(ws.range === 60000);
-  const series = (key: string) => rateSeries(samples, key, from, now, 60);
-  const liveSeries = (key: "decode" | "prefill") => Array.from({ length: 60 }, (_, i) => ws.liveChart.find((s) => s.t === from + (i + 1) * 1000)?.[key] ?? null);
+  // Live has a bucket a second, and three before the chart's first to hold a value from.
+  const lead = $derived(live ? 3 : 0);
+  const hold = (values: (number | null)[]) => (live ? holdLast(values, lead) : values);
+  const series = (key: string) => rateSeries(samples, key, from - lead * 1000, now, 60 + lead);
+  const liveSeries = (key: "decode" | "prefill") => hold(Array.from({ length: 63 }, (_, i) => ws.liveChart.findLast((s) => s.t === from + (i - 2) * 1000)?.[key] ?? null));
   const failed = $derived(["requests_failed_total", "requests_rejected_total", "requests_cancelled_total"].map(series));
-  const errors = $derived(failed[0]!.map((_, i) => (failed.some((s) => s[i] === null) ? null : failed.reduce((a, s) => a + (s[i] as number), 0) * 60)));
+  const errors = $derived(hold(failed[0]!.map((_, i) => (failed.some((s) => s[i] === null) ? null : failed.reduce((a, s) => a + (s[i] as number), 0) * 60))));
   const hint = (id: string) =>
     t("%@ · point at a chart or use ← / → to inspect", [ws.range === 60000 && (id === "decode" || id === "prefill") ? t("Live phase rates, one-second samples") : t("Completed-counter rates over wall time, 60 buckets")]);
   const summary = (totals: Numbers) => t("%@ ok · %@ failed · %@ rejected · %@ cancelled", [fmt(totals.requests_success_total), fmt(totals.requests_failed_total), fmt(totals.requests_rejected_total), fmt(totals.requests_cancelled_total)]);
@@ -148,7 +157,7 @@
     <div class="monitor-charts">
       <ChartCard id="decode" label={live ? t("Decode tok/s") : t("Generated tok/s")} values={live ? liveSeries("decode") : series("generation_tokens_total")} {from} to={now} description={hint("decode")} />
       <ChartCard id="prefill" label={t("Prefill tok/s")} values={live ? liveSeries("prefill") : series("prefill_tokens_total")} {from} to={now} description={hint("prefill")} />
-      <ChartCard id="requests" label={t("Successful requests / min")} values={series("requests_success_total").map((n) => (n === null ? null : n * 60))} {from} to={now} description={hint("requests")} />
+      <ChartCard id="requests" label={t("Successful requests / min")} values={hold(series("requests_success_total")).map((n) => (n === null ? null : n * 60))} {from} to={now} description={hint("requests")} />
       <ChartCard id="errors" label={t("Failed + rejected + cancelled / min")} values={errors} {from} to={now} description={hint("errors")} />
     </div>
     <p id="monitor-totals" class="monitor-totals">{t("In this window (observed): ") + (samples.length > 1 ? summary(windowTotals(samples, from, now)) : "—")}</p>

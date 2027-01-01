@@ -152,7 +152,7 @@ pub const Metrics = struct {
     // `generation_tokens_total` plus the scheduler's `inflight_generated_tokens`
     // aggregate (published race-free once per decode tick — no per-token write
     // on the inference path), so the dashboard can derive a live tok/s without
-    // waiting for requests to complete. See server.zig sampleGauges +
+    // waiting for requests to complete. See server.zig sampleLiveGauges +
     // liveGenerationTokens below.
     generation_tokens_live: Gauge,
     // Tokens forwarded so far by the prefill currently running, 0 when none is.
@@ -165,8 +165,11 @@ pub const Metrics = struct {
     /// Post-cache tail the in-flight prefill will forward, same scale as
     /// `prefill_tokens_live`; 0 when idle.
     prefill_tokens_expected: Gauge,
+    /// Prompt tokens forwarded since the start, the running prefill's included (`forwardedPrefillTokens`). It never
+    /// falls: a prefill can begin and end between two samples of `prefill_tokens_live`.
+    prefill_tokens_forwarded: Gauge,
     /// Server monotonic ms when the sampler last set the live token gauges: a client divides their change by this
-    /// clock's, not its own poll times, which alias against the 2 s sampler.
+    /// clock's, not its own poll times, which alias against the sampler's.
     live_sampled_ms: Gauge,
     // Slots currently in prefill. Flips as soon as prefill starts, so the panel
     // can name the phase without waiting for the first chunk's token count.
@@ -214,6 +217,8 @@ pub const Metrics = struct {
     /// Brackets of `finish.moveSlotTokens`; `liveGenerationTokens` retakes a sample that overlaps one.
     token_moves_begun: std.atomic.Value(u64) = .init(0),
     token_moves_done: std.atomic.Value(u64) = .init(0),
+    /// What the prefills that are over have read (`prefillEnded`), whether their requests succeed or not.
+    prefill_tokens_ended: Counter = Counter.init(),
 
     pub fn init() Metrics {
         return .{
@@ -246,6 +251,7 @@ pub const Metrics = struct {
             .generation_tokens_live = Gauge.init(),
             .prefill_tokens_live = Gauge.init(),
             .prefill_tokens_expected = Gauge.init(),
+            .prefill_tokens_forwarded = Gauge.init(),
             .live_sampled_ms = Gauge.init(),
             .requests_prefilling = Gauge.init(),
             .mlx_active_bytes = Gauge.init(),
@@ -412,6 +418,13 @@ pub const Metrics = struct {
         u.media_ns.add(ns);
     }
 
+    /// A prefill is over: it read `whole` tokens or, stopped early, what its `progress` says. The progress is cleared
+    /// before the count goes up, so a sample between the two misses those tokens and never has them twice.
+    pub fn prefillEnded(self: *Metrics, progress: ?*std.atomic.Value(u64), whole: ?u64) void {
+        const got = if (progress) |p| p.swap(0, .monotonic) else 0;
+        _ = self.prefill_tokens_ended.value.fetchAdd(whole orelse got, .release);
+    }
+
     pub fn beginTokenMove(self: *Metrics) void {
         _ = self.token_moves_begun.fetchAdd(1, .seq_cst);
     }
@@ -437,6 +450,13 @@ pub fn liveGenerationTokens(m: *const Metrics, inflight: []const *const std.atom
         if (m.token_moves_begun.load(.seq_cst) == done) return sum;
         std.Thread.yield() catch std.atomic.spinLoopHint();
     }
+}
+
+/// The next `prefill_tokens_forwarded`: what the ended prefills read and the running one's `progress`. A sample that
+/// falls between the two halves of `prefillEnded` keeps the last value.
+pub fn forwardedPrefillTokens(m: *const Metrics, progress: *const std.atomic.Value(u64)) u64 {
+    const ended = m.prefill_tokens_ended.value.load(.acquire);
+    return @max(m.prefill_tokens_forwarded.load(), ended + progress.load(.monotonic));
 }
 
 // ---------------------------------------------------------------------------
@@ -472,6 +492,7 @@ pub fn renderPrometheus(m: *const Metrics, w: *std.Io.Writer) !void {
     try writeGauge(w, "mlx_serve:generation_tokens_live", "Generation tokens completed plus generated-so-far by in-flight slots (real-time tok/s source)", m.generation_tokens_live.load());
     try writeGauge(w, "mlx_serve:prefill_tokens_live", "Prompt tokens forwarded so far by the in-flight prefill (0 when idle; real-time prefill tok/s source)", m.prefill_tokens_live.load());
     try writeGauge(w, "mlx_serve:prefill_tokens_expected", "Total tokens the in-flight prefill will forward, post-cache tail on the same scale as prefill_tokens_live (0 when idle; the bar's real target)", m.prefill_tokens_expected.load());
+    try writeGauge(w, "mlx_serve:prefill_tokens_forwarded", "Prompt tokens forwarded since the start, the in-flight prefill's included; never falls (prefill tok/s source)", m.prefill_tokens_forwarded.load());
     try writeGauge(w, "mlx_serve:requests_prefilling", "Requests currently in the prefill phase", m.requests_prefilling.load());
     try writeGauge(w, "mlx_serve:mlx_active_bytes", "Bytes MLX's allocator currently has in use", m.mlx_active_bytes.load());
     try writeGauge(w, "mlx_serve:sushi_active_bytes", "Bytes Sushi's allocator currently has in use", m.sushi_active_bytes.load());
@@ -626,6 +647,7 @@ pub fn renderJson(m: *const Metrics, sessions: []const Session, w: *std.Io.Write
             "\"generation_tokens_live\":{d}," ++
             "\"prefill_tokens_live\":{d}," ++
             "\"prefill_tokens_expected\":{d}," ++
+            "\"prefill_tokens_forwarded\":{d}," ++
             "\"requests_prefilling\":{d}," ++
             "\"mlx_active_bytes\":{d}," ++
             "\"mlx_cache_bytes\":{d}," ++
@@ -655,6 +677,7 @@ pub fn renderJson(m: *const Metrics, sessions: []const Session, w: *std.Io.Write
             m.generation_tokens_live.load(),
             m.prefill_tokens_live.load(),
             m.prefill_tokens_expected.load(),
+            m.prefill_tokens_forwarded.load(),
             m.requests_prefilling.load(),
             m.mlx_active_bytes.load(),
             m.mlx_cache_bytes.load(),
@@ -991,6 +1014,45 @@ test "prefill throughput must exclude cache-restored tokens" {
     const j = jw.buffered();
     try testing.expect(std.mem.indexOf(u8, j, "\"prefill_tokens_total\":500") != null);
     try testing.expect(std.mem.indexOf(u8, j, "\"prefix_cache_tokens_total\":910") != null);
+}
+
+test "the tokens forwarded count every prefill, never fall and are on both surfaces" {
+    const testing = std.testing;
+    var m = Metrics.init();
+    var progress = std.atomic.Value(u64).init(0);
+    const sample = struct {
+        fn of(x: *Metrics, p: *const std.atomic.Value(u64)) u64 {
+            x.prefill_tokens_forwarded.set(forwardedPrefillTokens(x, p));
+            return x.prefill_tokens_forwarded.load();
+        }
+    }.of;
+    // One chunk, over between two samples: no sample saw its progress.
+    m.prefillEnded(&progress, 9000);
+    try testing.expectEqual(@as(u64, 9000), sample(&m, &progress));
+    // Chunk by chunk, then the rest of the prompt; in between, a request admitted at its boundary.
+    progress.store(4096, .monotonic);
+    try testing.expectEqual(@as(u64, 13_096), sample(&m, &progress));
+    m.prefillEnded(null, 100);
+    try testing.expectEqual(@as(u64, 13_196), sample(&m, &progress));
+    // A sample between the two halves of an end.
+    const at_end = progress.swap(0, .monotonic);
+    try testing.expectEqual(@as(u64, 13_196), sample(&m, &progress));
+    progress.store(at_end, .monotonic);
+    m.prefillEnded(&progress, 5000);
+    try testing.expectEqual(@as(u64, 14_100), sample(&m, &progress));
+    // Cancelled on the way: what it had read stays.
+    progress.store(2048, .monotonic);
+    m.prefillEnded(&progress, null);
+    try testing.expectEqual(@as(u64, 0), progress.load(.monotonic));
+    try testing.expectEqual(@as(u64, 16_148), sample(&m, &progress));
+
+    var buf: [16384]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try renderPrometheus(&m, &w);
+    try testing.expect(std.mem.indexOf(u8, w.buffered(), "mlx_serve:prefill_tokens_forwarded 16148\n") != null);
+    w = std.Io.Writer.fixed(&buf);
+    try renderJson(&m, &.{}, &w);
+    try testing.expect(std.mem.indexOf(u8, w.buffered(), "\"prefill_tokens_forwarded\":16148,") != null);
 }
 
 test "prefill progress is exposed live, not only at request completion" {

@@ -863,6 +863,7 @@ const ZH: Record<string, string> = {
   "Prefill tok/s": "预填充 tok/s",
   Prefilling: "预填充中",
   "Prefilling · ": "预填充中 · ",
+  "reading %@ tokens · ": "正在读取 %@ 个 token · ",
   Presets: "预设",
   "Preview %@": "预览%@",
   "Previous image is unavailable or too large to edit.":

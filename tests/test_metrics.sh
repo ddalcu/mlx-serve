@@ -204,6 +204,7 @@ echo "── Phase 4: live prefill gauge ──"
 # At rest, no prefill is in flight.
 sleep 3
 IDLE_PRE=$(curl -s "$BASE/metrics" | grep "^mlx_serve:prefill_tokens_live " | awk '{print $2}')
+IDLE_FWD=$(curl -s "$BASE/metrics" | grep "^mlx_serve:prefill_tokens_forwarded " | awk '{print $2}')
 check "prefill_tokens_live == 0 at rest" \
     "$([ "$IDLE_PRE" = "0" ] && echo 1 || echo 0)"
 
@@ -245,6 +246,9 @@ DONE_PRE=$(curl -s "$BASE/metrics" | grep "^mlx_serve:prefill_tokens_live " | aw
 DONE_PHASE=$(curl -s "$BASE/metrics" | grep "^mlx_serve:requests_prefilling " | awk '{print $2}')
 check "prefill_tokens_live back to 0 after the request completes" \
     "$([ "$DONE_PRE" = "0" ] && echo 1 || echo 0)"
+DONE_FWD=$(curl -s "$BASE/metrics" | grep "^mlx_serve:prefill_tokens_forwarded " | awk '{print $2}')
+check "prefill_tokens_forwarded kept what the prefill read ($IDLE_FWD -> $DONE_FWD)" \
+    "$([ -n "$IDLE_FWD" ] && [ -n "$DONE_FWD" ] && [ $((DONE_FWD - IDLE_FWD)) -ge 8192 ] && echo 1 || echo 0)"
 check "requests_prefilling back to 0 after the request completes" \
     "$([ "$DONE_PHASE" = "0" ] && echo 1 || echo 0)"
 

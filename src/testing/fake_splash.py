@@ -77,6 +77,8 @@ def main():
             send(START, struct.pack("<QIIIBBBI", request, 0, config.get("matched", 0), config.get("prefix", 0), 0, 0, 0, 0))
             if config.get("progress"):
                 send(PROMPT_PROGRESS, struct.pack("<QIQ", request, config.get("processed", 0), config.get("elapsed", 0)))
+            for at in config.get("progress_at", []):
+                send(PROMPT_PROGRESS, struct.pack("<QIQ", request, at, 0))
             if mode == "hold":
                 live[request] = True
                 continue
