@@ -185,7 +185,7 @@ enum PackUpdateCheck {
         let count = current == 0 ? nil
             : L10n.format(current == 1 ? "%lld model is up to date." : "%lld models are up to date.", Int64(current))
         let message = [count,
-                section(L10n.text("Not found on Hugging Face:"), missing),
+                section(L10n.text("Hugging Face has no files for this model:"), missing),
                 section(L10n.text("Private or not on Hugging Face:"), denied),
                 section(L10n.text("Not checked:"), skipped),
                 section(L10n.text("Couldn't check. Try again later:"), failed)]
@@ -193,7 +193,7 @@ enum PackUpdateCheck {
         return message.isEmpty ? L10n.text("No models were checked.") : message
     }
 
-    /// "2 updates, 9 up to date, 4 not on Hugging Face, 3 not checked" for the My Models footer.
+    /// "2 updates, 9 up to date, 4 with no files on Hugging Face, 3 not checked" for the My Models footer.
     static func summary(_ results: [UpdateResult]) -> String {
         summary(results, unchecked: 0)
     }
@@ -215,7 +215,7 @@ enum PackUpdateCheck {
         var parts: [String] = []
         if counts[0] > 0 { parts.append(L10n.format(counts[0] == 1 ? "%lld update" : "%lld updates", Int64(counts[0]))) }
         if counts[1] > 0 { parts.append(L10n.format("%lld up to date", Int64(counts[1]))) }
-        if counts[2] > 0 { parts.append(L10n.format("%lld not on Hugging Face", Int64(counts[2]))) }
+        if counts[2] > 0 { parts.append(L10n.format("%lld with no files on Hugging Face", Int64(counts[2]))) }
         if counts[3] > 0 { parts.append(L10n.format("%lld not checked", Int64(counts[3]))) }
         if counts[4] > 0 { parts.append(L10n.format("%lld failed", Int64(counts[4]))) }
         if counts[5] > 0 { parts.append(L10n.format("%lld private or not on Hugging Face", Int64(counts[5]))) }

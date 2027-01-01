@@ -2087,7 +2087,9 @@
 "Compare every model with its Hugging Face repo" = "모든 모델을 Hugging Face 저장소와 비교";
 "Checking %lld/%lld…" = "확인 중 %lld/%lld…";
 "Local copy" = "로컬 사본";
-"Not on Hugging Face under this name, so there is nothing to update from." = "Hugging Face에 이 이름의 저장소가 없어 업데이트할 대상이 없습니다.";
+"Hugging Face has no files for this model, so there is nothing to update from." = "Hugging Face에 이 모델의 파일이 없어 업데이트할 대상이 없습니다.";
+"Hugging Face has no files for this model:" = "Hugging Face에 이 모델의 파일이 없음:";
+"%lld with no files on Hugging Face" = "%lld개 Hugging Face에 파일 없음";
 "Private or not on Hugging Face:" = "비공개이거나 Hugging Face에 없음:";
 "Private or missing" = "비공개 또는 없음";
 "%lld private or not on Hugging Face" = "%lld개 비공개이거나 Hugging Face에 없음";

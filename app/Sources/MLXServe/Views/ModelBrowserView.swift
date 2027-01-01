@@ -2236,7 +2236,7 @@ private struct LocalModelRow: View {
                         .foregroundStyle(.secondary)
                         .padding(.horizontal, 5).padding(.vertical, 1)
                         .background(Color.secondary.opacity(0.12), in: Capsule())
-                        .help("Not on Hugging Face under this name, so there is nothing to update from.")
+                        .help("Hugging Face has no files for this model, so there is nothing to update from.")
                 }
                 if let tag = PackUpdateCheck.uncheckedTag(downloads.updateChecks[model.id]?.result) {
                     Text(verbatim: tag.label)

@@ -61,6 +61,22 @@ final class PackUpdateTargetTests: XCTestCase {
         XCTAssertEqual(PackUpdateCheck.classify(status: 503, wanted: [("config.json", 1)], inDir: dir), .failed)
     }
 
+    func testARepoHoldingOnlyOtherQuantsSaysItHasNoFilesForThisModel() throws {
+        let dir = try tempDir()
+        let entries = [entry("m-Q4_K_M.gguf", 4), entry("README.md", 1)]
+        let wanted = PackUpdateCheck.wanted(entries, selection: .gguf("m-Q8_0.gguf"))
+        XCTAssertTrue(wanted.isEmpty, "the public repo exists, but not the selected quant")
+        let m = model("org/m", quantFile: "m-Q8_0.gguf")
+        let check = UpdateCheck(result: PackUpdateCheck.classify(status: 200, wanted: wanted, inDir: dir),
+                                repo: "org/m", dir: dir, selection: .gguf("m-Q8_0.gguf"))
+        let checks = [m.id: check]
+        XCTAssertEqual(PackUpdateCheck.noUpdatesMessage(checks, models: [m]), """
+            Hugging Face has no files for this model:
+            org/m · Q8_0
+            """)
+        XCTAssertEqual(PackUpdateCheck.summary(checks, models: [m]), "1 with no files on Hugging Face")
+    }
+
     func testAnInaccessibleRepoHasItsOwnResult() throws {
         let m = model("org/private")
         let checks = [m.id: UpdateCheck(result: .inaccessible)]
@@ -93,7 +109,7 @@ final class PackUpdateTargetTests: XCTestCase {
         XCTAssertEqual(PackUpdateCheck.noUpdatesMessage(checks, models: models), """
             1 model is up to date.
 
-            Not found on Hugging Face:
+            Hugging Face has no files for this model:
             mine/copy
 
             Not checked:
@@ -114,7 +130,7 @@ final class PackUpdateTargetTests: XCTestCase {
 
     func testTheFooterSaysHowManyAreCurrent() {
         XCTAssertEqual(PackUpdateCheck.summary([.upToDate, .upToDate, .localCopy, .skipped("x")]),
-                       "2 up to date, 1 not on Hugging Face, 1 not checked")
+                       "2 up to date, 1 with no files on Hugging Face, 1 not checked")
         XCTAssertEqual(PackUpdateCheck.summary([.upToDate]), "All up to date")
     }
 
