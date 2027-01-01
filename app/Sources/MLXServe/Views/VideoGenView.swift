@@ -111,7 +111,7 @@ struct VideoGenView: View {
     @State private var hydrating: Bool = false
     @State private var unresolvedId: String?
     /// The saved values the stand-in model could not hold, and what it showed instead.
-    @State private var heldForLateModel: (saved: VideoGenSettings, turbo: Bool, windows: Int, frames: Int)?
+    @State private var heldForLateModel: (saved: VideoGenSettings, turbo: Bool, steps: Int, windows: Int, frames: Int)?
     @State private var didHydrate: Bool = false
     /// True while a drag carrying a file hovers the first-frame section —
     /// drives that section's dashed-border highlight (see `MediaDropTarget`).
@@ -2545,7 +2545,8 @@ struct VideoGenView: View {
     private func restoreHeldFields() {
         guard let held = heldForLateModel else { return }
         heldForLateModel = nil
-        if turbo == held.turbo { turbo = held.saved.turbo && model.supportsTurbo }
+        // Turbo goes with the step count it was saved with.
+        if turbo == held.turbo, steps == held.steps { turbo = held.saved.turbo && model.supportsTurbo }
         if chainWindows == held.windows, model.supportsChainedWindows { chainWindows = min(6, max(1, held.saved.chainWindows)) }
         if numFrames == held.frames { numFrames = held.saved.numFrames }
         if turboEngaged { bestQuality = false }
@@ -2601,7 +2602,7 @@ struct VideoGenView: View {
         // A LoRA file may have moved since last session — drop stale entries.
         loras.removeAll { !FileManager.default.fileExists(atPath: $0.path) }
         clampFramesToRAM()
-        heldForLateModel = unresolvedId == nil ? nil : (s, turbo, chainWindows, numFrames)
+        heldForLateModel = unresolvedId == nil ? nil : (s, turbo, steps, chainWindows, numFrames)
 
         // The draft. Files come back only if they are still there. Anchors and
         // references are restored whatever the model, as they survive a
@@ -2690,6 +2691,12 @@ struct VideoGenView: View {
         s.showAdvanced = showAdvanced
         s.storyboardMode = storyboardMode
         s.storyboard = shots
+        // The late model's own values, so leaving the page before it arrives keeps them.
+        if unresolvedId != nil, let held = heldForLateModel {
+            if s.turbo == held.turbo, s.steps == held.steps { s.turbo = held.saved.turbo }
+            if s.chainWindows == held.windows { s.chainWindows = held.saved.chainWindows }
+            if s.numFrames == held.frames { s.numFrames = held.saved.numFrames }
+        }
         return s
     }
 

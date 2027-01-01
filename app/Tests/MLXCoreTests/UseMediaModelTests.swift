@@ -206,6 +206,10 @@ final class UseMediaModelTests: XCTestCase {
                        fallback: VideoModelPreset.ltx23Q4.name,
                        saved: { VideoGenSettings.load().modelId }, edit: typeIntoTheDraft,
                        arrive: { app.server.allModels = [row("me/late-video", "minimax_h3")] })
+        // Leaving before the model arrives keeps its values too.
+        video.save()
+        mount(VideoGenView().environmentObject(app.videoGen), app) { typeIntoTheDraft($0) }
+        XCTAssertNotEqual(VideoGenSettings.load().prompt, video.prompt, "the draft was not saved")
         XCTAssertTrue(VideoGenSettings.load().turbo)
         XCTAssertEqual(VideoGenSettings.load().steps, 4)
         XCTAssertEqual(VideoGenSettings.load().chainWindows, 2)
