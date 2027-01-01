@@ -6,9 +6,9 @@
 # The tag, its commit and the DMG's sha256 are pinned here: bump them together.
 set -euo pipefail
 
-SPLASH_TAG="1.9.2"
-SPLASH_COMMIT="9b9c018a3c98277a1c245917b24a96858ec18f5a"
-SPLASH_SHA256="fb1e07b9dd8b6a947952827363cd856bb5c2875e6dd464e3ee965092cba02e08"
+SPLASH_TAG="1.9.3"
+SPLASH_COMMIT="0f6074d4fb75d46f692ba410fe993916ae7b6cec"
+SPLASH_SHA256="c601588262d57497d7a8953e78afada77843a5c01ebf28fe41c2cfb123bde2eb"
 # The first bytes of a frame: "SPLH" and protocol version 21 (src/engines/splash/protocol.zig).
 SPLASH_HELLO="53504c481500"
 

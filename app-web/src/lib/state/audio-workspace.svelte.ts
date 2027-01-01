@@ -209,6 +209,7 @@ export class AudioWorkspace {
     if (this.server !== url) {
       this.flush();
       this.stopActivity();
+      this.player.dispose();
       this.server = url;
       this.panes = fresh();
       this.saved = { prompt: [], lyrics: [] };
@@ -241,10 +242,9 @@ export class AudioWorkspace {
   /** Everything in flight stops: generation, the radio, recording, playback. */
   stopActivity() {
     this.#epoch++;
-    this.radio.stop();
     this.busy = false;
     this.error = "";
-    if (this.c.run) this.c.cancel();
+    this.c.cancel();
     this.leave();
   }
 
@@ -356,19 +356,21 @@ export class AudioWorkspace {
     try {
       const request = buildAudioRequest(this.model, this.d, this.pane);
       this.stopPlayback();
+      const epoch = this.player.epoch;
       this.flush();
       await this.c.generate(this.#connection.client(), request, this.server);
-      // A finished song takes over the deck; one already playing kept playing while it was made.
-      if (request.type === "music" && this.c.phase === "completed" && this.c.result) await this.#playNew(this.c.result);
+      // Do not interrupt playback requested since generation started.
+      if (request.type === "music" && this.c.phase === "completed" && this.c.result) await this.#playNew(this.c.result, epoch);
     } catch (e) {
       this.error = e instanceof Error ? e.message : t("Generation failed.");
     }
   }
 
   /** A new track joins the playlist and plays. */
-  async #playNew(track: RadioTrack) {
+  async #playNew(track: RadioTrack, epoch = this.player.epoch) {
     await this.player.refresh(this.server);
-    await this.player.play({ ...track, model: "", createdAt: Date.now(), ...this.player.tracks.find((t) => t.id === track.id) });
+    if (epoch !== this.player.epoch) return;
+    await this.player.play(track);
   }
 
   /** Show a saved history item in the preview. */

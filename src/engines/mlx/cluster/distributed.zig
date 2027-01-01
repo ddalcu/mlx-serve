@@ -540,6 +540,8 @@ const Bell = struct {
         while (true) {
             _ = std.posix.poll(&fds, -1) catch return false;
             if (fds[0].revents & std.posix.POLL.NVAL != 0) return false;
+            // A peek keeps returning the queued ring when the inference thread is stuck in a send.
+            if (fds[0].revents & std.posix.POLL.HUP != 0) return true;
             var x: [1]u8 = undefined;
             const n = std.c.recv(b.fd, &x, 1, std.c.MSG.PEEK);
             if (n < 0) switch (std.c._errno().*) {
@@ -2667,19 +2669,27 @@ fn watchBells(link: *const Link, last_us: *u32) u32 {
         n += 1;
     };
     if (n == 0) return 0;
+    var times: [max_ranks][4]u8 = undefined;
+    var used: [max_ranks]usize = @splat(0);
     while (true) {
         _ = std.posix.poll(fds[0..n], -1) catch return ranks[0];
         for (fds[0..n], ranks[0..n]) |*f, k| {
             if (f.revents == 0) continue;
             f.revents = 0;
-            var x: [4]u8 = undefined;
-            (Bell{ .fd = f.fd }).readAll(&x) catch return k;
-            @atomicStore(u32, last_us, std.mem.readInt(u32, &x, .little), .release);
+            // A TCP read can split a step time. Waiting here for the rest hides another worker's disconnect.
+            const rest = times[k][used[k]..];
+            const got = std.c.read(f.fd, rest.ptr, rest.len);
+            if (got < 0 and std.c._errno().* == @backingInt(std.c.E.INTR)) continue;
+            if (got <= 0) return k;
+            used[k] += @intCast(got);
+            if (used[k] == times[k].len) {
+                @atomicStore(u32, last_us, std.mem.readInt(u32, &times[k], .little), .release);
+                used[k] = 0;
+            }
         }
     }
 }
 
-/// Waits on the bells for a worker to leave: a read returns only at its end.
 /// Whether rank 0, having lost a worker, waits for a receive from it before exiting. Only a pipeline or rows pair
 /// blocks there. A tensor step, or any step past a pair, waits in a sum over the group (a send inside it, live: a
 /// `--dist tensor` pair hung for hours in `MeshGroup::send` with no receive ever counted), which never returns
@@ -2688,6 +2698,7 @@ fn exitWaitsForRecv(size: u32, mode: Mode) bool {
     return size == 2 and mode != .tensor;
 }
 
+/// Wait for a worker's bell to close. A partial timing report on another bell can still be pending.
 fn watchWorker(link: *const Link) void {
     const lost = watchBells(link, &cluster().worker_us.raw);
     if (lost == 0 or cluster().stopping.load(.acquire)) return;
@@ -4630,6 +4641,34 @@ test "the bell wakes rank 1 once per ring, says which ring, and reports a host t
     _ = std.c.close(worker.fd);
 }
 
+test "the bell watcher notices a hangup even with an unread ring" {
+    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    var sv: [2]std.c.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &sv));
+    const host: Bell = .{ .fd = sv[0] };
+    const worker: Bell = .{ .fd = sv[1] };
+    defer _ = std.c.close(host.fd);
+    defer _ = std.c.close(worker.fd);
+    try host.ring();
+    try std.testing.expectEqual(@as(c_int, 0), std.c.shutdown(host.fd, 2));
+    const Watch = struct {
+        fn run(b: Bell, gone: *std.atomic.Value(bool)) void {
+            gone.store(b.untilGone(), .release);
+        }
+    };
+    var gone = std.atomic.Value(bool).init(false);
+    const thread = try std.Thread.spawn(.{}, Watch.run, .{ worker, &gone });
+    defer thread.join();
+    for (0..100) |_| {
+        if (gone.load(.acquire)) break;
+        crt.sleepMs(10);
+    }
+    const saw_hangup = gone.load(.acquire);
+    // Draining the ring also lets a watcher that missed the hangup finish before the join.
+    try std.testing.expectEqual(Bell.msg_byte, try worker.wait());
+    try std.testing.expect(saw_hangup);
+}
+
 test "the worker's watcher leaves the rings to wait and ends when rank 0's bell closes" {
     if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
     var sv: [2]std.c.fd_t = undefined;
@@ -4901,6 +4940,31 @@ test "dist: after a failed join a load fails at once instead of ringing the work
     st.joined.store(true, .release);
     try std.testing.expectError(error.DistPeerGone, join());
     try std.testing.expectError(error.DistJoinFailed, join());
+}
+
+test "dist N-rank: in the host watcher a partial step time cannot hide another worker leaving" {
+    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    var link: Link = .{ .group = undefined, .rank = 0, .size = 3 };
+    var first: [2]std.c.fd_t = undefined;
+    var second: [2]std.c.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &first));
+    defer for (first) |fd| {
+        _ = std.c.close(fd);
+    };
+    try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &second));
+    defer for (second) |fd| {
+        _ = std.c.close(fd);
+    };
+    link.bells[1] = .{ .fd = first[0] };
+    link.bells[2] = .{ .fd = second[0] };
+    // Bound a blocking read on rank 1 so a regression reports the wrong rank instead of hanging.
+    const timeout = std.c.timeval{ .sec = 1, .usec = 0 };
+    try std.posix.setsockopt(first[0], std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&timeout));
+    try (Bell{ .fd = first[1] }).writeAll(&.{1});
+    try std.testing.expectEqual(@as(c_int, 0), std.c.shutdown(second[1], 2));
+    var last: u32 = 0;
+    try std.testing.expectEqual(@as(u32, 2), watchBells(&link, &last));
+    try std.testing.expectEqual(@as(u32, 0), last);
 }
 
 test "dist N-rank: the watcher names the worker whose bell closed, after reading the others' step times" {

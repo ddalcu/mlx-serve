@@ -11,22 +11,12 @@ import Foundation
 /// the form lays them out.
 enum SettingsCategory: String, CaseIterable, Identifiable, Hashable {
     case server
-    /// Every engine memory knob; the MLX-only rows inside it hide on GGUF/DSV4.
     case memory
     case lanSharing
     case providers
     case specDecode
-    /// The universal knobs AND the MLX-only ones, in one section: two adjacent
-    /// cards both called "Performance" was a distinction only the maintainers
-    /// cared about. The MLX-only rows inside it still hide when a GGUF/DSV4
-    /// model is serving (they'd silently no-op), so the section always has
-    /// something in it while never offering a knob that does nothing.
     case performance
-    /// The Neural Engine offloads: LM prefill plus the three media DiT seams.
-    /// Always listed — the media rows apply to generation models, which are
-    /// not the text `engine` the other gates key on.
     case neuralEngine
-    /// Every embedded engine's launch flags: mlx-serve-gguf, llama.cpp.
     case engines
     case requestDefaults
     case interface
@@ -42,8 +32,11 @@ enum SettingsCategory: String, CaseIterable, Identifiable, Hashable {
 
     var id: String { rawValue }
 
-    /// The section header, verbatim. Long and explicit on purpose — it names the
-    /// engine a knob applies to.
+    /// Only sections whose controls all target the same engines need a shared badge.
+    var applicableEngines: [ServerEngine] {
+        self == .specDecode ? ServerEngine.mlxPaths : []
+    }
+
     var title: String {
         switch self {
         case .server:            return "Server"
@@ -52,7 +45,7 @@ enum SettingsCategory: String, CaseIterable, Identifiable, Hashable {
         case .memory:            return "Memory"
         case .performance:       return "Performance"
         case .neuralEngine:      return "Neural Engine"
-        case .specDecode:        return "Speculative Decoding (MLX only)"
+        case .specDecode:        return "Speculative Decoding"
         case .engines:           return "Engines"
         case .requestDefaults:   return "Generation Defaults"
         case .interface:         return "Interface"
@@ -65,11 +58,8 @@ enum SettingsCategory: String, CaseIterable, Identifiable, Hashable {
         }
     }
 
-    /// The sidebar row. Short enough for the column — the header keeps the long
-    /// form (the sidebar is already grouped by engine context).
     var sidebarLabel: String {
         switch self {
-        case .specDecode:        return "Speculative Decoding"
         case .messaging:         return "Messaging"
         default:                 return title
         }
@@ -97,23 +87,9 @@ enum SettingsCategory: String, CaseIterable, Identifiable, Hashable {
         }
     }
 
-    /// Categories the form actually renders right now, in render order.
-    ///
-    /// Engine-specific sections hide themselves when they don't apply (flipping
-    /// `--kv-quant` on a GGUF model silently no-ops, so we'd rather not show the
-    /// picker than mislead) — the sidebar mirrors that, or it would offer rows
-    /// that lead nowhere. `engine == nil` (no model loaded) shows everything so
-    /// the user can pre-tune, exactly like `EngineAwareSections`.
-    static func visible(engine: ServerEngine?, selfUpdate: Bool) -> [SettingsCategory] {
-        allCases.filter { category in
-            switch category {
-            case .specDecode:      return engine?.isMlxPath ?? true
-            case .updates:         return selfUpdate
-            // `.performance` is always listed: its universal rows apply to every
-            // engine. Only the MLX-only rows INSIDE it come and go.
-            default:               return true
-            }
-        }
+    /// Launch options stay editable even when another engine is serving.
+    static func visible(selfUpdate: Bool) -> [SettingsCategory] {
+        allCases.filter { selfUpdate || $0 != .updates }
     }
 }
 
@@ -141,17 +117,5 @@ enum SettingsSelection: Hashable {
     /// just picked (picking one is what cleared the field).
     static func afterQueryEdit(query: String, current: SettingsSelection) -> SettingsSelection {
         SettingsSearch.tokens(query).isEmpty ? current : .all
-    }
-
-    /// Drop a selection whose category is no longer on offer — e.g. "MLX
-    /// Performance" is selected and the user loads a GGUF model. Leaving it
-    /// selected would show a section that no longer renders: a blank pane.
-    static func reconciled(_ selection: SettingsSelection, visible: [SettingsCategory]) -> SettingsSelection {
-        switch selection {
-        case .all:
-            return .all
-        case .category(let c):
-            return visible.contains(c) ? selection : .all
-        }
     }
 }

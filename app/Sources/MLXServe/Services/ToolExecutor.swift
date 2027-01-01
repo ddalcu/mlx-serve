@@ -156,9 +156,8 @@ struct ShellHandler: ToolHandler {
             let wrapped = Self.sandboxBackgroundCommand(stripped, logPath: logPath)
             let execOut = try await AgentSandbox.shared.runForeground(
                 command: wrapped, workingDirectory: workingDirectory, timeout: timeoutSeconds)
-            let pid = Self.parseSandboxBackgroundPID(execOut) ?? 0
-            return await registerSandboxBackground(command: stripped, guestPID: pid,
-                                                    logPath: logPath, cwd: cwd)
+            return try await registerSandboxBackground(command: stripped, launchOutput: execOut,
+                                                        logPath: logPath, cwd: cwd)
         case .sandboxForeground:
             // Sandbox ON: run inside the isolated Linux guest. A trailing `&`
             // rides through unchanged — the guest shell backgrounds it itself.
@@ -217,13 +216,14 @@ struct ShellHandler: ToolHandler {
     /// Marker prefix the background wrapper echoes the guest pid on.
     static let sandboxBGPIDMarker = "__CTN_BGPID="
 
-    /// Pull the guest pid out of the background-launch exec output (the
-    /// `__CTN_BGPID=<pid>` marker line). nil when absent or unparsable — the
-    /// process is still tracked, just without a pid for a guest `kill`.
+    /// The launcher's final line confirms the guest PID. A nonzero exit
+    /// or timeout appends a diagnostic after the command output.
     static func parseSandboxBackgroundPID(_ output: String) -> Int32? {
-        guard let range = output.range(of: sandboxBGPIDMarker) else { return nil }
-        let digits = output[range.upperBound...].prefix { $0.isNumber }
-        return Int32(digits)
+        guard let line = output.split(whereSeparator: \.isNewline).last,
+              line.hasPrefix(sandboxBGPIDMarker) else { return nil }
+        let digits = line.dropFirst(sandboxBGPIDMarker.count)
+        guard digits.allSatisfy(\.isNumber), let pid = Int32(digits), pid > 0 else { return nil }
+        return pid
     }
 
     /// Per-invocation guest log path (millisecond timestamp) so concurrent /
@@ -253,14 +253,13 @@ struct ShellHandler: ToolHandler {
         return ShellMessages.started(cwd: cwd, handle: info.handle, pid: info.pid)
     }
 
-    /// Register a guest-backed background process with the registry, surface its
-    /// handle on `handleBox` (so the card renders the running badge + kill X), and
-    /// shape the start message. Split out of the `.sandboxBackground` branch so it
-    /// is testable without a live guest: given the parsed guest pid it does the
-    /// registration + messaging. No registry (older call sites / unit tests) →
-    /// today's log-only message, no handle.
-    func registerSandboxBackground(command: String, guestPID: Int32,
-                                   logPath: String, cwd: String) async -> String {
+    /// A failed guest cd skips the launch entirely. Preserve the diagnostic
+    /// before creating a handle or pinning the guest with an untrackable PID.
+    func registerSandboxBackground(command: String, launchOutput: String,
+                                   logPath: String, cwd: String) async throws -> String {
+        guard let guestPID = Self.parseSandboxBackgroundPID(launchOutput) else {
+            throw ToolError.executionFailed("Sandbox did not confirm a background process ID.\n\(launchOutput)")
+        }
         guard let registry else {
             return ShellMessages.sandboxBackgroundStarted(cwd: cwd, handle: nil,
                                                           logPath: logPath, pid: guestPID)

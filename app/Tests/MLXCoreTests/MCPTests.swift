@@ -614,26 +614,15 @@ final class MCPTests: XCTestCase {
         XCTAssertTrue(path.hasPrefix("/"), "Result must be absolute; got \(path)")
     }
 
-    /// MCPManager.defaultCwd should be picked up by spawn-time resolution when the entry has none,
-    /// so newly-spawned MCP servers follow the user's chat-session working directory.
-    @MainActor func testManagerDefaultCwdFlowsIntoEntryResolution() {
-        let manager = MCPManager()
-        let tmp = NSTemporaryDirectory().appending("mcp-defaultcwd-\(UUID().uuidString)")
-        manager.defaultCwd = tmp
-        // The actual end-to-end path goes through spawnAndConnect, which is hard to drive in a unit
-        // test. Instead, verify the resolver agrees with the resolution order: entry.cwd ?? default.
-        let entryNoCwd = MCPServerEntry(command: "x", args: [], env: nil, disabled: false, cwd: nil)
-        let entryWithCwd = MCPServerEntry(command: "x", args: [], env: nil, disabled: false, cwd: "/tmp/from-entry")
-
-        // What spawnAndConnect computes:
-        let resolvedFromDefault = MCPManager.resolveWorkingDirectory(entryNoCwd.cwd ?? manager.defaultCwd)
-        XCTAssertEqual(resolvedFromDefault, tmp, "Empty entry.cwd + non-nil defaultCwd should fall through to defaultCwd")
-
-        let resolvedFromEntry = MCPManager.resolveWorkingDirectory(entryWithCwd.cwd ?? manager.defaultCwd)
-        XCTAssertEqual(resolvedFromEntry, "/tmp/from-entry", "Per-entry cwd must outrank manager defaultCwd")
-
-        // Cleanup
-        try? FileManager.default.removeItem(atPath: tmp)
+    func testManagerDefaultCwdFlowsIntoEntryResolution() throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let workspace = MCPManager.Workspace(directory: tmp.path, isProject: true)
+        var entry = MCPServerEntry(command: "x", args: [], env: nil, disabled: false)
+        XCTAssertEqual(workspace.path(for: entry), tmp.path)
+        XCTAssertThrowsError(try workspace.prepare(for: entry))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: tmp.path))
+        entry.cwd = tmp.deletingLastPathComponent().path
+        XCTAssertEqual(try workspace.prepare(for: entry), entry.cwd)
     }
 
     /// MCPServerEntry's new `cwd` field round-trips through Codable cleanly.

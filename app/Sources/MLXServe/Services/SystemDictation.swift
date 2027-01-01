@@ -126,7 +126,9 @@ final class SystemDictation {
 
     private func start() {
         guard app.server.status == .running else { return fail("Start the server first") }
-        guard VoiceASR.ready else { return fail(VoicePreflight.shortMessage(for: .asrMissing)) }
+        guard VoiceASR.ready else {
+            return fail(VoicePreflight.shortMessage(for: VoicePreflight.missingASR(for: VoiceASR.selectedEngine)))
+        }
         guard !app.voice.isActive, !app.chatVoice.isActive, !TrayTranscript.shared.isRecording else {
             return fail("Microphone in use")
         }
