@@ -7,6 +7,7 @@ const generate_mod = @import("generate.zig");
 const prefix_cache_mod = @import("cache/prefix_cache.zig");
 const plugin_driver = @import("plugin/driver.zig");
 const plugin_settle = @import("plugin/settle.zig");
+const tensor_prefix = @import("cluster/tensor_prefix.zig");
 const plugin_abi = @import("../../abi/plugin.zig");
 const log = @import("../../sdk/util/log.zig");
 const Generator = generate_mod.Generator;
@@ -122,24 +123,35 @@ fn heldTokens(a: std.mem.Allocator, prompt: []const u32, forwarded: []const u32,
 fn commitModuleDecodeEnd(sch: *Scheduler, slot: *Slot, gen: *Generator, binding: prefix_cache_mod.ModuleBinding, hc: *prefix_cache_mod.HotPrefixCache, boundary_seq: u64) void {
     const forwarded = gen.generated_ids.items[0 .. gen.generated_ids.items.len - gen.unforwarded_tail];
     if (forwarded.len == 0) return;
+    if (binding.peer) |p| {
+        // A tensor group cannot cut a plugin's state, so one a guessed token past its stop fits no next prompt.
+        if (gen.forwarded_stop_len == gen.forwarded_stop.len) return;
+        // Without slots the workers hold one generation: a turn already replaced must not displace it.
+        if (p.tensor_slots == 0 and p.selected != gen.ctx.plugin_slot) return;
+    }
+    const had_error = mlx.errorPending();
+    // The ranks go on together, so a failure here is no other request's.
+    defer if (binding.peer != null) mlx.dropLatchedErrorUnless(had_error);
     // A plain pipelined step leaves its stop and lookahead forwarded; a draft round leaves neither.
     const stops = [_][]const u32{ gen.forwarded_stop[0..gen.forwarded_stop_len], &.{} };
     for (stops[if (gen.forwarded_stop_len > 0) 0 else 1..]) |stop| {
         const held = heldTokens(sch.allocator, slot.full_prompt, forwarded, stop, 1) catch return;
         defer sch.allocator.free(held);
         const ids = held[0 .. held.len - 1];
-        const had_error = mlx.errorPending();
         if (!plugin_driver.auxBeginPrompt(binding.xfm, gen.ctx.plugin_slot, held, slot.vision_embeddings, ids.len, true).isOk()) {
             mlx.dropLatchedErrorUnless(had_error);
             continue;
         }
-        const snap = plugin_driver.auxSnapshot(binding.xfm, gen.ctx.plugin_slot) orelse return;
+        var from = binding;
+        from.slot = gen.ctx.plugin_slot;
+        if (binding.peer) |p| if (mlx.errorPending() or !(tensor_prefix.beginAnswer(p, from.slot, held, ids.len) catch return)) return;
+        const snap = plugin_driver.auxSnapshot(binding.xfm, from.slot) orelse return;
         var info: plugin_abi.AuxSnapshotInfo = .{};
         if (!plugin_driver.auxDescribe(binding.xfm, snap, &info).isOk() or !std.mem.eql(u32, info.ids.slice(), ids) or mlx.errorPending()) {
             plugin_driver.auxFree(binding.xfm, snap);
             return;
         }
-        const st = hc.commitModuleTail(binding, snap, info.ids.slice(), info.prefix_key, slot.media, slot.has_tools, slot.cache.config, slot.cache_key, slot.session, slot.full_prompt.len, boundary_seq) catch |err| {
+        const st = hc.commitModuleTail(from, snap, info.ids.slice(), info.prefix_key, slot.media, slot.has_tools, slot.cache.config, slot.cache_key, slot.session, slot.full_prompt.len, boundary_seq) catch |err| {
             log.warn("[hot-cache] module decode-end commit failed: {s}\n", .{@errorName(err)});
             return;
         };
@@ -296,7 +308,8 @@ pub fn commitSlotIfApplicable(sch: *Scheduler, slot: *Slot) void {
         const gen = if (slot.legacy_gen) |*g| g else return;
         if (commitDeclinesPadOnly(gen.generated_ids.items.len, slot.was_pad_only)) return;
         const boundary = slot.module_boundary orelse commitModuleBoundary(slot, slot.full_prompt, gen.ctx.plugin_slot, binding, hc) orelse return;
-        if (binding.peer == null) commitModuleDecodeEnd(sch, slot, gen, binding, hc, boundary.seq);
+        // The host's own prompt states have no hook to stand at an answer's end.
+        if (binding.peer == null or xfm.plugin.?.host_prefix == null) commitModuleDecodeEnd(sch, slot, gen, binding, hc, boundary.seq);
         publishHotCacheResidency(sch);
         if (binding.peer == null and boundary.entry_id != 0) {
             if (sch.valkey_tier) |vt| {
