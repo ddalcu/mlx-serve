@@ -298,7 +298,13 @@ struct VoiceFallbackNotice: View {
             case .clone: return Self.cloneReady(models: models)
             case .lfm3: return LFM3Voice.modelPath(app: appState) != nil
             case .customTTS(let config):
-                return appState.server.resolveModelDir(config.model) != nil || appState.server.hasLocalModel(config.model)
+                return VoicePreflight.customTTSReady(
+                    model: config.model,
+                    bundleReady: { downloads.bundleReady($0) },
+                    lfm3Ready: { LFM3Voice.modelPath(app: appState) != nil },
+                    otherwiseReady: {
+                        appState.server.resolveModelDir(config.model) != nil || appState.server.hasLocalModel(config.model)
+                    })
             }
         }
     }

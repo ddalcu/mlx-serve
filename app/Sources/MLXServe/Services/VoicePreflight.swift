@@ -26,6 +26,21 @@ enum VoicePreflight {
         var repo: String? = nil
     }
 
+    static func customTTSDownload(model: String) -> MissingVoice? {
+        if let preset = AudioModelPreset.allIncludingVoiceOnly.first(where: { $0.repo == model }) {
+            return MissingVoice(name: model, bundle: preset.bundle)
+        }
+        guard model == LFM3Voice.repo else { return nil }
+        return MissingVoice(name: model, repo: model)
+    }
+
+    static func customTTSReady(model: String, bundleReady: (MediaBundle) -> Bool,
+                               lfm3Ready: () -> Bool, otherwiseReady: () -> Bool) -> Bool {
+        guard let download = customTTSDownload(model: model) else { return otherwiseReady() }
+        if let bundle = download.bundle { return bundleReady(bundle) }
+        return lfm3Ready()
+    }
+
     static func missingVoice(_ voice: NeuralVoice?, cloneModel: AudioModelPreset,
                              onDisk: (NeuralVoice) -> Bool) -> MissingVoice? {
         guard let voice, !onDisk(voice) else { return nil }
@@ -37,7 +52,7 @@ enum VoicePreflight {
             let preset = AudioModelPreset.all.contains(cloneModel) ? cloneModel : .qwen3TTS06B8bit
             return MissingVoice(name: preset.backend == .ming ? "Ming" : "Qwen3-TTS", bundle: preset.bundle)
         case .lfm3: return MissingVoice(name: "LFM3", repo: LFM3Voice.repo)
-        case .customTTS(let config): return MissingVoice(name: config.model)
+        case .customTTS(let config): return customTTSDownload(model: config.model) ?? MissingVoice(name: config.model)
         }
     }
 

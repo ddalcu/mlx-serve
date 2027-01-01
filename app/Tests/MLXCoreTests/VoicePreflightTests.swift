@@ -72,4 +72,30 @@ final class VoicePreflightTests: XCTestCase {
         XCTAssertEqual(offered(onDisk), AudioModelPreset.qwen3TTS06B8bit.bundle)
         XCTAssertEqual(offered(.mingTTS8bit), AudioModelPreset.mingTTS8bit.bundle)
     }
+
+    @MainActor
+    func testCustomTTSUsesKnownDownloadsAndStrictReadiness() {
+        let preset = AudioModelPreset.phonon31M
+        let presetVoice = NeuralVoice.customTTS(CustomVoice(model: preset.repo))
+        let presetMissing = VoicePreflight.missingVoice(presetVoice, cloneModel: .kokoro82M) { _ in false }
+        XCTAssertEqual(presetMissing?.bundle, preset.bundle)
+        XCTAssertFalse(VoicePreflight.customTTSReady(model: preset.repo, bundleReady: { _ in false },
+                                                     lfm3Ready: { true }, otherwiseReady: { true }))
+        XCTAssertTrue(VoicePreflight.customTTSReady(model: preset.repo, bundleReady: { _ in true },
+                                                    lfm3Ready: { false }, otherwiseReady: { false }))
+
+        let lfm3Voice = NeuralVoice.customTTS(CustomVoice(model: LFM3Voice.repo))
+        let lfm3Missing = VoicePreflight.missingVoice(lfm3Voice, cloneModel: .kokoro82M) { _ in false }
+        XCTAssertEqual(lfm3Missing?.repo, LFM3Voice.repo)
+        XCTAssertFalse(VoicePreflight.customTTSReady(model: LFM3Voice.repo, bundleReady: { _ in true },
+                                                     lfm3Ready: { false }, otherwiseReady: { true }))
+
+        let other = "community/custom-tts"
+        let otherVoice = NeuralVoice.customTTS(CustomVoice(model: other))
+        let otherMissing = VoicePreflight.missingVoice(otherVoice, cloneModel: .kokoro82M) { _ in false }
+        XCTAssertNil(otherMissing?.bundle)
+        XCTAssertNil(otherMissing?.repo)
+        XCTAssertTrue(VoicePreflight.customTTSReady(model: other, bundleReady: { _ in false },
+                                                    lfm3Ready: { false }, otherwiseReady: { true }))
+    }
 }
