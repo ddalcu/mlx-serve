@@ -326,6 +326,18 @@ extension ToolsToggleLiveTests {
         try await waitUntil(10, "the command to die") { !isRunning(pid) }
     }
 
+    func testDeletingATaskStopsABackgroundCommandYouApproved() async throws {
+        let appState = app(port: try startServer(script: [serverWithAmpersand, ["content": "done"]]))
+        defer { appState.processRegistry.killAll() }
+        let (task, run) = try await pausedTask(appState)
+        appState.taskScheduler.resume(runId: run, approved: true)
+        let pid = try await backgroundPid(appState)
+        try await waitUntil(20, "the run to finish") { status(appState, task) == .completed }
+        XCTAssertTrue(isRunning(pid), "finishing a run leaves its command up")
+        appState.taskScheduler.deleteTask(task.id)
+        try await waitUntil(10, "the command to die") { !isRunning(pid) }
+    }
+
     func testDeletingAPausedTaskStopsItsBackgroundCommand() async throws {
         let outside = try outsideFolder()
         let appState = app(port: try startServer(script: [

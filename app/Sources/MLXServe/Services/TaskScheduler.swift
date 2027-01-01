@@ -581,6 +581,7 @@ final class TaskScheduler: ObservableObject {
                     tc, workingDirectory: &wd, repetition: AgentEngine.RepetitionTracker(), iteration: 0,
                     agentMemory: appState.agentMemory, mcpRouter: appState.mcpManager,
                     mcpEnabled: task.useMCP,
+                    processRegistry: appState.processRegistry, sessionId: sessionId,
                     allowedTools: ChatTurnEngine.TurnConfig.from(resolved).dispatchTools)
             }
             approvedCall = call
