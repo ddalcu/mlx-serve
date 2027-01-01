@@ -85,6 +85,8 @@ struct ModelPaletteSheet: View {
         }
         .onReceive(appState.$localModels.dropFirst()) { rebuildRows(local: $0) }
         .onReceive(server.$allModels.dropFirst()) { rebuildRows(served: $0) }
+        .onChange(of: server.status) { _, _ in rebuildRows() }
+        .onChange(of: appState.selectedModelPath) { _, _ in rebuildRows() }
     }
 
     // MARK: - Pieces
@@ -197,7 +199,7 @@ struct ModelPaletteSheet: View {
         let served = served ?? server.allModels
         // `rows` itself keeps only the LAN peers that advertise chat.
         allRows = ModelPalette.rows(local: local ?? appState.localModels, lan: served, served: served,
-                                    selectedPath: appState.selectedModelPath)
+                                    selectedPath: appState.selectedModelPath, serverStatus: server.status)
         rebuildMatches()
         if let highlighted {
             selection = ModelPalette.selection(in: matches, current: highlighted)
