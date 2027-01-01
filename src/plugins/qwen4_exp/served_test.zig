@@ -1783,3 +1783,268 @@ test "qwen4_exp served: load refuses stream_experts on a tensor split" {
         try testing.expect(std.mem.indexOf(u8, why.why.slice(), "stream_experts") != null);
     }
 }
+
+// Exercise the two nested partial-prefix restores that a three-turn short-prompt sequence
+// produces. A and B diverge after two tokens; B and C after six. The QSA bank crosses
+// its first pooled block (ratio four) in the warm 2 -> 6 transition.
+test "Qwen4 chained short warm checkpoints preserve cached prefix state" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = testing.allocator;
+    const s = mlx.gpuStream();
+    const transformer = @import("../../engines/mlx/transformer.zig");
+    const cp_mod = @import("../../engines/mlx/cache/prefix_cache.zig");
+    const maxDiff = @import("../../sdk/blocks/attention/attn256.zig").attn256MaxDiff;
+    const p = try Pair.open(.q4, 1682);
+    defer p.close();
+    const trunk = p.served.qwen4Trunk().?;
+    const n_layers = trunk.config.num_hidden_layers;
+
+    const A = [_]u32{ 5, 11, 55, 23, 29, 31, 7, 15, 19, 27, 33, 37 };
+    const B = [_]u32{ 5, 11, 17, 23, 29, 31, 6, 15, 19, 27, 33, 37 };
+    const C = [_]u32{ 5, 11, 17, 23, 29, 31, 42, 15, 19, 27, 33, 37 };
+    const H = struct {
+        fn forward(t: *@import("trunk.zig").Trunk, slot: *Slot, ids: []const u32) !Array {
+            slot.ctx.prefill = true;
+            const inp = mlx.mlx_array_new_data(ids.ptr, &[_]c_int{ 1, @intCast(ids.len) }, 2, .int32);
+            defer _ = mlx.mlx_array_free(inp);
+            const out = try t.forwardQwen4With(&slot.ctx, inp);
+            errdefer _ = mlx.mlx_array_free(out);
+            try mlx.check(mlx.mlx_array_eval(out));
+            slot.kv.step = slot.off;
+            return out;
+        }
+        fn commit(hc: *cp_mod.HotPrefixCache, t: *@import("trunk.zig").Trunk, slot: *Slot, ids: []const u32, cut: usize) !void {
+            const cps = try a.alloc(transformer.SSMCheckpoint, 2);
+            cps[0] = transformer.captureSsmCheckpoint(a, slot.ssm, cut, mlx.gpuStream()) catch |e| {
+                a.free(cps);
+                return e;
+            };
+            var owned = true;
+            var count: usize = 1;
+            defer if (owned) {
+                for (cps[0..count]) |*cp| cp.deinit(a);
+                a.free(cps);
+            };
+            const tail = try forward(t, slot, ids[cut..]);
+            defer _ = mlx.mlx_array_free(tail);
+            // Match commit.zig: the decode-end checkpoint owns the pooled bank.
+            cps[1] = try transformer.captureSsmCheckpoint(a, slot.ssm, ids.len, mlx.gpuStream());
+            count = 2;
+            try transformer.handoffQsaHistoryToLatest(cps, slot.ssm, mlx.gpuStream());
+            owned = false;
+            const status = try hc.commitWithState(&slot.kv, ids, false, &.{}, cps, null, null);
+            std.debug.print("[short checkpoint] committed {any}; entries {d}\n", .{ status, hc.entries.items.len });
+            try testing.expectEqual(cp_mod.CommitStatus{ .ok = ids.len }, status);
+        }
+        fn compare(label: []const u8, x: *const Slot, y: *const Slot) !void {
+            try testing.expectEqual(x.off, y.off);
+            for (x.ssm, y.ssm, 0..) |*l, *r, i| {
+                try testing.expectEqual(l.initialized, r.initialized);
+                try testing.expectEqual(l.ple_prev_valid, r.ple_prev_valid);
+                try testing.expectEqualSlices(u32, &l.ple_prev, &r.ple_prev);
+                try testing.expectEqual(l.qsa_hist_rows, r.qsa_hist_rows);
+                // The checkpoint keeps only the raw rows needed by the next pooled block.
+                try testing.expectEqual(l.qsa_pooled_blocks, r.qsa_pooled_blocks);
+                for ([_]Array{ l.conv_state, l.ssm_state, l.qsa_pooled }, [_]Array{ r.conv_state, r.ssm_state, r.qsa_pooled }, 0..) |u, v, j| {
+                    try testing.expectEqual(u.ctx == null, v.ctx == null);
+                    if (u.ctx == null) continue;
+                    try testing.expectEqualSlices(c_int, mlx.getShape(u), mlx.getShape(v));
+                    if (mlx.mlx_array_size(u) == 0) continue;
+                    const diff = try maxDiff(u, v, mlx.gpuStream());
+                    std.debug.print("[short checkpoint] {s} layer={d} field={d} maxdiff={d}\n", .{ label, i, j, diff });
+                    try testing.expect(diff < 0.125);
+                }
+            }
+        }
+    };
+
+    var hc = cp_mod.HotPrefixCache.initWithMem(a, 4, 0);
+    defer hc.deinit();
+    hc.hybrid = true;
+    hc.qsa_history_required = true;
+    var primer: Slot = undefined;
+    try primer.init(n_layers);
+    defer primer.deinit(&p.served);
+    const a_cp = try H.forward(trunk, &primer, A[0..2]);
+    _ = mlx.mlx_array_free(a_cp);
+    try H.commit(&hc, trunk, &primer, &A, 2);
+
+    var cold: Slot = undefined;
+    try cold.init(n_layers);
+    defer cold.deinit(&p.served);
+    const cold_cp = try H.forward(trunk, &cold, B[0..6]);
+    _ = mlx.mlx_array_free(cold_cp);
+
+    var warm: Slot = undefined;
+    try warm.init(n_layers);
+    defer warm.deinit(&p.served);
+    std.debug.print("[short checkpoint] A slot offset {d}, KV step {d}\n", .{ primer.off, primer.kv.step });
+    for (primer.ssm, 0..) |e, i| std.debug.print("[short checkpoint] A layer {d} qsa ratio {d} rows {d} pooled {d}\n", .{ i, e.qsa_ratio, e.qsa_hist_rows, e.qsa_pooled_blocks });
+    const b_hit = try hc.lookupAndRestore(&warm.kv, &warm.off, warm.ssm, s, &B, false, &.{}, null, null);
+    try testing.expectEqual(@as(usize, 2), b_hit.matched);
+    const warm_cp = try H.forward(trunk, &warm, B[2..6]);
+    _ = mlx.mlx_array_free(warm_cp);
+    try H.compare("cold six vs restore two + four", &cold, &warm);
+    try H.commit(&hc, trunk, &warm, &B, 6);
+
+    var final: Slot = undefined;
+    try final.init(n_layers);
+    defer final.deinit(&p.served);
+    const c_hit = try hc.lookupAndRestore(&final.kv, &final.off, final.ssm, s, &C, false, &.{}, null, null);
+    try testing.expectEqual(@as(usize, 6), c_hit.matched);
+    try H.compare("cold six vs restored six", &cold, &final);
+    const cold_tail = try H.forward(trunk, &cold, C[6..]);
+    defer _ = mlx.mlx_array_free(cold_tail);
+    const warm_tail = try H.forward(trunk, &final, C[6..]);
+    defer _ = mlx.mlx_array_free(warm_tail);
+    try testing.expect((try maxDiff(cold_tail, warm_tail, s)) < 0.125);
+}
+
+// Mirror short production prompt geometry and exercise the actual Generator's prefill,
+// checkpoint capture, MTP decode/rollback and commit. Compare B-cold→C against A→B-warm→C.
+test "Qwen4 Generator chained warm short prompts match cold-primed output" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = testing.allocator;
+    const transformer = @import("../../engines/mlx/transformer.zig");
+    const cp_mod = @import("../../engines/mlx/cache/prefix_cache.zig");
+    const p = try Pair.open(.q4, 1682);
+    defer p.close();
+    const H = struct {
+        fn prompt(comptime n: usize, comptime seed: u32) [n]u32 {
+            var out: [n]u32 = undefined;
+            for (&out, 0..) |*v, i| v.* = @intCast(1 + (seed + 3 * i) % 100);
+            return out;
+        }
+        fn run(pair: *Pair, hc: *cp_mod.HotPrefixCache, ids: []const u32, expected_hit: usize, prime: bool, expected_cp: usize) ![6]u32 {
+            var slot: Slot = undefined;
+            try slot.init(pair.scfg.num_hidden_layers);
+            defer slot.deinit(&pair.served);
+            const hit = try hc.lookupAndRestore(&slot.kv, &slot.off, slot.ssm, mlx.gpuStream(), ids, false, &.{}, null, null);
+            try testing.expectEqual(expected_hit, hit.matched);
+            const clock = test_clock.Frozen.init(testing.io);
+            var tokenizer: Tokenizer = undefined; // no text conversion or recall in these synthetic requests
+            const head: ?MtpHeadRef = if (prime) .{ .qwen4 = pair.served.qwen4Trunk().? } else null;
+            var gen = try Generator.initWithOptions(clock.io(), a, &pair.served, &tokenizer, ids[hit.matched..], 6, .{ .temperature = 0.0 }, &.{}, .{
+                .ctx = slot.ctx,
+                .lookup_prompt = ids,
+                .ssm_checkpoint_stride = 256,
+                .ssm_checkpoint_pos_offset = hit.matched,
+                .mtp_enabled = prime,
+                .mtp = head,
+                .model_has_mtp = true,
+                .skip_lazy_preforward = true,
+            });
+            defer gen.deinit(a);
+            var out: [6]u32 = @splat(std.math.maxInt(u32));
+            var n: usize = 0;
+            if (prime) {
+                while (try gen.nextMtp(a)) |res| {
+                    defer a.free(res.tokens);
+                    try testing.expect(n + res.tokens.len <= out.len);
+                    @memcpy(out[n..][0..res.tokens.len], res.tokens);
+                    n += res.tokens.len;
+                }
+                try testing.expect(n > 0);
+                var cps = gen.takeSsmCheckpoints();
+                var owned = true;
+                defer if (owned) {
+                    for (cps) |*cp| cp.deinit(a);
+                    a.free(cps);
+                };
+                try testing.expect(cps.len > 0);
+                try testing.expectEqual(expected_cp, cps[0].pos);
+                const forwarded = gen.generated_ids.items[0 .. gen.generated_ids.items.len - gen.unforwarded_tail];
+                const total_len = ids.len + forwarded.len;
+                if (slot.off > total_len) _ = gen.rollbackSsmTo(total_len);
+                try testing.expectEqual(total_len, slot.off);
+                try testing.expect(total_len > expected_cp);
+                const tailcp = try transformer.captureSsmCheckpoint(a, slot.ssm, total_len, mlx.gpuStream());
+                var tailcp_owned = true;
+                defer if (tailcp_owned) {
+                    var tmp = tailcp;
+                    tmp.deinit(a);
+                };
+                cps = try a.realloc(cps, cps.len + 1);
+                cps[cps.len - 1] = tailcp;
+                tailcp_owned = false;
+                try transformer.handoffQsaHistoryToLatest(cps, slot.ssm, mlx.gpuStream());
+                const full = try std.mem.concat(a, u32, &.{ ids, forwarded });
+                defer a.free(full);
+                slot.kv.step = slot.off;
+                owned = false;
+                const commit_status = try hc.commitWithMediaStateRestored(&slot.kv, full, false, &.{}, 0, cps, null, null, ids.len, null, .{ .entry_id = hit.entry_id, .matched = hit.matched });
+                try testing.expectEqual(cp_mod.CommitStatus{ .ok = full.len }, commit_status);
+            } else {
+                while (n < out.len) : (n += 1) out[n] = (try gen.next(a)) orelse break;
+                try testing.expect(n > 0);
+            }
+            return out;
+        }
+        fn compareRestored(pair: *Pair, warm: *cp_mod.HotPrefixCache, cold: *cp_mod.HotPrefixCache, ids: []const u32) !void {
+            const stream = mlx.gpuStream();
+            var slots: [2]Slot = undefined;
+            try slots[0].init(pair.scfg.num_hidden_layers);
+            defer slots[0].deinit(&pair.served);
+            try slots[1].init(pair.scfg.num_hidden_layers);
+            defer slots[1].deinit(&pair.served);
+            for ([_]*cp_mod.HotPrefixCache{ warm, cold }, &slots) |hc, *slot| {
+                const hit = try hc.lookupAndRestore(&slot.kv, &slot.off, slot.ssm, stream, ids, false, &.{}, null, null);
+                try testing.expectEqual(@as(usize, 6), hit.matched);
+            }
+            for (slots[0].ssm, slots[1].ssm) |*l, *r| {
+                try testing.expectEqual(l.initialized, r.initialized);
+                try testing.expectEqual(l.ple_prev_valid, r.ple_prev_valid);
+                try testing.expectEqualSlices(u32, &l.ple_prev, &r.ple_prev);
+                try testing.expectEqual(l.qsa_hist_rows, r.qsa_hist_rows);
+                try testing.expectEqual(l.qsa_pooled_blocks, r.qsa_pooled_blocks);
+                for ([_]Array{ l.conv_state, l.ssm_state, l.aux_state, l.qsa_pooled }, [_]Array{ r.conv_state, r.ssm_state, r.aux_state, r.qsa_pooled }) |u, v| {
+                    try testing.expectEqual(u.ctx == null, v.ctx == null);
+                    if (u.ctx != null and mlx.mlx_array_size(u) > 0) try ops.expectBitEqual(u, v);
+                }
+            }
+            for (slots[0].kv.entries, slots[1].kv.entries, 0..) |l, r, j| {
+                try testing.expectEqual(l.initialized, r.initialized);
+                if (!l.initialized) continue;
+                var lv = try slots[0].kv.denseView(@intCast(j), stream);
+                defer lv.deinit();
+                var rv = try slots[1].kv.denseView(@intCast(j), stream);
+                defer rv.deinit();
+                try ops.expectBitEqual(lv.k, rv.k);
+                try ops.expectBitEqual(lv.v, rv.v);
+            }
+            const tail_input = mlx.mlx_array_new_data(ids[6..].ptr, &[_]c_int{ 1, @intCast(ids.len - 6) }, 2, .int32);
+            defer _ = mlx.mlx_array_free(tail_input);
+            const trunk = pair.served.qwen4Trunk().?;
+            slots[0].ctx.prefill = true;
+            slots[1].ctx.prefill = true;
+            const l = try trunk.forwardQwen4With(&slots[0].ctx, tail_input);
+            defer _ = mlx.mlx_array_free(l);
+            const r = try trunk.forwardQwen4With(&slots[1].ctx, tail_input);
+            defer _ = mlx.mlx_array_free(r);
+            try ops.expectBitEqual(l, r);
+        }
+    };
+    var A = H.prompt(33, 10);
+    var B = H.prompt(37, 20);
+    var C = H.prompt(35, 30);
+    @memcpy(A[0..2], &[_]u32{ 5, 11 });
+    @memcpy(B[0..6], &[_]u32{ 5, 11, 17, 23, 29, 31 });
+    @memcpy(C[0..6], B[0..6]);
+    var warm = cp_mod.HotPrefixCache.initWithMem(a, 4, 0);
+    defer warm.deinit();
+    warm.hybrid = true;
+    warm.qsa_history_required = true;
+    warm.require_short_checkpoint_provenance = true;
+    _ = try H.run(p, &warm, &A, 0, true, 2);
+    _ = try H.run(p, &warm, &B, 2, true, 6);
+    var cold = cp_mod.HotPrefixCache.initWithMem(a, 4, 0);
+    defer cold.deinit();
+    cold.hybrid = true;
+    cold.qsa_history_required = true;
+    cold.require_short_checkpoint_provenance = true;
+    _ = try H.run(p, &cold, &B, 0, true, 6);
+    try H.compareRestored(p, &warm, &cold, &C);
+    const chained = try H.run(p, &warm, &C, 6, false, 0);
+    const independent = try H.run(p, &cold, &C, 6, false, 0);
+    try testing.expectEqualSlices(u32, &independent, &chained);
+}

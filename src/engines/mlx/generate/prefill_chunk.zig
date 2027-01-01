@@ -290,6 +290,9 @@ pub const SSM_SNAPSHOT_BACKOFF: usize = 30;
 /// shared prefix checkpoint and captures a decode-end checkpoint at finish, so a mid-suffix one buys nothing.
 pub const SSM_ROWS_ONE_SPAN_MAX: usize = 256;
 
+/// Short Qwen4 prefill checkpoints use canonical one-token forwards across the native 16-row projection region.
+pub const QWEN4_CANONICAL_SHORT_CP_MAX: usize = 16;
+
 /// How many trailing prompt tokens the final (logits) forward covers: the
 /// held-back snapshot window plus the last token itself. Pure so the
 /// backoff/loop-bound interaction is unit-testable.
