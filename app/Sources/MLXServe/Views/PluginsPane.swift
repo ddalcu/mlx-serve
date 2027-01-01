@@ -411,7 +411,7 @@ private struct PluginPage: View {
                     }
                     Spacer()
                     if let repo = pack.repo {
-                        PluginPackStatus(repo: repo, isOnDisk: onDisk.contains(repo), onFinish: refreshOnDisk)
+                        PluginPackStatus(repo: repo, kind: item.kind, isOnDisk: onDisk.contains(repo), onFinish: refreshOnDisk)
                     }
                 }
                 .padding(.vertical, 4)
@@ -478,6 +478,7 @@ private struct PluginPage: View {
 
 struct PluginPackStatus: View {
     let repo: String
+    var kind = ""
     let isOnDisk: Bool
     let onFinish: () -> Void
     @EnvironmentObject var downloads: DownloadManager
@@ -519,11 +520,12 @@ struct PluginPackStatus: View {
         case .downloading: false
         case .failed, .paused: downloads.isReady(repo)
         case .completed: true
-        default: looksWhole || downloads.isReady(repo)
+        default: downloads.isReady(repo) || (kind == "media" && looksWhole)
         }
     }
 
     /// Weaker than `isReady`, which wants a tokenizer: a voice or image pack ships none.
+    /// Only a media pack is judged by it; a chat pack missing its tokenizer is not whole.
     private var filesLookWhole: Bool {
         guard !downloads.hasPartialDownload(repo), let dir = downloads.existingModelDir(for: repo),
               let entries = try? FileManager.default.contentsOfDirectory(atPath: dir) else { return false }

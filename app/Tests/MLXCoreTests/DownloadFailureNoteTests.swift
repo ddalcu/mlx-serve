@@ -167,15 +167,39 @@ final class DownloadFailureNoteTests: XCTestCase {
         XCTAssertTrue(shown.contains("Download"), "\(shown)")
     }
 
-    func testAWholePluginModelWithoutATokenizerIsOnThisMac() throws {
+    func testAWholeMediaPackWithoutATokenizerIsOnThisMac() throws {
         let repo = "acme/plugin-voice"
         let dir = DownloadManager.newLayoutDir(rootDir: root, repoId: repo)
         try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
         for (name, size) in [("config.json", 2), ("model.safetensors", 1 << 20)] {
             try Data(count: size).write(to: URL(fileURLWithPath: (dir as NSString).appendingPathComponent(name)))
         }
-        let shown = try texts(in: PluginPackStatus(repo: repo, isOnDisk: true, onFinish: {}))
+        let shown = try texts(in: PluginPackStatus(repo: repo, kind: "media", isOnDisk: true, onFinish: {}))
         XCTAssertTrue(shown.contains("On this Mac"), "\(shown)")
+    }
+
+    func testDismissingAFailedChatPackMissingItsTokenizerStillOffersDownload() throws {
+        let repo = "acme/plugin-chat"
+        let dir = DownloadManager.newLayoutDir(rootDir: root, repoId: repo)
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        try Data(#"{"model_type":"qwen3"}"#.utf8)
+            .write(to: URL(fileURLWithPath: (dir as NSString).appendingPathComponent("config.json")))
+        try Data(count: 1 << 20)
+            .write(to: URL(fileURLWithPath: (dir as NSString).appendingPathComponent("model.safetensors")))
+        let isOnDisk = ServerManager.resolveModelDir(repo: repo, modelsRoot: root) != nil
+        XCTAssertTrue(isOnDisk)
+        fail(repo)
+        let view = PluginPackStatus(repo: repo, kind: "model", isOnDisk: isOnDisk, onFinish: {})
+
+        var shown = try texts(in: view)
+        XCTAssertFalse(shown.contains("On this Mac"), "\(shown)")
+        XCTAssertTrue(shown.contains("Download"), "\(shown)")
+        try dismiss(in: view)
+
+        XCTAssertNil(manager.downloads[repo])
+        shown = try texts(in: view)
+        XCTAssertFalse(shown.contains("On this Mac"), "\(shown)")
+        XCTAssertTrue(shown.contains("Download"), "\(shown)")
     }
 
     func testAFailedUpdateLeavesAWorkingPluginModelOnThisMac() throws {
