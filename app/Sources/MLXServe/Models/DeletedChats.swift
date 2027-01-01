@@ -9,6 +9,8 @@ struct DeletedChats {
     private(set) var activeId: UUID?
     /// The chat opened in its place. Deleting that one too does not change where Undo returns.
     var standInId: UUID?
+    /// Empty chats the window opened because no chat was open.
+    private(set) var fillers: Set<UUID> = []
 
     init(_ ids: Set<UUID>, from sessions: [ChatSession], activeId: UUID?) {
         entries = sessions.indices.filter { ids.contains(sessions[$0].id) }
@@ -18,16 +20,22 @@ struct DeletedChats {
 
     mutating func add(_ later: DeletedChats) {
         entries += later.entries
-        if let id = later.activeId, activeId == nil || id != standInId { activeId = id }
+        if let id = later.activeId, !fillers.contains(id), activeId == nil || id != standInId { activeId = id }
+    }
+
+    mutating func openedFiller(_ id: UUID) {
+        fillers.insert(id)
+        standInId = id
     }
 
     var sessions: [ChatSession] { entries.map(\.session) }
     var ids: Set<UUID> { Set(sessions.map(\.id)) }
 
-    func restored(into current: [ChatSession], groups: SidebarGroups) -> [ChatSession] {
+    func restored(into current: [ChatSession], without dropped: Set<UUID> = [],
+                  groups: SidebarGroups) -> [ChatSession] {
         var out = current
         // Last deleted first, so the chats each one stood before are back already.
-        for (stored, followers) in entries.reversed() {
+        for (stored, followers) in entries.reversed() where !dropped.contains(stored.id) {
             var session = stored
             // The delete stopped its turn.
             session.messages = session.messages.map { var m = $0; m.isStreaming = false; return m }

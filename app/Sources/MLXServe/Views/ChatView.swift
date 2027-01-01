@@ -580,7 +580,7 @@ struct ChatView: View {
                 // branch can only fire once, because it sets `activeChatId`.
                 Color.clear
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .onAppear { _ = appState.newChatSession() }
+                    .onAppear { appState.openFillerChat() }
             }
         }
         .navigationTitle("")
@@ -827,7 +827,7 @@ enum SidebarDeleteConfirm {
     /// ⌘⌫ ALWAYS asks: the key names no row, so its target is implicit — every
     /// selected row, or, with nothing selected, whichever chat you happen to be
     /// reading. And any BULK delete asks whichever control started it, because
-    /// N conversations go on one action and nothing undoes it. A single
+    /// N conversations go on one action, and Undo lasts only a few seconds. A single
     /// deliberate delete on a named row (the row's ✕, its context menu) still
     /// goes straight through, as it always has.
     static func required(count: Int, keyboard: Bool) -> Bool {
@@ -2112,6 +2112,10 @@ struct ChatDetailView: View {
     @State private var pendingDocs: [PendingTextDoc] = []
     @State private var pendingVideos: [ChatVideo] = []
     @State private var pendingAudio: [ChatAudio] = []
+    private var composerHoldsInput: Bool {
+        composerHasMarkedText || !inputText.isEmpty || !pendingImages.isEmpty
+            || !pendingDocs.isEmpty || !pendingVideos.isEmpty || !pendingAudio.isEmpty
+    }
     @StateObject private var recorder = AudioRecorder()
     // Plain Bool (not @FocusState): the composer is an NSTextView wrapper, so
     // AppKit first-responder is the source of truth and GrowingTextEditor mirrors
@@ -3122,6 +3126,10 @@ struct ChatDetailView: View {
                 NSEvent.removeMonitor(monitor)
                 pasteMonitor = nil
             }
+            appState.composerHoldsInput = false
+        }
+        .onChange(of: composerHoldsInput, initial: true) { _, holds in
+            appState.composerHoldsInput = holds
         }
         // Pre-send nudge to enable Agent / MCP mode when the message looks like
         // it needs it. "Send Anyway" suppresses the suggestion for this chat.

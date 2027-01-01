@@ -21,6 +21,7 @@ final class ChatDeletionUndoTests: XCTestCase {
         try FileManager.default.createDirectory(atPath: root, withIntermediateDirectories: true)
         app = IsolatedAppState(startServerAtLaunch: false)
         app.attachmentRoot = root
+        app.undoWindow = .seconds(600)
         app.server.port = 1   // nothing listens
         app.server.status = .running
     }
@@ -106,16 +107,16 @@ final class ChatDeletionUndoTests: XCTestCase {
     // MARK: - The end of the offer
 
     func testALaterDeleteRestartsTheTimeAndFilesGoWhenItIsUp() async throws {
-        app.undoWindow = .seconds(2)
+        app.undoWindow = .seconds(5)
         let ids = chats("a", "b")
         let ofA = try file("a.png")
         app.chatSessions[0].messages = [message([ofA])]
 
         app.deleteSession(ids[0])
-        try await Task.sleep(for: .seconds(1.2))
+        try await Task.sleep(for: .seconds(3))
         app.deleteSession(ids[1])
-        try await Task.sleep(for: .seconds(1.2))
-        XCTAssertEqual(app.deletedChats?.ids.count, 2, "2.4s after the first delete, 1.2s after the last")
+        try await Task.sleep(for: .seconds(3))
+        XCTAssertEqual(app.deletedChats?.ids.count, 2, "6s after the first delete, 3s after the last")
         XCTAssertTrue(exists(ofA))
 
         try await wait { self.app.deletedChats == nil }
