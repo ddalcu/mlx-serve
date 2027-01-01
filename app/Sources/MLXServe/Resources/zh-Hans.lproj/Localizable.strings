@@ -3127,5 +3127,4 @@
 "Speech to text" = "语音转文字";
 "For dictation, voice mode and tray transcripts." = "用于听写、语音模式和托盘转写。";
 "Turns speech into text, with timestamps and speaker names." = "将语音转成带时间戳和说话人姓名的文字。";
-"Delete %@ and its add-ons? This will remove the downloaded files." = "要删除 %@ 及其附加组件吗？这将移除已下载的文件。";
 "Includes add-ons for timestamps and speaker names" = "包含用于时间戳和说话人姓名的附加组件";

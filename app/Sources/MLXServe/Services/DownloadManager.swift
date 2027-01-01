@@ -1050,8 +1050,6 @@ class DownloadManager: ObservableObject {
     /// runs after the inner work returns (whether completion, failure, or
     /// cancellation) so the caller can refresh model lists exactly once.
     func start(repoId: String, onFinish: @escaping @MainActor () -> Void) {
-        // A second writer would share the running one's `.partial` files.
-        if downloads[repoId]?.status == .downloading, activeTasks[repoId]?.isCancelled != true { return }
         lastRequest[repoId] = .repo
         activeTasks[repoId]?.cancel()
         let task = Task { @MainActor [weak self] in
@@ -1256,19 +1254,10 @@ class DownloadManager: ObservableObject {
     private func fetchCompanions(for repoId: String) async {
         guard !Task.isCancelled, downloads[repoId]?.status == .completed,
               let dir = existingModelDir(for: repoId), Self.qwen3AsrThinker(dir) == "qwen3_asr" else { return }
-        for repo in [Self.alignerRepo, Self.diarizerRepo]
-        where !componentReady(MediaComponent(repo: repo, selection: .chatDefault, readyMarkers: ["config.json"]))
-            && downloads[repo]?.status != .downloading {
-            if Task.isCancelled { return }
-            companionOwners[repo] = repoId
+        for repo in [Self.alignerRepo, Self.diarizerRepo] where existingModelDir(for: repo) == nil {
             await download(repoId: repo, alertOnFailure: false)
-            finalizeIfCancelled(repoId: repo)
-            companionOwners[repo] = nil
         }
     }
-
-    /// Add-on repo -> the repo whose task is fetching it.
-    private var companionOwners: [String: String] = [:]
 
     // MARK: - Turbo LoRA (on demand)
 
@@ -1514,10 +1503,6 @@ class DownloadManager: ObservableObject {
 
     /// Cancel a bundle download. A live task cleans up once it has stopped writing.
     func cancelBundle(_ bundle: MediaBundle) {
-        // A model and its add-ons download under their own tasks (or another speech model's), not the bundle's.
-        if bundle.ownsParts {
-            bundle.components.forEach { activeTasks[companionOwners[$0.repo] ?? $0.repo]?.cancel() }
-        }
         guard let task = activeTasks[bundle.id] else { return discardUnfinished(bundle) }
         task.cancel()
     }
@@ -1535,35 +1520,6 @@ class DownloadManager: ObservableObject {
                 Self.removePartials(under: dir)
             }
         }
-    }
-
-    /// Downloads a model and its add-ons the way the model downloads anywhere else: it brings them
-    /// itself, and with it on disk only the missing ones are fetched.
-    func startModel(of bundle: MediaBundle, onFinish: @escaping @MainActor () -> Void) {
-        let missing = bundle.components.filter { !componentReady($0) }.map(\.repo)
-        for repo in missing.contains(bundle.primaryRepo) ? [bundle.primaryRepo] : missing {
-            start(repoId: repo, onFinish: onFinish)
-        }
-    }
-
-    /// The repos a Media row's trash removes: none unless its model is in a folder the app owns, and
-    /// the add-ons only when no other speech model in `models` uses them.
-    func bundleDeletion(_ bundle: MediaBundle, models: [LocalModel]) -> [String] {
-        func owned(_ comp: MediaComponent) -> Bool {
-            remembered("owned|" + comp.repo) { Self.componentReady(comp, roots: ownedRoots) }
-        }
-        guard let primary = bundle.components.first, owned(primary) else { return [] }
-        guard bundle.ownsParts else { return [primary.repo] }
-        let own = Set(ownedRoots.compactMap { Self.existingModelDir(rootDir: $0, repoId: primary.repo) }
-            .map { ($0 as NSString).resolvingSymlinksInPath })
-        let shared = models.contains { $0.modelType == "qwen3_asr" && !own.contains(($0.path as NSString).resolvingSymlinksInPath) }
-        if shared { return [primary.repo] }
-        return [primary.repo] + bundle.components.dropFirst().filter(owned).map(\.repo)
-    }
-
-    /// What a Media row's trash removes.
-    func deleteBundle(_ bundle: MediaBundle, models: [LocalModel]) {
-        bundleDeletion(bundle, models: models).forEach { deleteModel(repoId: $0) }
     }
 
     /// True when every component of the bundle is present + complete on disk.
@@ -1730,8 +1686,6 @@ class DownloadManager: ObservableObject {
         if activeTasks[repoId] == nil, bundleFetches[repoId] != nil, case .bundle(let bundle) = lastRequest[repoId] {
             return cancelBundle(bundle)
         }
-        // An add-on arriving behind its model is stopped with it, not wiped while being written.
-        if let owner = companionOwners[repoId] { activeTasks[owner]?.cancel(); return }
         activeTasks[repoId]?.cancel()
         if activeTasks[repoId] == nil {
             let state = downloads.removeValue(forKey: repoId)

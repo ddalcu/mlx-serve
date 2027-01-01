@@ -43,6 +43,6 @@ struct SpeechToTextPreset: MediaModelPreset {
     var bundle: MediaBundle {
         MediaBundle(id: id, displayName: name, components: TrayTranscript.requiredPacks(for: .combo).map {
             MediaComponent(repo: $0.repo, selection: .chatDefault, readyMarkers: ["config.json"])
-        }, sizeEstimateGB: 2.4, ownsParts: true)
+        }, sizeEstimateGB: 2.4)
     }
 }
