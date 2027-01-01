@@ -2,6 +2,7 @@ const depth_bounds = @import("engines/mlx/spec/mtp_depth_bounds.zig");
 const std = @import("std");
 const mlx_engine = @import("host/engines/mlx.zig");
 const KVQuantConfig = @import("sdk/blocks/attention/kv_quant.zig").KVQuantConfig;
+const qsa_ssd_offload = @import("sdk/kv/qsa_ssd_offload.zig");
 const LoadParams = @import("host/gpu_thread/params.zig").LoadParams;
 const err_name = @import("sdk/util/err_name.zig");
 pub const env = @import("env.zig");
@@ -392,6 +393,7 @@ fn printUsage(io: std.Io) void {
         \\                        sym8gs16 (sym8, sym_i8) — symmetric INT8 (gs=16, fp16 scales), Metal only.
         \\                          Per-request override via the `kv_quant`
         \\                          body field.
+        \\  --kv-offload-ssd    Qwen4 QSA: spill cold BF16 KV blocks to SSD (F_NOCACHE).
         \\  --ablation-profiles <dir> --ablation-key-file <path>
         \\                      Per-request directional ablation (docs/api.md);
         \\                        the key file is 0600, at least 32 bytes.
@@ -1161,6 +1163,8 @@ pub fn main(init: std.process.Init) !void {
             mtp_forced = true;
         } else if (std.mem.eql(u8, args[i], "--mtp-head-kv-quant")) {
             mtp_head_kv_quant = true;
+        } else if (std.mem.eql(u8, args[i], "--kv-offload-ssd")) {
+            engine_flags.kv_offload_ssd = true;
         } else if (std.mem.eql(u8, args[i], "--ple-gpu")) {
             engine_flags.ple_gpu = .on;
         } else if (std.mem.eql(u8, args[i], "--no-ple-gpu")) {
@@ -1570,9 +1574,22 @@ pub fn main(init: std.process.Init) !void {
         log.err("--mtp-min-depth {d} is above --mtp-max-depth {d}\n", .{ engine_flags.mtp_depth_min, engine_flags.mtp_depth_max });
         std.process.exit(1);
     };
+    const quant_on = kv_quant_config.scheme != .off;
+    qsa_ssd_offload.validateKvQuantCompat(engine_flags.kv_offload_ssd, quant_on) catch {
+        log.err("--kv-offload-ssd cannot be combined with --kv-quant\n", .{});
+        std.process.exit(1);
+    };
     engine_flags.recall_gib = recall_gib;
     engine_flags.recall_io = io;
     mlx_engine.api().configure(&engine_flags);
+    qsa_ssd_offload.validateStartup() catch |err| {
+        const spill_dir = qsa_ssd_offload.cli().dir();
+        log.err("--kv-offload-ssd: cannot open spill file in '{s}' ({s})\n", .{
+            spill_dir,
+            @errorName(err),
+        });
+        std.process.exit(1);
+    };
 
     // Subcommand plumbing: `run <model>` supplies the model dir + serve
     // mode; `run`/`serve` default the discovery root to ~/.mlx-serve/models

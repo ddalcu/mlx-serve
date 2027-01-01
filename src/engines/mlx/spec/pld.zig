@@ -351,7 +351,11 @@ pub fn nextPld(
     // stays stale (~0) while full-attention KV entries track `moe_seq_offset`.
     const rollback = pldRollbackStrategy(xfm, &self.ctx);
     const kv_step_snap = self.ctx.cache.step;
-    var kv_snap: ?transformer_mod.KVCacheSnapshot = if (rollback == .snapshot) try self.ctx.cache.snapshot() else null;
+    const offload_ssm = self.ctx.ssm_entries != null and self.ctx.cache.hasSsdSpill();
+    var kv_snap: ?transformer_mod.KVCacheSnapshot = if (rollback == .snapshot and !offload_ssm)
+        try self.ctx.cache.snapshot()
+    else
+        null;
     defer if (kv_snap) |*snap| snap.deinit();
     var ssm_snaps: ?[]SSMCacheEntrySnapshot = null;
     defer if (ssm_snaps) |snaps| {
@@ -526,7 +530,7 @@ pub fn nextPld(
         } else {
             if (kv_snap) |*snap| {
                 try self.ctx.cache.restore(snap);
-            } else if (rollback == .gdn_truncate) {
+            } else if (rollback == .gdn_truncate or offload_ssm) {
                 // `.gdn_truncate` fallback when a verify arm did not populate `spec_state_seq`.
                 try self.ctx.cache.truncate(moe_seq_offset_snap, s);
                 self.ctx.cache.step = kv_step_snap;

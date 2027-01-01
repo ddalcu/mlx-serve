@@ -554,7 +554,9 @@ fn qsaMaskBatchedFast(
         const offset: c_int = @intCast(sc.moe_seq_offset.*);
         if (!qsaEntrySatisfiesForward(e, offset)) return error.QsaHistoryGap;
         if (sc.mrope_cos_cur != null or sc.head_rope_pos.ctx != null or sc.head_place != null) return false;
-        if (offset + seq_len > budget + ratio - 1) any_sparse = true;
+        if (offset + seq_len > budget + ratio - 1 or sc.cache.hasSsdLayerSpill(layer)) {
+            any_sparse = true;
+        }
     }
 
     var k_raw_all = mlx.mlx_array_new();
@@ -712,7 +714,7 @@ fn qsaMaskBatchedFast(
     const sl_u: usize = @intCast(seq_len);
     var s_idx: usize = 0;
     while (s_idx < N) {
-        if (kv_lens[s_idx] <= budget + ratio - 1) {
+        if (kv_lens[s_idx] <= budget + ratio - 1 and !slots[s_idx].cache.hasSsdLayerSpill(layer)) {
             s_idx += 1;
             continue;
         }
@@ -766,7 +768,13 @@ fn qsaMaskBatchedFast(
                             _ = mlx.mlx_array_free(pick_i);
                         };
                         try mlx.check(mlx.mlx_slice(&pick_i, picks, &[_]c_int{ 0, row_start, 0 }, 3, &[_]c_int{ 1, row_start + seq_len, block_topk }, 3, &strides3, 3, self.s));
-                        if (qsaWantsBlocks(1, kv_lens[slot_i], seq_len, sc.cache.config.isQuant()) or
+                        const want_b = qsaWantsBlocks(
+                            1,
+                            kv_lens[slot_i],
+                            seq_len,
+                            sc.cache.config.isQuant(),
+                        );
+                        if (sc.cache.hasSsdLayerSpill(layer) or want_b or
                             qsaDecodeRowUsesBlocksFor(false, self.qwen4 != null, 1, seq_len, sc.head_place != null, sc.cache.config))
                         {
                             if (sc.qsa_blocks.ctx != null) _ = mlx.mlx_array_free(sc.qsa_blocks);
@@ -794,11 +802,22 @@ fn qsaMaskBatchedFast(
         const fused = qsaScoreFusedEligibleFrom(q_i, e.qsa_pooled) and
             qsaPooledRowContiguous(e.qsa_pooled) and mlx.streamIsGpu(self.s);
         const k32 = try self.qsaScoreOperand(e, 1, nbs[s_idx], idx_hd, fused);
-        if (qsaWantsBlocks(1, kv_lens[s_idx], seq_len, sc.cache.config.isQuant()) or
+        if (sc.cache.hasSsdLayerSpill(layer) or
+            qsaWantsBlocks(1, kv_lens[s_idx], seq_len, sc.cache.config.isQuant()) or
             qsaDecodeRowUsesBlocksFor(false, self.qwen4 != null, 1, seq_len, sc.head_place != null, sc.cache.config))
         {
             if (sc.qsa_blocks.ctx != null) _ = mlx.mlx_array_free(sc.qsa_blocks);
-            sc.qsa_blocks = try self.qsaSelectBlocks(q_i, k32, e.qsa_pooled, offsets[s_idx], seq_len, nbs[s_idx], block_topk, fused);
+            sc.qsa_blocks = try self.qsaSelectBlocks(
+                q_i,
+                k32,
+                e.qsa_pooled,
+                offsets[s_idx],
+                seq_len,
+                nbs[s_idx],
+                block_topk,
+                fused,
+                sc.cache.ssd_offload_enabled,
+            );
             any_blocks.* = true;
         } else {
             const sheet = try qsaScoreSheet(self.s, q_i, e.qsa_pooled, k32, fused);
@@ -882,7 +901,7 @@ pub fn qsaMaskFromQk(self: *Trunk, ctx: *ForwardCtx, qk: mlx.mlx_array, fa: *con
     defer _ = mlx.mlx_array_free(keys);
     try mlx.check(mlx.mlx_array_set(&keys, entry.aux_state));
 
-    if (kv <= budget + ratio - 1) return mlx.mlx_array_new();
+    if (kv <= budget + ratio - 1 and !ctx.cache.hasSsdLayerSpill(layer)) return mlx.mlx_array_new();
     std.debug.assert(batch == 1);
     if (!Trunk.qsa_engaged_logged) {
         Trunk.qsa_engaged_logged = true;
@@ -957,7 +976,8 @@ pub fn qsaMaskFromQk(self: *Trunk, ctx: *ForwardCtx, qk: mlx.mlx_array, fa: *con
     const dec_row = qsaDecodeRowUsesBlocksFor(solo, self.qwen4 != null, batch, seq_len, ctx.head_place != null, ctx.cache.config);
     const placed_dec_row = solo and batch == 1 and seq_len == 1 and ctx.head_place != null and
         (ctx.head_place.?.scratch_active or ((!ctx.cache.config.isQuant() or ctx.cache.config.isSym8()) and nb > block_topk and qsaSelectKernelEnabled() and mlx.streamIsGpu(self.s)));
-    if (want_blocks or dec_row or placed_dec_row) {
+    const ssd_blocks = ctx.cache.hasSsdLayerSpill(layer) and ctx.head_place == null;
+    if (want_blocks or ssd_blocks or dec_row or placed_dec_row) {
         // Prefill: sorted per-row block indices for the gather kernel;
         // the dense [S, kv] mask is never built. Decode (S==1): the same
         // single-row selection for the decode gatherer.
@@ -993,7 +1013,20 @@ pub fn qsaMaskFromQk(self: *Trunk, ctx: *ForwardCtx, qk: mlx.mlx_array, fa: *con
                 return mlx.mlx_array_new();
             }
         } else {
-            ctx.qsa_blocks = try self.qsaSelectBlocks(q_rope, k32, entry.qsa_pooled, offset, seq_len, nb, block_topk, fused);
+            if (ctx.cache.ssd_offload_enabled and seq_len > 16) {
+                if (ctx.ple_pending) |pp| if (!pp.gpu) try self.flushDeferredPle(ctx);
+            }
+            ctx.qsa_blocks = try self.qsaSelectBlocks(
+                q_rope,
+                k32,
+                entry.qsa_pooled,
+                offset,
+                seq_len,
+                nb,
+                block_topk,
+                fused,
+                ctx.cache.ssd_offload_enabled,
+            );
             if (ctx.qsa_blocks.ctx != null) {
                 const kb_dim: c_int = if (mlx.mlx_array_ndim(ctx.qsa_blocks) == 3) mlx.getShape(ctx.qsa_blocks)[2] else block_topk;
                 qsaDumpQsaBlocks(layer, offset, seq_len, kb_dim, ctx.qsa_blocks);
@@ -1168,17 +1201,51 @@ pub fn qsaChunkSelect(self: *Trunk, scores: mlx.mlx_array, canonical: mlx.mlx_ar
     return qsaSortWithInvisible(self.s, top_idx, vis3, all_vis);
 }
 
+/// Caps the transient QSA indexer score sheet to <= 256 MiB when SSD KV-offload is enabled.
+pub fn qsaOffloadScoreRowsPerChunk(
+    n_idx: u64,
+    nb: u64,
+    seq_len: u64,
+    fused: bool,
+    ssd_offload: bool,
+) u64 {
+    const base = qsaScoreRowsPerChunkFused(n_idx, nb, seq_len, fused);
+    const per_row: u64 = (if (fused) nb else n_idx * nb) * 4;
+    if (!ssd_offload or per_row == 0) return base;
+    const rows = @max(@as(u64, 16), (@as(u64, 256) << 20) / per_row);
+    const aligned = if (fused and rows >= 128) (rows / 128) * 128 else rows;
+    return @min(base, aligned);
+}
+
 /// Prefill block selection for the gather kernel: per row the top-k
 /// visible blocks ascending, INT_MAX past the row's count ([1,S,kb]
 /// int32). Row-chunked so the [n_idx, rows, nb] f32 score sheet stays
 /// under `qsaScoreSheetBudget()`. `k32t` is the pooled key bank
 /// [1,1,hd,nb] f32.
-pub fn qsaSelectBlocks(self: *Trunk, q_rope: mlx.mlx_array, k32t: mlx.mlx_array, pooled: mlx.mlx_array, offset: c_int, seq_len: c_int, nb: c_int, block_topk: c_int, fused: bool) !mlx.mlx_array {
+pub fn qsaSelectBlocks(
+    self: *Trunk,
+    q_rope: mlx.mlx_array,
+    k32t: mlx.mlx_array,
+    pooled: mlx.mlx_array,
+    offset: c_int,
+    seq_len: c_int,
+    nb: c_int,
+    block_topk: c_int,
+    fused: bool,
+    ssd_offload_enabled: bool,
+) !mlx.mlx_array {
     const n_idx: c_int = @intCast(self.config.indexer_n_heads);
     const idx_hd: c_int = @intCast(self.config.indexer_head_dim);
     const ratio: c_int = @intCast(self.config.indexer_compress_ratio);
     const kb: c_int = @min(nb, block_topk);
-    const rows_per: c_int = @intCast(qsaScoreRowsPerChunkFused(@intCast(n_idx), @intCast(nb), @intCast(seq_len), fused));
+    const rows_per_u64 = qsaOffloadScoreRowsPerChunk(
+        @intCast(n_idx),
+        @intCast(nb),
+        @intCast(seq_len),
+        fused,
+        ssd_offload_enabled,
+    );
+    const rows_per: c_int = @intCast(rows_per_u64);
     const strides4 = [_]c_int{ 1, 1, 1, 1 };
     var canonical = mlx.mlx_array{ .ctx = null };
     defer if (canonical.ctx != null) {
@@ -1208,6 +1275,7 @@ pub fn qsaSelectBlocks(self: *Trunk, q_rope: mlx.mlx_array, k32t: mlx.mlx_array,
         defer _ = mlx.mlx_array_free(scores);
         const sorted = try self.qsaChunkSelect(scores, canonical, offset + r0, rows, nb, ratio, kb, block_topk, qsaAllBlocksVisible(offset + r0, nb, ratio));
         errdefer _ = mlx.mlx_array_free(sorted);
+        if (ssd_offload_enabled and rows_per < seq_len) try mlx.check(mlx.mlx_array_eval(sorted));
         try parts.append(self.allocator, sorted);
     }
     if (parts.items.len == 1) return parts.pop().?;
@@ -1750,6 +1818,23 @@ test "qsaMaskBatched: N=6 S=2,4 fast path matches serial qsaMaskFromQk across al
             }
         }
     }
+}
+
+test "qsa offload score-sheet cap bounds transient sheet to <= 256 MiB across 64K..1M" {
+    const block_counts = [_]u64{ 16384, 65536, 131072, 262144 };
+    for (block_counts) |nb| {
+        const rf = qsaOffloadScoreRowsPerChunk(8, nb, 8192, true, true);
+        try testing.expect(rf >= 16);
+        try testing.expect(rf * nb * 4 <= (@as(u64, 256) << 20));
+        try testing.expect(rf < 128 or rf % 128 == 0);
+        const ru = qsaOffloadScoreRowsPerChunk(8, nb, 8192, false, true);
+        try testing.expect(ru >= 16);
+        try testing.expect(ru * 8 * nb * 4 <= (@as(u64, 256) << 20) or ru == 16);
+    }
+    try testing.expectEqual(
+        qsaScoreRowsPerChunkFused(8, 262144, 8192, true),
+        qsaOffloadScoreRowsPerChunk(8, 262144, 8192, true, false),
+    );
 }
 
 test {

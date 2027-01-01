@@ -197,6 +197,7 @@ pub const Flags = struct {
     prefill_trace: bool = false,
     prefill_decode_share: f32 = 0,
     mtp_head_kv_quant: bool = false,
+    kv_offload_ssd: bool = false,
     mtp_acceptance: mtp_acceptance.Mode = .exact,
     // ── Recall (--recall…; applied by the engine's configure, once) ──
     recall: bool = false,

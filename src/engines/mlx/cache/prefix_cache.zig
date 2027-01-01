@@ -2579,6 +2579,10 @@ pub const HotPrefixCache = struct {
         // the tier persists per-position SSM checkpoints beside the KV chunks
         // and restores both.
         if (self.disk) |*d| disk: {
+            if (target_cache.hasSsdSpill()) {
+                log.info("  [disk-cache] skipping disk-tier restore on SSD-spilled cache\n", .{});
+                break :disk;
+            }
             // v9: the tier's records are (tokens, spans). The clamp moved
             // per-entry — `bestMatch` bounds each candidate at
             // `mediaSharedBound(entry.media, media)`: a request whose spans
@@ -3575,12 +3579,12 @@ pub const HotPrefixCache = struct {
         const disk_spec = eff_media.len == 0;
 
         // Record what the live cache holds now, before any byte-budget trim.
-        if (self.ssd_first and self.disk != null and disk_tokens.len > 0) {
+        const ssd_spilled = source_cache.hasSsdSpill();
+        if (!ssd_spilled and self.ssd_first and self.disk != null and disk_tokens.len > 0) {
             self.capturePendingDisk(source_cache, disk_tokens, has_tools, disk_media, ssm_cps, if (disk_spec) dflash else null, if (disk_spec) mtp else null);
         }
-        // The record shares the live KV; on an error return nothing consumes it and the slot's
-        // KVCache deinit then frees nothing. Function scope on purpose.
-        errdefer if (self.pending_disk) |*p| {
+        // The record shares live KV; armed only when this call may have installed `pending_disk`.
+        errdefer if (!ssd_spilled) if (self.pending_disk) |*p| {
             if (p.module == null) {
                 p.deinit(self.allocator);
                 self.pending_disk = null;
@@ -3592,12 +3596,19 @@ pub const HotPrefixCache = struct {
                 for (cps) |*cp| cp.deinit(self.allocator);
                 self.allocator.free(cps);
             }
-            if (self.pending_disk == null) return .declined;
+            if (ssd_spilled or self.pending_disk == null) return .declined;
             self.disk_dirty = true;
             return .{ .disk_only = tokens.len };
         }
 
-        var new_snap = try source_cache.snapshot();
+        var new_snap = source_cache.snapshot() catch |err| {
+            if (ssm_cps) |cps| {
+                for (cps) |*cp| cp.deinit(self.allocator);
+                self.allocator.free(cps);
+            }
+            if (err == error.SsdOffloadNotSnapshottable) return .declined;
+            return err;
+        };
         var replace_idx: ?usize = null;
         for (self.entries.items, 0..) |*e, i| {
             if (e.module != null) continue;
@@ -4025,7 +4036,7 @@ pub const HotPrefixCache = struct {
             e.arc_list = .frequent;
             e.last_used = self.bumpCounter();
             e.touched_ms = crt.monotonicMs();
-            e.disk_dirty = self.disk != null;
+            e.disk_dirty = self.disk != null and e.snapshot.ssd_prefix == null;
             self.current_kv_bytes += e.kv_bytes;
             // Inherited SSM checkpoints can make a replacement larger than
             // `new_bytes`, so enforce the cap again on the final entry — but
@@ -4046,7 +4057,7 @@ pub const HotPrefixCache = struct {
                     if (!self.evictOneForCapacity("byte budget", null, null, arc_incoming)) break;
                 }
             }
-            if (self.disk != null) self.disk_dirty = true;
+            if (self.disk != null and e.snapshot.ssd_prefix == null) self.disk_dirty = true;
             self.logResident();
             return .{ .ok = eff_tokens.len };
         }
@@ -4089,7 +4100,7 @@ pub const HotPrefixCache = struct {
             .dflash_bytes = new_dflash_bytes,
             .mtp = new_mtp,
             .mtp_bytes = new_mtp_bytes,
-            .disk_dirty = self.disk != null,
+            .disk_dirty = self.disk != null and new_snap.ssd_prefix == null,
         }) catch |err| {
             self.allocator.free(tokens_owned);
             self.allocator.free(media_owned);
@@ -4107,7 +4118,7 @@ pub const HotPrefixCache = struct {
         self.current_kv_bytes += new_bytes;
         // The trim prices a prefix against the checkpoints that survive a shed, so the shed runs here too.
         if (self.max_kv_bytes > 0) self.shedCheckpointsToFit();
-        if (self.disk != null) self.disk_dirty = true;
+        if (self.disk != null and new_snap.ssd_prefix == null) self.disk_dirty = true;
         self.logResident();
         return .{ .ok = eff_tokens.len };
     }
@@ -4132,6 +4143,7 @@ pub const HotPrefixCache = struct {
         cps: ?[]SSMCheckpoint,
         specs: EntrySpecs,
     ) void {
+        if (snap.ssd_prefix != null) return;
         const d = if (self.disk) |*dd| dd else return;
         // SSD-first captured the live state as `pending_disk` before the trim; the
         // normal flush lands it under the writer's own readback bound.

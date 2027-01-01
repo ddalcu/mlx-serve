@@ -29,6 +29,7 @@ const qwen4RequestTestConfig = @import("bills_test.zig").qwen4RequestTestConfig;
 const kvBytesPerTokenAtBits = @import("bills.zig").kvBytesPerTokenAtBits;
 const statePerTokenBilled = @import("bills.zig").statePerTokenBilled;
 const sessionBytesPerToken = @import("bills.zig").sessionBytesPerToken;
+const qsaOffloadStandingFixedBytes = @import("bills.zig").qsaOffloadStandingFixedBytes;
 const clampMaxTokens = @import("../../../host/api/sampling.zig").clampMaxTokens;
 
 /// Percentage of the memory-derived ceiling we actually admit as context when
@@ -122,7 +123,8 @@ fn memoryLimitAt(config: *const model_mod.ModelConfig, pinned_chunk: u32) u32 {
     )));
     const ceiling = contextCeiling();
     const resident = config.sizedResident();
-    const transient = prefillTransientReserve(config, kv_bits, chunk);
+    const transient = prefillTransientReserve(config, kv_bits, chunk) +|
+        qsaOffloadStandingFixedBytes(config, kv_bits, chunk);
     return safeAutoContext(safeContextForBudget(
         ceiling,
         resident,
@@ -214,7 +216,8 @@ pub fn computeMemoryContext(config: *const model_mod.ModelConfig) u32 {
 
     // Real reachable ceiling, so auto-context shrinks under external memory pressure (#64).
     const ceiling = currentGpuMemoryCeiling(config, active_mem);
-    const transient = prefillTransientReserve(config, kv_bits, chunk);
+    const transient = prefillTransientReserve(config, kv_bits, chunk) +|
+        qsaOffloadStandingFixedBytes(config, kv_bits, chunk);
     return safeContextForBudget(
         ceiling,
         active_mem,

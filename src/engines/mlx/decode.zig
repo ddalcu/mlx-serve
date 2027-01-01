@@ -7,6 +7,7 @@ const transformer_mod = @import("transformer.zig");
 const generate_mod = @import("generate.zig");
 const model_registry_mod = @import("../../host/registry/registry.zig");
 const log = @import("../../sdk/util/log.zig");
+const qsa_ssd_offload = @import("../../sdk/kv/qsa_ssd_offload.zig");
 const Transformer = transformer_mod.Transformer;
 const KVCache = transformer_mod.KVCache;
 const Generator = generate_mod.Generator;
@@ -313,13 +314,60 @@ pub fn runDecodeTick(sch: *Scheduler, active: []*Slot) !void {
     }
 }
 
+/// Checks whether `slot` has enough free disk above `floor_bytes` for its upcoming spill after
+/// `extra_tokens` are appended, accounting for `reserved.*` already committed to earlier slots in
+/// the same batched tick. Marks only `slot` errored on failure and returns false.
+pub fn filterSlotSpillFloor(
+    slot: *Slot,
+    extra_tokens: usize,
+    reserved: *u64,
+    floor_bytes: u64,
+) bool {
+    if (!slot.cache.ssd_offload_enabled) return true;
+    const ratio: u32 = if (slot.model.config) |c| c.indexer_compress_ratio else 0;
+    if (ratio == 0) return true;
+    const need = qsa_ssd_offload.pendingSpillBytes(&slot.cache, ratio, extra_tokens);
+    if (need == 0) return true;
+    const total = reserved.* +| need;
+    if (!qsa_ssd_offload.hasSpillDiskRoomWithFloor(&slot.cache, total, floor_bytes)) {
+        log.err(
+            "[kv-offload-ssd] low disk space before batched step; failing this request only\n",
+            .{},
+        );
+        slot.markError("SsdOffloadLowDiskSpace");
+        return false;
+    }
+    reserved.* = total;
+    return true;
+}
+
 pub fn runSingleDecodeTick(sch: *Scheduler, slot: *Slot) !void {
+    return runSingleDecodeTickWith(sch, slot, runSingleDecodeTickInner);
+}
+
+fn runSingleDecodeTickWith(
+    sch: *Scheduler,
+    slot: *Slot,
+    comptime inner_fn: anytype,
+) !void {
     var inner_err: ?anyerror = null;
-    runSingleDecodeTickInner(sch, slot) catch |e| switch (e) {
+    inner_fn(sch, slot) catch |e| switch (e) {
         // A reasoning-protocol dead end is this request's failure; the tick
         // error path would fail every active slot.
         error.NoValidProtocolToken, error.InvalidProtocolTransition, error.InvalidProtocolPayload => {
             log.err("[grammar] reasoning protocol failed ({s}); failing this request only\n", .{@errorName(e)});
+            slot.markError(@errorName(e));
+        },
+        error.SsdOffloadLowDiskSpace,
+        error.SsdOffloadOpenFailed,
+        error.SsdOffloadReadFailed,
+        error.SsdOffloadWriteFailed,
+        error.SsdOffloadUnsupportedDtype,
+        => {
+            log.err(
+                "[kv-offload-ssd] spill I/O failed ({s}); failing this request only\n",
+                .{@errorName(e)},
+            );
             slot.markError(@errorName(e));
         },
         else => inner_err = e,
@@ -536,6 +584,139 @@ fn expectSoloMtpRoundFailure(latched: ?[:0]const u8, want: []const u8) !void {
     try testing.expect(slot.legacy_gen.?.spec_cost_solo);
     try testing.expectEqual(@as(u32, 0), slot.legacy_gen.?.mtp_group_cap);
     try testing.expectEqual(@as(u64, 0), sch.inflight_generated_tokens.load(.monotonic));
+}
+
+test "runSingleDecodeTick isolates each SSD offload error to its own slot" {
+    var stale: [512]u8 = undefined;
+    _ = mlx.takeError(&stale);
+    const errs = [_]anyerror{
+        error.SsdOffloadLowDiskSpace,
+        error.SsdOffloadOpenFailed,
+        error.SsdOffloadReadFailed,
+        error.SsdOffloadWriteFailed,
+        error.SsdOffloadUnsupportedDtype,
+    };
+    inline for (errs) |want_err| {
+        const Fail = struct {
+            fn step(_: *Scheduler, _: *Slot) anyerror!void {
+                return want_err;
+            }
+        };
+        var sch: Scheduler = undefined;
+        var slot: Slot = undefined;
+        slot.allocator = testing.allocator;
+        slot.io = testing.io;
+        slot.out_mu = .init;
+        slot.out_cond = .init;
+        slot.out_event = .unset;
+        slot.sink = null;
+        slot.legacy_gen = null;
+        slot.state = .decoding;
+        slot.finished = false;
+        slot.error_code = null;
+        defer if (slot.error_code) |ec| testing.allocator.free(ec);
+
+        try runSingleDecodeTickWith(&sch, &slot, Fail.step);
+        try testing.expectEqual(.errored, slot.state);
+        try testing.expectEqualStrings(@errorName(want_err), slot.error_code.?);
+    }
+    const Unrelated = struct {
+        fn step(_: *Scheduler, _: *Slot) anyerror!void {
+            return error.OutOfMemory;
+        }
+    };
+    var sch: Scheduler = undefined;
+    var slot: Slot = undefined;
+    slot.allocator = testing.allocator;
+    slot.io = testing.io;
+    slot.out_mu = .init;
+    slot.out_cond = .init;
+    slot.out_event = .unset;
+    slot.sink = null;
+    slot.legacy_gen = null;
+    slot.state = .decoding;
+    slot.finished = false;
+    slot.error_code = null;
+    try testing.expectError(
+        error.OutOfMemory,
+        runSingleDecodeTickWith(&sch, &slot, Unrelated.step),
+    );
+}
+
+test "filterSlotSpillFloor reserves cumulative bytes and isolates only overflowing slot" {
+    const builtin = @import("builtin");
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or
+        comptime builtin.os.tag == .windows)
+    {
+        return error.SkipZigTest;
+    }
+    const io = @import("../../sdk/kv/qsa_ssd_io.zig");
+    const s = mlx.gpuStream();
+    const ta = testing.allocator;
+    const saved = qsa_ssd_offload.cli().*;
+    qsa_ssd_offload.cli().* = .{ .enabled = true, .tail_window = 128, .spill_min = 64 };
+    defer {
+        qsa_ssd_offload.cli().releaseCache();
+        qsa_ssd_offload.cli().* = saved;
+    }
+
+    var cfg = std.mem.zeroes(@import("../../sdk/config/model.zig").ModelConfig);
+    cfg.indexer_compress_ratio = 4;
+    var model: model_registry_mod.LoadedModel = undefined;
+    model.config = &cfg;
+
+    var slot_a: Slot = undefined;
+    var slot_b: Slot = undefined;
+    for ([_]*Slot{ &slot_a, &slot_b }) |sl| {
+        sl.allocator = ta;
+        sl.io = testing.io;
+        sl.out_mu = .init;
+        sl.out_cond = .init;
+        sl.out_event = .unset;
+        sl.sink = null;
+        sl.model = &model;
+        sl.state = .decoding;
+        sl.finished = false;
+        sl.error_code = null;
+        sl.cache = try KVCache.init(ta, 1);
+        sl.cache.ssd_offload_enabled = true;
+    }
+    defer {
+        slot_a.cache.deinit();
+        slot_b.cache.deinit();
+        if (slot_a.error_code) |ec| ta.free(ec);
+        if (slot_b.error_code) |ec| ta.free(ec);
+    }
+
+    // Both slots need 128 KiB (191+1=192); after slot A passes, bump reserved so slot B overflows.
+    const sh_a = [_]c_int{ 1, 2, 191, 256 };
+    const buf_a = try ta.alloc(u16, 2 * 191 * 256);
+    defer ta.free(buf_a);
+    @memset(buf_a, 0);
+    const ka = mlx.mlx_array_new_data(buf_a.ptr, &sh_a, 4, .bfloat16);
+    defer _ = mlx.mlx_array_free(ka);
+    const va = mlx.mlx_array_new_data(buf_a.ptr, &sh_a, 4, .bfloat16);
+    defer _ = mlx.mlx_array_free(va);
+    var vwa = try slot_a.cache.update(0, ka, va, s, 0);
+    vwa.deinit();
+    var vwb = try slot_b.cache.update(0, ka, va, s, 0);
+    vwb.deinit();
+
+    const need_a = qsa_ssd_offload.pendingSpillBytes(&slot_a.cache, 4, 1);
+    try testing.expect(need_a > 0);
+    const avail_now = io.availDiskBytesPath(qsa_ssd_offload.cli().dir()).?;
+    const slack: u64 = 16 << 20;
+    const tight_floor = if (avail_now > need_a + slack) avail_now - need_a - slack else 0;
+    var reserved: u64 = 0;
+    try testing.expect(filterSlotSpillFloor(&slot_a, 1, &reserved, tight_floor));
+    try testing.expectEqual(need_a, reserved);
+    try testing.expect(slot_a.error_code == null);
+    // Simulate earlier peers reserving enough so slot B pushes past `tight_floor`.
+    reserved +|= slack * 4;
+    try testing.expect(!filterSlotSpillFloor(&slot_b, 1, &reserved, tight_floor));
+    try testing.expectEqual(.errored, slot_b.state);
+    try testing.expectEqualStrings("SsdOffloadLowDiskSpace", slot_b.error_code.?);
+    try testing.expect(slot_a.error_code == null);
 }
 
 test "a failed solo MTP round fails only its own request" {

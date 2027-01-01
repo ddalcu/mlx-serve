@@ -280,7 +280,11 @@ pub const Slot = struct {
         // zero-layer shell so `Slot.deinit` is symmetric with the MLX path.
         const slot_kv_layers: u32 = if (is_embedded) 0 else config.num_hidden_layers;
         var cache = try KVCache.initWithConfig(allocator, slot_kv_layers, kv_quant_config);
-        cache.split_prefix_enabled = !is_embedded and config.indexer_budget > 0;
+        const offload_cli = @import("../../sdk/kv/qsa_ssd_offload.zig").cli();
+        cache.ssd_offload_enabled = !is_embedded and config.indexer_budget > 0 and
+            kv_quant_config.scheme == .off and offload_cli.enabled;
+        cache.split_prefix_enabled = !is_embedded and config.indexer_budget > 0 and
+            !cache.ssd_offload_enabled;
         errdefer cache.deinit();
 
         // Per-slot SSM cache. Mirror the same predicate `Transformer.init`

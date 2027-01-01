@@ -73,6 +73,7 @@ pub const cells = [_]struct { []const u8, []const u8 }{
     .{ "streamed_expert", "sdk/weights/streamed/expert.zig" },
     .{ "transformer_cli", "engines/mlx/transformer.zig" },
     .{ "w8a8", "sdk/blocks/dit/w8a8.zig" },
+    .{ "qsa_ssd_offload_cli", "sdk/kv/qsa_ssd_offload.zig" },
 };
 
 /// The file that declares the server cell `name`, or null when the server has none.

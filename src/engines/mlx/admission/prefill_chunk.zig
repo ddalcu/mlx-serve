@@ -68,6 +68,8 @@ const prefillFfnWidth = @import("bills.zig").prefillFfnWidth;
 const statePerTokenBilled = @import("bills.zig").statePerTokenBilled;
 const reservedCacheTokens = @import("bills.zig").reservedCacheTokens;
 const sessionBytesPerToken = @import("bills.zig").sessionBytesPerToken;
+const qsaSsdOffloadApplies = @import("bills.zig").qsaSsdOffloadApplies;
+const qsaOffloadStandingFixedBytes = @import("bills.zig").qsaOffloadStandingFixedBytes;
 const glm5PrefillMemoryNeeded = @import("glm5_bill.zig").glm5PrefillMemoryNeeded;
 const prefillRequestTerms = @import("bills.zig").prefillRequestTerms;
 const AdmissionVerdict = @import("admit.zig").AdmissionVerdict;
@@ -202,7 +204,9 @@ pub fn sizerCtxKvBytes(config: *const model_mod.ModelConfig, kv_bits: u64) u64 {
     if (manual == 0) return 0;
     // Runs inside `pinPrefillChunk`: before the pin, bill the widest rung.
     const chunk: u64 = if (config.pinned_prefill_chunk > 0) config.pinned_prefill_chunk else generate_mod.WIDE_PREFILL_CHUNK;
-    return sessionBytesPerToken(config, kv_bits) *| manual +| slotFixedKvBytes(config, kv_bits, chunk);
+    return sessionBytesPerToken(config, kv_bits) *| manual +|
+        slotFixedKvBytes(config, kv_bits, chunk) +|
+        qsaOffloadStandingFixedBytes(config, kv_bits, chunk);
 }
 
 /// The chunk this model is billed at, from the context ceiling and the bytes its weights actually hold on device
@@ -398,7 +402,12 @@ pub fn requestPrefillChunkNow(
     if (chosen != pin) {
         const width: u64 = chosen;
         const terms = prefillRequestTerms(config, seq, max_tokens, kv_bits, width, warm);
-        const kv_bytes: u64 = seq *| kvBytesPerTokenAtBits(config.kvBytesPerToken(), kv_bits) +| terms.reserved_kv_bytes;
+        const full_kv = seq *| kvBytesPerTokenAtBits(config.kvBytesPerToken(), kv_bits) +|
+            terms.reserved_kv_bytes;
+        const kv_bytes: u64 = if (qsaSsdOffloadApplies(config, kv_bits))
+            full_kv -| terms.shared_resident_bytes
+        else
+            full_kv;
         log.debug("[prefill] chunk {d} for this request (reserve {d} MB beside KV {d} MB)\n", .{ width, prefillTransientReserve(config, kv_bits, width) >> 20, kv_bytes >> 20 });
     }
     return chosen;

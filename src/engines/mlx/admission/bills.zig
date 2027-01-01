@@ -7,6 +7,7 @@ const generate_mod = @import("../generate.zig");
 const model_mod = @import("../../../sdk/config/model.zig");
 const ane_mod = @import("../../../sdk/ane/offload.zig");
 const http_server = @import("../../../host/http/server.zig");
+const qsa_ssd_offload = @import("../../../sdk/kv/qsa_ssd_offload.zig");
 
 const configuredKvQuantFor = @import("../../../host/http/server.zig").configuredKvQuantFor;
 const resolvedPrefixCacheMem = @import("hot_cache_plan.zig").resolvedPrefixCacheMem;
@@ -429,9 +430,49 @@ pub fn mtpHeadBilled(config: *const model_mod.ModelConfig) bool {
     return config.mtp_override != false;
 }
 
+/// Returns true when BF16 QSA SSD KV-offload applies to `config` at `kv_bits`.
+pub fn qsaSsdOffloadApplies(config: *const model_mod.ModelConfig, kv_bits: u64) bool {
+    return config.indexer_budget > 0 and kv_bits >= 16 and qsa_ssd_offload.cli().enabled;
+}
+
+/// Resident KV row cap under QSA SSD offload: active tail + spill threshold + current chunk.
+pub fn qsaOffloadResidentKvRows(seq: u64, chunk: u64) u64 {
+    const cfg = qsa_ssd_offload.cli();
+    const cap = @as(u64, cfg.tail_window) +| @as(u64, cfg.spill_min) +| chunk;
+    return @min(seq, cap);
+}
+
+/// Fixed standing memory billed once per offloaded slot (capped resident KV + host block cache).
+pub fn qsaOffloadStandingFixedBytes(
+    config: *const model_mod.ModelConfig,
+    kv_bits: u64,
+    chunk: u64,
+) u64 {
+    if (!qsaSsdOffloadApplies(config, kv_bits)) return 0;
+    const kv_per_tok = kvBytesPerTokenAtBits(config.kvBytesPerToken(), kv_bits);
+    const cap_rows = qsaOffloadResidentKvRows(std.math.maxInt(u64), chunk);
+    const host_cache_bytes = @as(u64, qsa_ssd_offload.cli().effectiveCacheMb()) << 20;
+    return cap_rows *| kv_per_tok +| host_cache_bytes;
+}
+
+fn qsaOffloadSharedResidentBytes(seq: u64, chunk: u64, kv_per_tok: u64, warm: WarmPrefix) u64 {
+    const resident_rows = qsaOffloadResidentKvRows(seq, chunk);
+    const spilled_rows = seq -| resident_rows;
+    const tail_cap: u64 = @as(u64, qsa_ssd_offload.cli().tail_window);
+    const warm_credited = @min(warm.creditedRows(resident_rows), tail_cap);
+    return (spilled_rows +| warm_credited) *| kv_per_tok;
+}
+
 pub fn sessionBytesPerToken(config: *const model_mod.ModelConfig, kv_bits: u64) u64 {
-    const head: u64 = if (mtpHeadBilled(config)) mtpHeadKvBytesPerToken(config) +| mtpHeadStateBytesPerToken(config) else 0;
-    return kvBytesPerTokenAtBits(config.kvBytesPerToken(), kv_bits) +| statePerTokenBilled(config) +| head;
+    const head: u64 = if (mtpHeadBilled(config))
+        mtpHeadKvBytesPerToken(config) +| mtpHeadStateBytesPerToken(config)
+    else
+        0;
+    const kv = if (qsaSsdOffloadApplies(config, kv_bits))
+        0
+    else
+        kvBytesPerTokenAtBits(config.kvBytesPerToken(), kv_bits);
+    return kv +| statePerTokenBilled(config) +| head;
 }
 
 /// The per-request terms of the admission bill, in one place.
@@ -443,14 +484,25 @@ pub fn prefillRequestTerms(config: *const model_mod.ModelConfig, seq: u64, max_t
     // A request's chunk is never longer than its prompt.
     const ring_reach = seq +| @min(max_tokens, transformer_mod.KVCache.RESERVE_GEN_HEADROOM);
     const slot_fixed = slotFixedKvBytesUpTo(config, kv_bits, @min(chunk, seq), ring_reach);
+    const offload = qsaSsdOffloadApplies(config, kv_bits);
+    const host_cache: u64 = if (offload)
+        @as(u64, qsa_ssd_offload.cli().effectiveCacheMb()) << 20
+    else
+        0;
     if (!config.longCtxGated()) {
         // A checked-out entry is the slot's own buffer on every arch; both terms are zero for a share.
         const kv_per_tok = kvBytesPerTokenAtBits(config.kvBytesPerToken(), kv_bits);
         return .{
             .state_bytes = seq *| pluginStatePerToken(config),
-            .shared_resident_bytes = warm.creditedRows(seq) *| kv_per_tok,
-            .grow_coexist_bytes = growCoexistBytes(config, warm, seq, kv_per_tok),
-            .slot_fixed_kv_bytes = slot_fixed,
+            .shared_resident_bytes = if (offload)
+                qsaOffloadSharedResidentBytes(seq, chunk, kv_per_tok, warm)
+            else
+                warm.creditedRows(seq) *| kv_per_tok,
+            .grow_coexist_bytes = if (offload)
+                0
+            else
+                growCoexistBytes(config, warm, seq, kv_per_tok),
+            .slot_fixed_kv_bytes = slot_fixed +| host_cache,
             .dq_min_rows = dq_min_rows,
             .fwd_rows = fwd_rows,
         };
@@ -465,6 +517,20 @@ pub fn prefillRequestTerms(config: *const model_mod.ModelConfig, seq: u64, max_t
     const head_state_per_tok: u64 = if (mtp_on) mtpHeadStateBytesPerToken(config) else 0;
     // Rows the restore hands over without allocating another copy. KV only: the history is
     // privatised on restore (`seedCapBuf`), so crediting it cancelled the one-copy bill outright.
+    if (offload) {
+        // `init.zig` skips KV pre-reservation under offload; `reserved_kv_bytes` is 0.
+        const raw_cp = retainedSsmCheckpointBytes(config, seq, warm.matched_tokens, chunk);
+        return .{
+            .reserved_kv_bytes = 0,
+            .state_bytes = reserved *| (statePerTokenBilled(config) +| head_state_per_tok),
+            .checkpoint_bytes = @min(raw_cp, config.ssmCheckpointBytes() *| 2),
+            .shared_resident_bytes = qsaOffloadSharedResidentBytes(seq, chunk, kv_per_tok, warm),
+            .slot_fixed_kv_bytes = slot_fixed +| head_qsa_ring +| host_cache,
+            .mtp_head_kv_bytes = reserved *| head_per_tok,
+            .dq_min_rows = dq_min_rows,
+            .fwd_rows = fwd_rows,
+        };
+    }
     const credited = warm.creditedRows(reserved);
     return .{
         .reserved_kv_bytes = (reserved -| seq) * kv_per_tok,
@@ -478,4 +544,30 @@ pub fn prefillRequestTerms(config: *const model_mod.ModelConfig, seq: u64, max_t
         .dq_min_rows = dq_min_rows,
         .fwd_rows = fwd_rows,
     };
+}
+
+test "qsa ssd offload billing: bills resident KV below cap and caps spilled KV above cap" {
+    const t = std.testing;
+    const saved = qsa_ssd_offload.cli().*;
+    defer qsa_ssd_offload.cli().* = saved;
+    const qwen4 = @import("bills_test.zig").qwen4ExpLive364kConfig();
+    const pn = @import("prefill_chunk.zig").prefillNeededAtChunk;
+
+    qsa_ssd_offload.cli().* = .{};
+    const base_256k = pn(&qwen4, 262_144, 1024, 16, 2048, .{ .mtp_on = true });
+
+    qsa_ssd_offload.cli().* = .{
+        .enabled = true,
+        .tail_window = 256,
+        .spill_min = 1024,
+    };
+    const short_terms = prefillRequestTerms(&qwen4, 1024, 128, 16, 2048, .{ .mtp_on = true });
+    try t.expectEqual(@as(u64, 0), short_terms.reserved_kv_bytes);
+    try t.expectEqual(@as(u64, 0), short_terms.shared_resident_bytes);
+
+    const long_terms = prefillRequestTerms(&qwen4, 262_144, 1024, 16, 2048, .{ .mtp_on = true });
+    try t.expectEqual(@as(u64, 0), long_terms.reserved_kv_bytes);
+    try t.expect(long_terms.shared_resident_bytes > 0);
+    const offload_256k = pn(&qwen4, 262_144, 1024, 16, 2048, .{ .mtp_on = true });
+    try t.expect(base_256k > offload_256k + (@as(u64, 4) << 30));
 }

@@ -40,12 +40,19 @@ pub fn slotFailure(slot: *Stream) anyerror {
         return error.PromptPastServedContext;
     }
     if (slot.errorIsMemory()) return error.GenerationOutOfMemory;
+    if (slot.errorNameIs("SsdOffloadLowDiskSpace")) return error.SsdOffloadLowDiskSpace;
     if (slot.errorNameIs("DistWorkerLeft")) return error.DistWorkerLeft;
     return error.GenerationFailed;
 }
 
 /// The message `error.GenerationOutOfMemory` sends on every surface and both paths.
 const GEN_OOM_MSG = "The engine ran out of GPU memory during this request and it was abandoned. The server is still running. Reduce the prompt length, lower --ctx-size, or free memory on the machine.";
+
+/// The message `error.SsdOffloadLowDiskSpace` sends when `--kv-offload-ssd` hits the 2 GiB floor.
+const SSD_LOW_DISK_MSG =
+    "SSD KV offload ran out of disk space (below the 2 GiB free-space floor) during this " ++
+    "request and it was abandoned. The server is still running. Free disk space on TMPDIR, " ++
+    "evict prefix cache entries, or restart without --kv-offload-ssd.";
 
 /// The body of the pre-flight memory 400, quoting the hot-cache credits the guard compared.
 /// Caller owns the returned bytes.
@@ -108,6 +115,13 @@ pub fn mapGenerationError(err: anyerror, buf: []u8) GenErrorWire {
             .openai_type = "server_error",
             .anthropic_type = "api_error",
             .message = GEN_OOM_MSG,
+        },
+        error.SsdOffloadLowDiskSpace => .{
+            .status_line = "503 Service Unavailable",
+            .code = 503,
+            .openai_type = "server_error",
+            .anthropic_type = "api_error",
+            .message = SSD_LOW_DISK_MSG,
         },
         // Refused before the first forward: the request is too large, a named 400.
         error.PrefillDoesNotFit => .{
@@ -767,6 +781,29 @@ test "generation out of memory does not carry a refusal reason" {
     const openai = try buildOpenAiStreamError(a, w);
     defer a.free(openai);
     try t.expect(std.mem.indexOf(u8, openai, "\"reason\"") == null);
+}
+
+test "slotFailure preserves SsdOffloadLowDiskSpace from an errored stream" {
+    const t = std.testing;
+    var stream: Stream = .{
+        .allocator = t.allocator,
+        .io = t.io,
+        .request_start_ts = undefined,
+    };
+    defer if (stream.error_code) |ec| t.allocator.free(ec);
+    stream.markError("SsdOffloadLowDiskSpace");
+    try t.expectEqual(error.SsdOffloadLowDiskSpace, slotFailure(&stream));
+}
+
+test "ssd offload low disk space maps to a 503 mentioning disk space" {
+    const t = std.testing;
+    var buf: [320]u8 = undefined;
+    const w = mapGenerationError(error.SsdOffloadLowDiskSpace, &buf);
+    try t.expectEqual(@as(u32, 503), w.code);
+    try t.expectEqualStrings("503 Service Unavailable", w.status_line);
+    try t.expectEqualStrings("server_error", w.openai_type);
+    try t.expectEqualStrings("api_error", w.anthropic_type);
+    try t.expect(std.mem.indexOf(u8, w.message, "disk space") != null);
 }
 
 test "shutdown maps to a 503 anthropic overloaded_error" {
