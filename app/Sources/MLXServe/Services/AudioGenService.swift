@@ -36,7 +36,8 @@ final class AudioGenService: ObservableObject {
     private var task: Task<Void, Never>?
     private let api = APIClient()
 
-    init() {
+    init(opens: NotificationRoute? = nil) {
+        longJob.opens = opens
         loadRecent()
     }
 

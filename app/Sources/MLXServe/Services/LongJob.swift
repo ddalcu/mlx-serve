@@ -35,7 +35,7 @@ struct JobNotification: Equatable {
     let identifier: String
     let title: String
     let body: String
-    let route: NotificationRoute
+    var route: NotificationRoute
     /// The result, for the thumbnail and "Show in Finder".
     var file: String? = nil
 
@@ -121,6 +121,8 @@ struct JobNotification: Equatable {
 /// Only the panes use it: a chat tool or a task reports through its own surface.
 struct LongJob {
     var prompt = ""
+    /// Where a click lands when that is not the kind's own page.
+    var opens: NotificationRoute?
     private var startedAt: Date?
 
     mutating func running(now: Date = Date()) {
@@ -139,8 +141,9 @@ struct LongJob {
         guard let startedAt, !cancelled,
               LoadProgress.notifiesReady(after: now.timeIntervalSince(startedAt), appActive: appActive)
         else { return nil }
-        let notice = JobNotification.generation(route, prompt: prompt, seconds: now.timeIntervalSince(startedAt),
+        var notice = JobNotification.generation(route, prompt: prompt, seconds: now.timeIntervalSince(startedAt),
                                                 file: file, failure: failure)
+        if let opens { notice.route = opens }
         TaskNotifier.shared.post(notice)
         return notice
     }

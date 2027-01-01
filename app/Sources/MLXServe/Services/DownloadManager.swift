@@ -1051,11 +1051,20 @@ class DownloadManager: ObservableObject {
     private var requested: [String: (name: String, since: Date)] = [:]
 
     /// Says a transfer someone may have walked away from has ended. Paused and cancelled ones say nothing.
-    private func announceDownload(_ name: String, since start: Date, failure: String? = nil) {
+    func announceDownload(_ name: String, since start: Date, failure: String? = nil) {
         guard !Task.isCancelled,
               LoadProgress.notifiesReady(after: Date().timeIntervalSince(start), appActive: NSApp?.isActive ?? true)
         else { return }
         TaskNotifier.shared.post(.download(name: name, failure: failure))
+    }
+
+    /// `download` for a fetch that is awaited directly, announced like the tracked ones.
+    func announcedDownload(repoId: String, selection: FileSelection = .chatDefault,
+                           destDirOverride: String? = nil) async {
+        let name = ModelDisplayName.pretty(repoId), started = Date()
+        requested[repoId] = (name, started)
+        await download(repoId: repoId, selection: selection, destDirOverride: destDirOverride)
+        if downloads[repoId]?.status == .completed { announceDownload(name, since: started) }
     }
 
     /// Kick off `download(repoId:)` as a tracked, cancellable task. `onFinish`
@@ -1324,10 +1333,9 @@ class DownloadManager: ObservableObject {
         packFileFetches.insert(repoId)
         let task = Task { @MainActor [weak self] in
             guard let self else { return }
-            await self.download(repoId: repoId,
-                                selection: FileSelection(keepSafetensors: [fileName]),
-                                alertOnFailure: true,
-                                destDirOverride: packDir)
+            await self.announcedDownload(repoId: repoId,
+                                         selection: FileSelection(keepSafetensors: [fileName]),
+                                         destDirOverride: packDir)
             self.finalizeCancelledPackFile(repoId: repoId, fileName: fileName, packDir: packDir)
             self.packFileFetches.remove(repoId)
             self.activeTasks.removeValue(forKey: repoId)
@@ -2033,6 +2041,10 @@ class DownloadManager: ObservableObject {
         alert.addButton(withTitle: L10n.text("OK"))
         // Said first: the alert brings the app forward, which would silence it.
         if let asked = requested[repoId] { announceDownload(asked.name, since: asked.since, failure: message) }
+        showAlert(alert)
+    }
+
+    func showAlert(_ alert: NSAlert) {
         // LSUIElement app — bring focus to make sure the alert is visible.
         NSApp.activate(ignoringOtherApps: true)
         alert.runModal()

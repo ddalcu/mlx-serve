@@ -149,12 +149,12 @@ struct ServerEmbedding: TextEmbedding {
 enum EncoderDownloader {
     private static var inflight: Task<String, Error>?
 
-    static func ensureOnDisk(repoId: String) async throws -> String {
+    static func ensureOnDisk(repoId: String, using manager: DownloadManager? = nil) async throws -> String {
         if let task = inflight { return try await task.value }
         let task = Task<String, Error> {
-            let dm = DownloadManager()
+            let dm = manager ?? DownloadManager()
             if dm.isReady(repoId), let dir = dm.existingModelDir(for: repoId) { return dir }
-            await dm.download(repoId: repoId)
+            await dm.announcedDownload(repoId: repoId)
             // download() reports failure via published state, not throws —
             // gate on actual on-disk readiness.
             guard dm.isReady(repoId), let dir = dm.existingModelDir(for: repoId) else {

@@ -733,6 +733,41 @@ final class DownloadManagerTransferTests: XCTestCase {
         XCTAssertFalse(Self.exists(dir, sibling))
     }
 
+    private final class AnnouncingManager: DownloadManager {
+        var announced: [(name: String, failure: String?)] = []
+        override func announceDownload(_ name: String, since start: Date, failure: String? = nil) {
+            announced.append((name, failure))
+        }
+        override func showAlert(_ alert: NSAlert) {}
+    }
+
+    private func fetchPackFile(_ manager: DownloadManager, repo: String) async {
+        HuggingFaceStubProtocol.serve(repo: repo, files: [("fsq.safetensors", Self.pseudoRandom(bytes: 1 << 16))])
+        let finished = expectation(description: "pack file settled")
+        manager.startPackFile(repoId: repo, fileName: "fsq.safetensors") { finished.fulfill() }
+        await fulfillment(of: [finished], timeout: 30)
+    }
+
+    func testAPackFileSaysWhenItLandsAndWhenItFails() async {
+        let manager = AnnouncingManager(modelsRoot: tempRoot)
+        await fetchPackFile(manager, repo: repoId)
+        XCTAssertEqual(manager.announced.map(\.name), [ModelDisplayName.pretty(repoId)])
+        XCTAssertEqual(manager.announced.map(\.failure), [nil])
+
+        let full = AnnouncingManager(modelsRoot: tempRoot, availableDiskSpace: { _ in 0 })
+        await fetchPackFile(full, repo: "acme/second-pack")
+        XCTAssertEqual(full.announced.count, 1)
+        XCTAssertNotNil(full.announced.first?.failure)
+    }
+
+    func testTheDocumentEncoderDownloadIsAnnounced() async throws {
+        HuggingFaceStubProtocol.serve(repo: repoId, files: Self.fixtureFiles())
+        let manager = AnnouncingManager(modelsRoot: tempRoot)
+        _ = try await EncoderDownloader.ensureOnDisk(repoId: repoId, using: manager)
+        XCTAssertEqual(manager.announced.map(\.name), [ModelDisplayName.pretty(repoId)])
+        XCTAssertEqual(manager.announced.map(\.failure), [nil])
+    }
+
     /// Records failure alerts: a modal one would hang the run.
     private final class QuietManager: DownloadManager {
         var alerts: [String] = []

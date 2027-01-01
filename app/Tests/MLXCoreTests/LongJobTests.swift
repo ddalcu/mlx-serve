@@ -41,6 +41,15 @@ final class LongJobTests: XCTestCase {
         XCTAssertEqual(JobNotification.generation(.model3d, prompt: "", seconds: 45, file: nil, failure: nil).body, "45 s")
     }
 
+    func testSpeechMadeForAnotherPageReturnsThere() {
+        var job = LongJob()
+        job.opens = .video
+        job.running(now: t0)
+        let ready = job.ended(.speech, now: t0.addingTimeInterval(20), appActive: false, cancelled: false)
+        XCTAssertEqual(ready?.title, "Speech ready")
+        XCTAssertEqual(ready?.route, .video)
+    }
+
     func testDownloadsOpenModelsAndFailedOnesOpenDownloads() {
         let ready = JobNotification.download(name: "Kokoro", failure: nil)
         XCTAssertEqual(ready.title, "Kokoro is ready to use")
