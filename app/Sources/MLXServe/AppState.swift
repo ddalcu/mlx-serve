@@ -131,9 +131,11 @@ class AppState: ObservableObject {
     /// Sidebar selection (multi-select). Bind the sidebar List to this set so
     /// macOS-style multi-selection (Cmd/Shift click, drag) works naturally.
     @Published var sidebarSelection: Set<UUID> = []
-    /// The last delete, while it can still be undone.
+    /// The chats deleted since the Undo bar came up, while they can still be undone.
     @Published private(set) var deletedChats: DeletedChats?
     private var deletionTimer: Task<Void, Never>?
+    var undoWindow: Duration = .seconds(8)
+    var attachmentRoot = AttachmentStore.root
     /// Chats waiting on the delete confirmation. It lives out here rather than
     /// in the sidebar because the File menu's ⌘⌫ has to reach it too, and two
     /// confirmations for one decision is how they start disagreeing; the
@@ -1268,22 +1270,27 @@ class AppState: ObservableObject {
 
     /// Delete a set of sessions — the ONE deletion path, whether the sidebar's
     /// multi-select asked or a single row did. The sessions leave at once and can
-    /// be brought back for a few seconds (`commitChatDeletion` does the rest).
+    /// be brought back for a few seconds (`commitChatDeletion` does the rest);
+    /// a delete in that time joins the offer and restarts it.
     /// If the active chat was among them, adopt the first VISIBLE session — a
     /// hidden one is a transcript the sidebar cannot point at.
     func deleteSessions(_ ids: Set<UUID>) {
         guard !ids.isEmpty else { return }
-        // One offer at a time: the previous delete is final now.
-        commitChatDeletion()
+        // Stopped first, so what is held for Undo is what Stop leaves.
+        for id in ids where chatEngine.activeTurnSessionIds.contains(id) {
+            chatEngine.stop(sessionId: id)
+            chatEngine.markActivitySeen(id)
+        }
         let deleted = DeletedChats(ids, from: chatSessions, activeId: activeChatId)
         chatSessions.removeAll { ids.contains($0.id) }
-        // Stop the in-flight turns that belonged to these sessions — otherwise
-        // they ghost-run invisibly with no Stop control anywhere, and no server
-        // restart can clear them. The sweep is per turn: only the deleted
-        // chats' turns stop. See ChatTurnEngine.stopIfOrphaned / TurnLedger.orphaned.
+        if !deleted.sessions.isEmpty {
+            if deletedChats == nil { deletedChats = deleted } else { deletedChats?.add(deleted) }
+        }
+        // No turn may outlive its session. See ChatTurnEngine.stopIfOrphaned.
         chatEngine.stopIfOrphaned()
         if let active = activeChatId, ids.contains(active) {
             activeChatId = visibleChatSessions.first?.id
+            deletedChats?.standInId = activeChatId
         }
         // Remove deleted ids from the sidebar selection so UI state stays sane.
         sidebarSelection.subtract(ids)
@@ -1292,9 +1299,9 @@ class AppState: ObservableObject {
         pendingChatDeletion = nil
         saveChatHistory()
         guard !deleted.sessions.isEmpty else { return }
-        deletedChats = deleted
-        deletionTimer = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(8))
+        deletionTimer?.cancel()
+        deletionTimer = Task { [weak self, undoWindow] in
+            try? await Task.sleep(for: undoWindow)
             guard !Task.isCancelled else { return }
             self?.commitChatDeletion()
         }
@@ -1315,7 +1322,8 @@ class AppState: ObservableObject {
         guard let deleted = deletedChats else { return }
         deletionTimer?.cancel()
         deletedChats = nil
-        for path in deleted.removableAttachments(surviving: chatSessions) {
+        chatEngine.stopIfOrphaned()   // drops their steering notes
+        for path in deleted.removableAttachments(surviving: chatSessions, root: attachmentRoot) {
             AttachmentStore.remove(path)
         }
         for id in deleted.ids {
@@ -1661,7 +1669,7 @@ class AppState: ObservableObject {
         chatStore?.save(chatSessions)
     }
 
-    private func loadChatHistory() {
+    func loadChatHistory() {
         do {
             let store = try ChatStore(legacySidebar: LegacySidebar(defaults: .standard))
             chatStore = store
