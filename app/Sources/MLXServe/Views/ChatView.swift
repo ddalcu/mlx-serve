@@ -4538,7 +4538,6 @@ struct MessageBubble: View {
     var foldStore: FoldStore?
     /// Hover over the whole row reveals the user turn's action row; the
     /// buttons themselves start invisible.
-    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOverEnabled
     @State private var isHovered = false
     /// Explicit so the accordion HEADER can drive it, not just the chevron.
     @State private var thinkingExpanded = false
@@ -4567,15 +4566,6 @@ struct MessageBubble: View {
         } else {
             messageBody
         }
-    }
-
-    /// Who said it, and what once it is finished: a streaming reply would be re-read per token.
-    static func spokenLabel(_ message: ChatMessage, voiceOver: Bool) -> String {
-        let who = L10n.text(message.role == .user ? "You" : "Assistant")
-        guard !message.isStreaming else { return who }
-        // Cleaning runs on every redraw, hover included, so only a VoiceOver user pays for it.
-        let text = voiceOver ? SpeechSanitizer.spokenText(from: message.content) : message.content
-        return text.isEmpty ? who : "\(who): \(text)"
     }
 
     private var isThinkingNow: Bool {
@@ -4848,7 +4838,7 @@ struct MessageBubble: View {
             .frame(maxWidth: .infinity,
                    alignment: message.role == .user ? .trailing : .leading)
             .accessibilityElement(children: .contain)
-            .accessibilityLabel(Self.spokenLabel(message, voiceOver: voiceOverEnabled))
+            .accessibilityLabel(L10n.text(message.role == .user ? "You" : "Assistant"))
         }
         .onAppear { longTurnExpanded = foldStore?.isExpanded(message.id) ?? false }
         // Hover must cover the transparent action row too, or it vanishes as

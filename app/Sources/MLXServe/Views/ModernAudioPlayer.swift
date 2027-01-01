@@ -600,7 +600,7 @@ extension View {
 }
 
 private struct SeekSlider: View {
-    let player: AudioClipPlayer
+    @ObservedObject var player: AudioClipPlayer
     let path: String
     let total: Double
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
@@ -609,10 +609,10 @@ private struct SeekSlider: View {
         // `elapsed` is not published, so the position is re-read while VoiceOver is on.
         TimelineView(.periodic(from: .now, by: voiceOver ? 1 : 3600)) { _ in
             let now = player.loadedPath == path ? player.elapsed : 0
-            Slider(value: Binding(get: { min(now, total) }, set: { player.seek(to: $0) }),
-                   in: 0...max(total, 1), step: 5) { Text(L10n.text("Seek")) }
+            Slider(value: Binding(get: { player.loadedPath == path ? min(player.elapsed, total) : 0 }, set: { player.seek(to: $0); player.objectWillChange.send() }),
+                   in: 0...max(total, 1), step: min(5, max(total, 1))) { Text(L10n.text("Seek")) }
                 .accessibilityValue(L10n.format("%1$@ of %2$@", AudioClipPlayer.clock(now), AudioClipPlayer.clock(total)))
-                .disabled(path.isEmpty || total <= 0)
+                .disabled(path.isEmpty || player.loadedPath != path || total <= 0)
         }
     }
 }

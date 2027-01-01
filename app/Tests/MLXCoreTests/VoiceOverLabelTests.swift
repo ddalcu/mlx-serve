@@ -1,4 +1,5 @@
 import AppKit
+import AVFoundation
 import SwiftUI
 import XCTest
 @testable import MLXCore
@@ -49,15 +50,7 @@ final class VoiceOverLabelTests: XCTestCase {
 
     func testAMessageSaysWhoSaidIt() throws {
         let tree = try elements(MessageBubble(message: ChatMessage(role: .user, content: "Hello there")))
-        XCTAssertTrue(tree.contains { label($0) == "You: Hello there" }, "\(tree.map(label))")
-    }
-
-    func testAStreamingReplyIsNotReReadWithEveryToken() {
-        var reply = ChatMessage(role: .assistant, content: "Half a sen")
-        reply.isStreaming = true
-        XCTAssertEqual(MessageBubble.spokenLabel(reply, voiceOver: true), "Assistant")
-        reply.isStreaming = false
-        XCTAssertEqual(MessageBubble.spokenLabel(reply, voiceOver: true), "Assistant: Half a sen")
+        XCTAssertTrue(tree.contains { label($0) == "You" }, "\(tree.map(label))")
     }
 
     func testAGeneratedPictureIsNamedByItsPrompt() throws {
@@ -86,14 +79,37 @@ final class VoiceOverLabelTests: XCTestCase {
                        ?? read(slider, "accessibilityValue") as? String, "0:00 of 1:30")
     }
 
-    func testAMessageIsSpokenWithoutItsMarkdown() {
-        let reply = ChatMessage(role: .assistant, content: "## Done\n\nSee **this** [page](https://example.com).")
-        XCTAssertEqual(MessageBubble.spokenLabel(reply, voiceOver: true), "Assistant: Done\nSee this page.")
+    func testMovingTheSeekBarUpdatesItsPositionAtOnce() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).wav")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 8000, channels: 1))
+        let silence = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 8000 * 30))
+        silence.frameLength = silence.frameCapacity
+        do { try AVAudioFile(forWriting: url, settings: format.settings).write(from: silence) }
+
+        let player = AudioClipPlayer()
+        player.play(url.path)
+        player.togglePause()
+        defer { player.stop() }
+        let tree = try elements(Color.red.frame(width: 200, height: 20)
+            .seekAccessibility(player, path: url.path, total: 30))
+        let slider = try XCTUnwrap(tree.first { role($0) == "AXSlider" }, "\(tree.map(role))")
+        for expected in ["0:05 of 0:30", "0:10 of 0:30"] {
+            let increment = NSSelectorFromString("accessibilityPerformIncrement")
+            XCTAssertTrue(slider.responds(to: increment))
+            slider.perform(increment)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+            XCTAssertEqual(read(slider, "accessibilityValueDescription") as? String, expected)
+        }
     }
 
-    func testAMessageIsNotCleanedWhileVoiceOverIsOff() {
-        let reply = ChatMessage(role: .assistant, content: "**Done**")
-        XCTAssertEqual(MessageBubble.spokenLabel(reply, voiceOver: false), "Assistant: **Done**")
+    func testASeekBarWithNothingLoadedIsOff() throws {
+        for (path, total) in [("", 0.0), ("/tmp/short.wav", 2), ("/tmp/not-loaded.wav", 90)] {
+            let tree = try elements(Color.red.frame(width: 200, height: 20)
+                .seekAccessibility(AudioClipPlayer(), path: path, total: total))
+            let slider = try XCTUnwrap(tree.first { role($0) == "AXSlider" }, "\(tree.map(role))")
+            XCTAssertEqual(read(slider, "isAccessibilityEnabled") as? Bool ?? read(slider, "accessibilityEnabled") as? Bool, false, path)
+        }
     }
 
     private func parameterRow(_ field: GenerationField, _ value: GenerationDefaults.Value) throws -> [NSObject] {

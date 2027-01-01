@@ -211,7 +211,10 @@ struct ModelPaletteSheet: View {
                                       by: delta, count: matches.count)
         select(index)
         if let index, matches.indices.contains(index) {
-            AccessibilityNotification.Announcement(L10n.text(matches[index].title)).post()
+            // GGUF versions of one model share a title; the detail tells them apart.
+            let row = matches[index]
+            let title = L10n.text(row.title), detail = L10n.text(row.detail)
+            AccessibilityNotification.Announcement(detail.isEmpty ? title : "\(title), \(detail)").post()
         }
         return .handled
     }
