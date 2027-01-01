@@ -1137,7 +1137,7 @@ struct MusicGenView: View {
 
     private func hydrate() {
         let s = MusicGenSettings.load()
-        model = s.resolvedModel(models: server.allModels)
+        model = s.resolvedModel(models: appState.mediaRows())
         lanModel = LanPick.lanId(s.modelId)
         durationSeconds = Double(s.durationSeconds)
         autoLength = s.autoLength

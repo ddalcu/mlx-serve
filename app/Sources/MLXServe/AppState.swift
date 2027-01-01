@@ -576,17 +576,25 @@ class AppState: ObservableObject {
         chatWorkspace = .models(section)
     }
 
-    /// The model a "Use" click named, until its pane selects it. `local` stands in for a server row.
-    var mediaPick: (modality: MediaModality, id: String, local: ModelInfo?)?
+    /// What a media pane resolves a model id against: this Mac's rows, a stand-in for each folder the
+    /// server has not listed, then the network's. `path` is the folder to prefer among same-named ones.
+    func mediaRows(preferring path: String? = nil) -> [ModelInfo] {
+        let folders = localModels.filter { $0.path == path } + localModels.filter { $0.path != path }
+        let standIns = folders.filter { !$0.mediaModelType.isEmpty && !server.hasLocalModel($0.name) }.map {
+            ModelInfo(name: $0.name, quantBits: 0, layers: 0, hiddenSize: 0, vocabSize: 0,
+                      contextLength: 0, modelMaxTokens: 0, architecture: $0.mediaModelType)
+        }
+        // A peer's row with the same id must not stand in for this Mac's folder.
+        return server.allModels.filter { $0.lanPeer == nil } + standIns + server.allModels.filter { $0.lanPeer != nil }
+    }
+
+    /// The model a "Use" click named, until its pane selects it.
+    var mediaPick: (modality: MediaModality, id: String, path: String?)?
 
     /// `path` names a pack on disk: the server's own id for it wins over the folder's name.
     func pickMediaModel(_ modality: MediaModality, id: String, path: String? = nil) {
         let served = path.flatMap { ModelSettingsApply.row(for: $0, in: server.allModels.filter { $0.lanPeer == nil })?.name }
-        let local = localModels.first { $0.path == path }.map {
-            ModelInfo(name: served ?? id, quantBits: 0, layers: 0, hiddenSize: 0, vocabSize: 0,
-                      contextLength: 0, modelMaxTokens: 0, architecture: $0.mediaModelType)
-        }
-        mediaPick = (modality, served ?? id, local)
+        mediaPick = (modality, served ?? id, path)
     }
 
     /// The preset `modality`'s pane should select, once. A pick nothing here knows stays pending until the server lists it.
@@ -594,12 +602,9 @@ class AppState: ObservableObject {
                                                    custom: (String, [ModelInfo]) -> P?) -> P? {
         guard let pick = mediaPick, pick.modality == modality else { return nil }
         let id = pick.id
-        var rows = server.allModels
-        // First: a peer's row with the same id must not stand in for this Mac's folder.
-        if let local = pick.local, !server.hasLocalModel(id) { rows.insert(local, at: 0) }
         // A flat (pre org/name) folder is known by the repo's last component alone.
         guard let preset = catalog.first(where: { $0.repo == id || (!id.contains("/") && $0.repo.hasSuffix("/" + id)) })
-                ?? custom(id, rows) else { return nil }
+                ?? custom(id, mediaRows(preferring: pick.path)) else { return nil }
         mediaPick = nil
         return preset
     }

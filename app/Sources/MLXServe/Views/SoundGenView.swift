@@ -274,7 +274,7 @@ struct SoundGenView: View {
 
     private func hydrate() {
         let s = SoundGenSettings.load()
-        model = s.resolvedModel(models: server.allModels)
+        model = s.resolvedModel(models: appState.mediaRows())
         lanModel = LanPick.lanId(s.modelId)
         prompt = s.prompt
         durationSeconds = min(max(s.durationSeconds, model.durationRange.lowerBound), model.durationRange.upperBound)

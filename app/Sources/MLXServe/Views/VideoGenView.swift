@@ -2534,7 +2534,7 @@ struct VideoGenView: View {
 
     private func hydrate() {
         let s = VideoGenSettings.load()
-        model = s.resolvedModel(models: server.allModels)
+        model = s.resolvedModel(models: appState.mediaRows())
         lanModel = LanPick.lanId(s.modelId)
         quality = s.quality
         // The fields are the canvas now. A blob from a build that stored a

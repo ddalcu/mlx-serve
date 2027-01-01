@@ -1034,7 +1034,7 @@ struct ImageGenView: View {
     /// doesn't reapply preset defaults over them.
     private func hydrate() {
         let s = ImageGenSettings.load()
-        model = s.resolvedModel(models: server.allModels)
+        model = s.resolvedModel(models: appState.mediaRows())
         lanModel = LanPick.lanId(s.modelId)
         quality = s.quality
         // The fields are the canvas. A blob that stored a PRESET row rather

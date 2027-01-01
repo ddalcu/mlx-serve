@@ -6,17 +6,20 @@ import XCTest
 @MainActor
 final class UseMediaModelTests: XCTestCase {
     private let keys = ["imageGenSettings", "videoGenSettings", "audioGenSettings",
-                        "musicGenSettings", "soundGenSettings", "model3dGenSettings"]
-    private var saved: [String: Data] = [:]
+                        "musicGenSettings", "soundGenSettings", "model3dGenSettings", "customModelPath"]
+    private var saved: [String: Any] = [:]
 
     override func setUp() {
         super.setUp()
         _ = NSApplication.shared
-        saved = keys.reduce(into: [:]) { $0[$1] = UserDefaults.standard.data(forKey: $1) }
+        saved = keys.reduce(into: [:]) { $0[$1] = UserDefaults.standard.object(forKey: $1) }
         keys.forEach { UserDefaults.standard.removeObject(forKey: $0) }
+        // Enough for any pack, so Generate starts on a small Mac too.
+        RAMChecker.totalGBOverride = 512
     }
 
     override func tearDown() {
+        RAMChecker.totalGBOverride = nil
         keys.forEach { UserDefaults.standard.set(saved[$0], forKey: $0) }
         super.tearDown()
     }
@@ -53,10 +56,13 @@ final class UseMediaModelTests: XCTestCase {
         try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
         try #"{"model_type":"\#(modelType)"}"#.write(toFile: dir + "/config.json", atomically: true, encoding: .utf8)
         try Data(count: 2 << 20).write(to: URL(fileURLWithPath: dir + "/model.safetensors"))
-        let found = DownloadManager.dualLayoutModels(atRoot: root, idPrefix: "custom:", source: .custom)
-        let model = try XCTUnwrap(found.first)
-        app.localModels = found
-        return (model, root)
+        app.downloads.customRoot = root
+        app.refreshModels()
+        let folder = "/" + (root as NSString).lastPathComponent + "/" + id
+        func scanned() -> LocalModel? { app.localModels.first { $0.path.hasSuffix(folder) } }
+        let deadline = Date().addingTimeInterval(60)
+        while scanned() == nil && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.05)) }
+        return (try XCTUnwrap(scanned()), root)
     }
 
     private func use(_ modality: MediaModality, _ id: String, _ modelType: String, _ app: AppState) throws -> String {
@@ -112,6 +118,101 @@ final class UseMediaModelTests: XCTestCase {
             XCTAssertEqual(s.modelId, preset.repo)
             XCTAssertEqual(s.steps, preset.settings(preset.defaultQuality).steps, preset.repo)
             XCTAssertEqual(s.resolvedModel(models: [row(preset.repo, modelType)]).variant, preset.variant)
+        }
+    }
+
+    private func find<T: NSView>(_ type: T.Type, in view: NSView) -> T? {
+        (view as? T) ?? view.subviews.lazy.compactMap { self.find(type, in: $0) }.first
+    }
+
+    private func typeIntoTheDraft(_ window: NSWindow) {
+        guard let editor = window.contentView.flatMap({ find(NSTextView.self, in: $0) }) else {
+            return XCTFail("no text box to edit")
+        }
+        window.makeFirstResponder(editor)
+        editor.insertText("edited", replacementRange: editor.selectedRange())
+        settle()
+    }
+
+    /// Visits the pane, leaves, comes back and edits: the saved model must still be the custom one.
+    private func editOnReturn<V: View>(_ view: V, _ app: AppState, key: String, _ id: String,
+                                       file: StaticString = #filePath, line: UInt = #line) {
+        mount(view, app)
+        mount(view, app, then: typeIntoTheDraft)
+        let blob = UserDefaults.standard.data(forKey: key).flatMap { String(data: $0, encoding: .utf8) } ?? ""
+        let model = (try? JSONSerialization.jsonObject(with: Data(blob.utf8)) as? [String: Any])?["modelId"]
+        XCTAssertTrue(blob.contains("edited"), "the edit was not saved", file: file, line: line)
+        XCTAssertEqual(model as? String, id, file: file, line: line)
+    }
+
+    func testASavedCustomModelSurvivesReturningToItsPane() throws {
+        let app = AppState(startServerAtLaunch: false)
+
+        _ = try onDisk("me/my-krea", "krea2_turbo", app)
+        var image = ImageGenSettings()
+        image.modelId = "me/my-krea"
+        image.save()
+        editOnReturn(ImageGenView().environmentObject(app.imageGen), app, key: "imageGenSettings", "me/my-krea")
+
+        _ = try onDisk("me/my-h3", "minimax_h3", app)
+        var video = VideoGenSettings()
+        video.modelId = "me/my-h3"
+        video.save()
+        editOnReturn(VideoGenView().environmentObject(app.videoGen), app, key: "videoGenSettings", "me/my-h3")
+
+        _ = try onDisk("me/my-tts", "qwen3_tts", app)
+        var voice = AudioGenSettings()
+        voice.modelId = "me/my-tts"
+        voice.save()
+        editOnReturn(VoiceGenView().environmentObject(app.audioGen), app, key: "audioGenSettings", "me/my-tts")
+
+        _ = try onDisk("me/my-yue", "yue2", app)
+        var music = MusicGenSettings()
+        music.modelId = "me/my-yue"
+        music.save()
+        editOnReturn(MusicGenView().environmentObject(app.musicGen), app, key: "musicGenSettings", "me/my-yue")
+
+        _ = try onDisk("me/my-sfx", "stable_audio3", app)
+        var sound = SoundGenSettings()
+        sound.modelId = "me/my-sfx"
+        sound.save()
+        editOnReturn(SoundGenView().environmentObject(app.soundGen), app, key: "soundGenSettings", "me/my-sfx")
+
+        // No text box here: the edit is the mesh resolution, under Advanced.
+        _ = try onDisk("me/my-mesh", "hunyuan3d", app)
+        var mesh = Model3DGenSettings()
+        mesh.modelId = "me/my-mesh"
+        mesh.showAdvanced = true
+        mesh.save()
+        let pane = Model3DGenView().environmentObject(app.model3dGen)
+        mount(pane, app)
+        mount(pane, app) { window in
+            guard let control = window.contentView.flatMap({ find(NSSegmentedControl.self, in: $0) }) else {
+                return XCTFail("no resolution control")
+            }
+            control.selectedSegment = 1
+            control.sendAction(control.action, to: control.target)
+            settle()
+        }
+        XCTAssertEqual(Model3DGenSettings.load().resolution, 256, "the edit was not saved")
+        XCTAssertEqual(Model3DGenSettings.load().modelId, "me/my-mesh")
+    }
+
+    func testTheServersRowWinsAndAPeersCopyNeverStandsIn() throws {
+        let app = AppState(startServerAtLaunch: false)
+        _ = try onDisk("me/my-krea", "krea2_turbo", app)
+        var peer = row("me/my-krea@studio", "krea2_turbo")
+        peer.lanPeer = "studio"
+        var other = peer
+        other.architecture = "krea2_raw"
+        for (rows, family) in [([other], ImageModelPreset.krea2Turbo),
+                               ([peer, row("me/my-krea", "krea2_raw")], .krea2Raw)] {
+            UserDefaults.standard.removeObject(forKey: "imageGenSettings")
+            app.server.allModels = rows
+            app.pickMediaModel(.image, id: "me/my-krea")
+            mount(ImageGenView().environmentObject(app.imageGen), app)
+            XCTAssertEqual(ImageGenSettings.load().modelId, "me/my-krea")
+            XCTAssertEqual(ImageGenSettings.load().steps, family.settings(family.defaultQuality).steps)
         }
     }
 

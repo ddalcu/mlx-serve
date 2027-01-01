@@ -203,7 +203,7 @@ struct VoiceGenView: View {
             adoptUsePick()
             let s = AudioGenSettings.load()
             guard lanModel == nil, model.id != s.modelId else { return }
-            let resolved = s.resolvedModel(models: server.allModels)
+            let resolved = s.resolvedModel(models: appState.mediaRows())
             if resolved.id != model.id {
                 hydrating = true
                 model = resolved
@@ -695,7 +695,7 @@ struct VoiceGenView: View {
 
     private func hydrate() {
         let s = AudioGenSettings.load()
-        model = s.resolvedModel(models: server.allModels)
+        model = s.resolvedModel(models: appState.mediaRows())
         lanModel = LanPick.lanId(s.modelId)
         keepResident = s.keepResident
         text = s.text
