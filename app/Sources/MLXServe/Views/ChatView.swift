@@ -2082,6 +2082,8 @@ struct ChatDetailView: View {
     /// composer — the binding stays blind to it, so this reports it.
     @State private var composerHasMarkedText = false
     @State private var composer = ComposerHandle()
+    /// The chat whose draft the composer holds; nil while it is off screen.
+    @State private var draftChat: UUID?
     /// The chat the microphone was started in.
     @State private var recordingChat: UUID?
     /// Where ↑/↓ have walked back to in this chat's own history. Per-tab state
@@ -3117,18 +3119,12 @@ struct ChatDetailView: View {
             watchPaste()
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
-            stashDraft(for: sessionId)
-        }
-        .onReceive(appState.composerDrafts.arrivals) { arrival in
-            guard arrival.chat == sessionId else { return }
-            pendingImages += arrival.items.images
-            pendingDocs += arrival.items.docs
-            pendingVideos += arrival.items.videos
-            pendingAudio += arrival.items.audio
-            arrival.taken = true
+            stashDraft()
         }
         .onDisappear {
-            stashDraft(for: sessionId)
+            stashDraft()
+            // A closed window keeps this view alive; what it holds is stale from here on.
+            draftChat = nil
             // Generation lives on the app-level engine now — closing the chat
             // window must NOT cancel an in-flight turn (the voice assistant may
             // be driving it with no window open). Only tear down this view's
@@ -3195,8 +3191,9 @@ struct ChatDetailView: View {
         }
         // Ahead of the handlers below, which put a steering note into the field:
         // it must land on the incoming chat's draft, not the outgoing one's.
-        .onChange(of: sessionId) { old, _ in
-            stashDraft(for: old)
+        .onChange(of: sessionId) { _, _ in
+            pendingIntentPrompt = nil
+            stashDraft()
             restoreDraft()
         }
         .onChange(of: composerState) { _, state in
@@ -4027,7 +4024,8 @@ struct ChatDetailView: View {
 
     // MARK: - Drafts
 
-    private func stashDraft(for id: UUID) {
+    private func stashDraft() {
+        guard let id = draftChat else { return }
         // Ahead of the guard: a composition left live would commit into the next draft.
         let text = composer.commitComposition() ?? inputText
         inputText = text
@@ -4038,6 +4036,15 @@ struct ChatDetailView: View {
     }
 
     private func restoreDraft() {
+        draftChat = sessionId
+        appState.composerDrafts.onScreen = { items, chat in
+            guard chat == draftChat else { return false }
+            pendingImages += items.images
+            pendingDocs += items.docs
+            pendingVideos += items.videos
+            pendingAudio += items.audio
+            return true
+        }
         let draft = appState.composerDrafts.draft(for: sessionId)
         inputText = draft.text
         composer.swapDraft(to: draft.text)
@@ -4062,6 +4069,7 @@ struct ChatDetailView: View {
         guard !text.isEmpty else { return }
         chatEngine.setSteeringNote(text, for: sessionId)
         inputText = ""
+        stashDraft()
         composerWalk = .idle
     }
 

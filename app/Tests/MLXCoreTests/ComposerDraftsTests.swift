@@ -42,10 +42,9 @@ final class ComposerDraftsTests: XCTestCase {
         XCTAssertEqual(drafts.draft(for: a).docs, docs)
         XCTAssertEqual(drafts.draft(for: a).text, "typed")
 
-        let composer = drafts.arrivals.sink { if $0.chat == b { $0.taken = true } }
+        drafts.onScreen = { _, chat in chat == b }
         drafts.attach(ComposerDraft(docs: docs), to: b)
         XCTAssertTrue(drafts.draft(for: b).isEmpty, "the composer holds it now")
-        composer.cancel()
     }
 
     @MainActor

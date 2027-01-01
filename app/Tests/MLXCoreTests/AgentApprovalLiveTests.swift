@@ -523,6 +523,94 @@ extension ToolsToggleLiveTests {
         XCTAssertEqual(attached(appState, b), 0)
     }
 
+    private func pressReturn(in tv: NSTextView) {
+        tv.doCommand(by: #selector(NSResponder.insertNewline(_:)))
+    }
+
+    func testTheToolsQuestionDoesNotFollowToAnotherChat() async throws {
+        let (appState, a, b, window) = try await twoChats()
+        defer { window.close(); appState.chatEngine.stop() }
+        appState.serverOptions.toolsOnlyWhenAsked = false
+        appState.composerDrafts.stash(ComposerDraft(text: "b draft"), for: b)
+        appState.chatSessions[try XCTUnwrap(appState.chatSessions.firstIndex { $0.id == a })].mode = .chat
+        try await open(b, appState)
+        try await open(a, appState)
+
+        let tv = try composer(in: window)
+        enter("run the tests", in: tv)
+        pressReturn(in: tv)
+        try await waitUntil(10, "the question") { sheet(on: window) != nil }
+        try await open(b, appState)
+        XCTAssertNil(sheet(on: window), "it asks about A's message")
+        XCTAssertEqual(try composer(in: window).string, "b draft")
+    }
+
+    func testANoteHandedToTheAgentIsNotKeptAsADraft() async throws {
+        let (dir, _) = try workspace()
+        let appState = try windowApp(script: [["content": "done", "delay": 8], ["content": "done"]])
+        let a = agentChat(appState, dir: dir, title: "A")
+        let b = agentChat(appState, dir: dir, title: "B")
+        let window = chatWindow(appState)
+        defer { window.close(); appState.chatEngine.stop() }
+        try await open(b, appState)
+        let doc = PendingTextDoc(name: "n.txt", text: "x", kind: .text)
+        appState.composerDrafts.stash(ComposerDraft(text: "also check the tests", docs: [doc]), for: a)
+        try await open(a, appState)
+        XCTAssertEqual(ComposerDrafts().draft(for: a).text, "also check the tests", "saved")
+
+        try await regenerate(a, appState, window)
+        pressReturn(in: try composer(in: window))
+        try await Task.sleep(nanoseconds: 300_000_000)
+        XCTAssertEqual(ComposerDrafts().draft(for: a).text, "", "a relaunch must not bring it back")
+        XCTAssertEqual(appState.composerDrafts.draft(for: a).docs, [doc])
+    }
+
+    func testAWaitingNoteGoesIntoItsOwnChatAfterABusyOne() async throws {
+        let (dir, _) = try workspace()
+        let appState = try windowApp(script: [["content": "done", "delay": 8]])
+        let a = agentChat(appState, dir: dir, title: "A")
+        let b = agentChat(appState, dir: dir, title: "B")
+        let window = chatWindow(appState)
+        defer { window.close(); appState.chatEngine.stop() }
+        try await open(a, appState)
+        appState.composerDrafts.stash(ComposerDraft(text: "b draft"), for: b)
+        try await regenerate(a, appState, window)
+        enter("a draft", in: try composer(in: window))
+        appState.chatEngine.setSteeringNote("for b", for: b)
+
+        XCTAssertEqual(appState.chatEngine.activeTurnSessionIds, [a], "A is still busy")
+        try await open(b, appState)
+        XCTAssertEqual(try composer(in: window).string, "for b\n\nb draft")
+        XCTAssertEqual(appState.composerDrafts.draft(for: a).text, "a draft")
+        try await open(a, appState)
+        XCTAssertEqual(try composer(in: window).string, "a draft")
+    }
+
+    /// What closing the app's window does to its views: they disappear, keep their state, and come back.
+    private func closedMeanwhile(_ window: NSWindow, _ body: () async throws -> Void) async throws {
+        let host = window.contentViewController
+        window.contentViewController = nil
+        try await Task.sleep(nanoseconds: 500_000_000)
+        try await body()
+        window.contentViewController = host
+        window.setContentSize(NSSize(width: 1160, height: 780))
+        try await Task.sleep(nanoseconds: 700_000_000)
+    }
+
+    func testAnAttachmentFinishingWhileTheWindowIsClosedIsKeptForItsChat() async throws {
+        for switching in [false, true] {
+            let (appState, a, b, window) = try await twoChats()
+            defer { window.close() }
+            try pasteRecording(appState, window)
+            try await closedMeanwhile(window) {
+                try await Task.sleep(nanoseconds: 3_000_000_000)
+                if switching { appState.activeChatId = b }
+            }
+            try await open(b, appState)
+            XCTAssertEqual(attached(appState, a), 1, "another chat opened while closed: \(switching)")
+        }
+    }
+
     /// Drops a picture on the middle of the chat, the way a drag ends.
     private func dropPicture(on window: NSWindow) throws {
         let bitmap = try XCTUnwrap(NSBitmapImageRep(
