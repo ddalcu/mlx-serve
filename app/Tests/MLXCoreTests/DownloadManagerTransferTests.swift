@@ -883,11 +883,11 @@ final class HuggingFaceStubProtocol: URLProtocol {
 
     /// Several repos at once — for a download that pulls a companion (a Gemma 4
     /// model and its assistant drafter).
-    static func serve(repos: [String: [(String, Data)]]) {
+    static func serve(repos: [String: [(String, Data)]], throttle: Bool = false) {
         lock.lock(); defer { lock.unlock() }
         self.generation &+= 1
         self.repos = repos
-        self.throttle = false
+        self.throttle = throttle
         self.shardChunkFailuresLeft = 0
         self.listingsLeft = nil
         self.recorded = []
@@ -1086,6 +1086,46 @@ final class DownloadLandedNotificationTests: XCTestCase {
         XCTAssertEqual(notified, 1)
     }
 
+    func testAFailedDownloadBesideABundleDoesNotRescanBeforeTheBundleLands() async throws {
+        final class QuietDownloadManager: DownloadManager {
+            override func presentFailureAlert(repoId: String, message: String) {}
+        }
+        let files = [("config.json", Data(#"{"model_type":"llama"}"#.utf8)),
+                     ("model.safetensors", Data(count: 4 << 20))]
+        HuggingFaceStubProtocol.serve(repos: ["acme/one": files, "acme/two": files], throttle: true)
+        let manager = QuietDownloadManager(modelsRoot: tempRoot)
+        var notified = 0
+        manager.onModelsLanded = { notified += 1 }
+        let parts = ["acme/one", "acme/two"].map {
+            MediaComponent(repo: $0, selection: .chatDefault, readyMarkers: ["config.json"])
+        }
+        let bundle = MediaBundle(id: "pair", displayName: "Pair", components: parts, sizeEstimateGB: 0)
+
+        let firstLanded = expectation(description: "the first component lands")
+        firstLanded.assertForOverFulfill = false
+        let watch = manager.$downloads.sink {
+            if $0["acme/one"]?.status == .completed { firstLanded.fulfill() }
+        }
+        defer { watch.cancel() }
+        var bundleDone = false
+        manager.startBundle(bundle) { bundleDone = true }
+        await fulfillment(of: [firstLanded], timeout: 30)
+
+        let failed = expectation(description: "the unrelated download fails")
+        manager.start(repoId: "acme/missing") { failed.fulfill() }
+        await fulfillment(of: [failed], timeout: 30)
+
+        XCTAssertEqual(manager.downloads["acme/missing"]?.status, .failed)
+        XCTAssertFalse(bundleDone, "the second component is still transferring")
+        XCTAssertEqual(notified, 0, "the bundle has not landed yet")
+
+        for _ in 0..<300 where !bundleDone {
+            try await Task.sleep(nanoseconds: 100_000_000)
+        }
+        XCTAssertTrue(bundleDone)
+        XCTAssertEqual(notified, 1, "exactly one rescan, when the whole bundle lands")
+    }
+
     func testAPlainDownloadNotifiesAndAFailedOneDoesNot() async {
         /// The real alert is modal: it would wait for a click.
         final class QuietDownloadManager: DownloadManager {
@@ -1261,7 +1301,11 @@ private final class LoopbackRecorder: @unchecked Sendable {
         return seen
     }
 
-    init() throws { listener = try NWListener(using: .tcp, on: .any) }
+    init() throws {
+        let params = NWParameters.tcp
+        params.requiredLocalEndpoint = NWEndpoint.hostPort(host: NWEndpoint.Host("127.0.0.1"), port: .any)
+        listener = try NWListener(using: params)
+    }
 
     func start() async throws -> UInt16 {
         listener.newConnectionHandler = { [weak self] connection in

@@ -26,15 +26,19 @@ class DownloadManager: ObservableObject {
     /// Cancel button can interrupt them. Removed in the wrapper's `defer`.
     private var activeTasks: [String: Task<Void, Never>] = [:] {
         didSet {
-            guard landedSinceNotify, activeTasks.count < oldValue.count else { return }
-            landedSinceNotify = false
+            var landed = false
+            for key in oldValue.keys where activeTasks[key] == nil {
+                if landedTasks.remove(key) != nil { landed = true }
+            }
+            guard landed else { return }
             onModelsLanded?()
         }
     }
 
     /// Fires once when a transfer task ends with files landed (a multi-part bundle is one task).
     var onModelsLanded: (() -> Void)?
-    private var landedSinceNotify = false
+    /// Task keys whose transfer landed files, consumed when that task leaves `activeTasks`.
+    private var landedTasks: Set<String> = []
 
     struct DownloadState: Equatable {
         /// Fraction of the WHOLE transfer: bytes banked across every file
@@ -1026,7 +1030,6 @@ class DownloadManager: ObservableObject {
 
             downloads[repoId] = DownloadState(progress: 1.0, status: .completed, statusText: "Complete",
                                                fileIndex: neededFiles.count, fileCount: neededFiles.count)
-            landedSinceNotify = true
             bundleFetches[repoId] = nil
         } catch {
             // User-cancelled? Skip the .failed row + alert — `start()`'s
@@ -1067,6 +1070,7 @@ class DownloadManager: ObservableObject {
         latestStart[repoId] = id
         let task = Task { @MainActor [weak self] in
             await self?.download(repoId: repoId)
+            if let self, self.downloads[repoId]?.status == .completed { self.landedTasks.insert(repoId) }
             self?.finalizeIfCancelled(repoId: repoId)
             await self?.autoFillSocket(for: repoId)
             await self?.fetchCompanions(for: repoId)
@@ -1178,6 +1182,7 @@ class DownloadManager: ObservableObject {
         let task = Task { @MainActor [weak self] in
             guard let self else { return }
             let ok = await self.fetchGem(gem, modelDir: modelDir, alertOnFailure: true)
+            if ok { self.landedTasks.insert(key) }
             if Task.isCancelled { self.removeGemPartials(gem, modelDir: modelDir) }
             self.gemFetches.remove(key)
             self.activeTasks.removeValue(forKey: key)
@@ -1324,6 +1329,7 @@ class DownloadManager: ObservableObject {
                                 selection: FileSelection(keepSafetensors: [fileName]),
                                 alertOnFailure: true,
                                 destDirOverride: packDir)
+            if self.downloads[repoId]?.status == .completed { self.landedTasks.insert(repoId) }
             self.finalizeCancelledPackFile(repoId: repoId, fileName: fileName, packDir: packDir)
             self.packFileFetches.remove(repoId)
             self.activeTasks.removeValue(forKey: repoId)
@@ -1379,6 +1385,7 @@ class DownloadManager: ObservableObject {
                 let files = PackUpdateCheck.wanted(await self.fetchListing(repoId: repo) ?? [], selection: check.selection).map(\.0)
                 if !files.isEmpty {
                     await self.downloadGguf(repoId: repo, files: files, destDirOverride: dir)
+                    if self.downloads[repo]?.status == .completed { self.landedTasks.insert(repo) }
                 } else if !Task.isCancelled {
                     // Nothing to fetch with: the row must not stay "downloading".
                     let why = "Could not reach Hugging Face."
@@ -1388,6 +1395,7 @@ class DownloadManager: ObservableObject {
             default:
                 for sel in Self.fileSelections(check.selection) {
                     await self.download(repoId: repo, selection: sel, destDirOverride: dir)
+                    if self.downloads[repo]?.status == .completed { self.landedTasks.insert(repo) }
                     if Task.isCancelled || self.downloads[repo]?.status != .completed { break }
                 }
             }
@@ -1505,6 +1513,7 @@ class DownloadManager: ObservableObject {
                     self.bundleFetches[comp.repo] = !FileManager.default.fileExists(atPath: self.newLayoutDir(for: comp.repo))
                 }
                 await self.download(repoId: comp.repo, selection: comp.selection)
+                if self.downloads[comp.repo]?.status == .completed { self.landedTasks.insert(bundle.id) }
                 if Task.isCancelled { break }
                 if self.downloads[comp.repo]?.status == .failed { break }
             }
@@ -1626,6 +1635,7 @@ class DownloadManager: ObservableObject {
         let task = Task { @MainActor [weak self] in
             guard let self else { return }
             await self.downloadGguf(repoId: repoId, files: quant.allFiles)
+            if self.downloads[repoId]?.status == .completed { self.landedTasks.insert(repoId) }
             self.finalizeIfCancelledGguf(repoId: repoId, shards: quant.allFiles)
             self.activeTasks.removeValue(forKey: repoId)
             onFinish()
@@ -1650,6 +1660,7 @@ class DownloadManager: ObservableObject {
         let task = Task { @MainActor [weak self] in
             guard let self else { return }
             await self.download(repoId: repoId, selection: .mlxVariant(variant.folder), destRepoId: dest)
+            if self.downloads[repoId]?.status == .completed { self.landedTasks.insert(repoId) }
             self.finalizeIfCancelledVariant(repoId: repoId, dest: dest)
             self.activeTasks.removeValue(forKey: repoId)
             onFinish()
@@ -1980,7 +1991,6 @@ class DownloadManager: ObservableObject {
             }
 
             downloads[repoId] = DownloadState(progress: 1.0, status: .completed, statusText: "Complete", fileIndex: shards.count, fileCount: shards.count)
-            landedSinceNotify = true
         } catch {
             if Task.isCancelled { return }
             let message = error.localizedDescription
