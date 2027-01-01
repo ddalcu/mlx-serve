@@ -467,7 +467,7 @@ struct VoiceGenView: View {
                                     .buttonStyle(.borderless).plainLabel("Preview reference")
                             }
                             Button { clearReference() } label: { Image(systemName: "xmark.circle.fill") }
-                                .buttonStyle(.borderless).foregroundStyle(.secondary).hoverCard("Clear reference")
+                                .buttonStyle(.borderless).foregroundStyle(.secondary).hoverCard(.clearReference(url))
                         }
                     }
                 }

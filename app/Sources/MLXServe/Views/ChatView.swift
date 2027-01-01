@@ -215,7 +215,8 @@ private struct AttachmentPreviewRow: View {
                 }
                 ForEach(Array(audio.enumerated()), id: \.offset) { idx, clip in
                     fileChip(idx: idx, name: clip.name, detail: L10n.format("Audio · %.1fs", clip.durationSeconds),
-                             icon: "waveform", tint: .purple) { audio.remove(at: idx) }
+                             icon: "waveform", tint: .purple,
+                             card: .removeAttachment(clip)) { audio.remove(at: idx) }
                 }
             }
         }
@@ -223,7 +224,8 @@ private struct AttachmentPreviewRow: View {
     }
 
     @ViewBuilder
-    private func removeButton(_ action: @escaping () -> Void) -> some View {
+    private func removeButton(_ card: HoverCard = HoverCard(title: L10n.text("Remove")),
+                              _ action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: "xmark.circle.fill")
                 .font(.app(.body))
@@ -231,7 +233,7 @@ private struct AttachmentPreviewRow: View {
                 .background(Circle().fill(.black.opacity(0.5)))
         }
         .buttonStyle(.plain)
-        .hoverCard("Remove")
+        .hoverCard(card)
         .offset(x: 4, y: -4)
     }
 
@@ -248,7 +250,9 @@ private struct AttachmentPreviewRow: View {
     }
 
     @ViewBuilder
-    private func fileChip(idx: Int, name: String, detail: String, icon: String, tint: Color, remove: @escaping () -> Void) -> some View {
+    private func fileChip(idx: Int, name: String, detail: String, icon: String, tint: Color,
+                          card: HoverCard = HoverCard(title: L10n.text("Remove")),
+                          remove: @escaping () -> Void) -> some View {
         ZStack(alignment: .topTrailing) {
             HStack(spacing: 6) {
                 Image(systemName: icon)
@@ -274,7 +278,7 @@ private struct AttachmentPreviewRow: View {
             .frame(maxWidth: 200, minHeight: 56, maxHeight: 56)
             .background(Color.secondary.opacity(0.15))
             .clipShape(RoundedRectangle(cornerRadius: 10))
-            removeButton(remove)
+            removeButton(card, remove)
         }
     }
 }
@@ -3657,7 +3661,7 @@ struct ChatDetailView: View {
             if let pcm = recorder.stop(), pcm.count >= 4 {
                 // The chips print the duration themselves; a name carrying it too read
                 // "Recording · 4s · 3.8s" and would land in the filename.
-                pendingAudio.append(ChatAudio(name: "Recording", pcm: pcm))
+                pendingAudio.append(ChatAudio(name: ChatAudio.recordingName, pcm: pcm))
             }
             return
         }

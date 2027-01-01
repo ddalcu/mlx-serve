@@ -32,6 +32,22 @@ final class HoverCardTests: XCTestCase {
     }
 
     /// A window spread over two displays: the card belongs on the control's one.
+    func testRemovingAClipRecordedHereSaysItIsDeleted() throws {
+        XCTAssertNotNil(HoverCard.removeAttachment(ChatAudio(name: ChatAudio.recordingName, pcm: Data())).warning)
+        XCTAssertNil(HoverCard.removeAttachment(ChatAudio(name: "Recording.wav", pcm: Data())).warning)
+
+        let pcm = [Float](repeating: 0.1, count: 1600).withUnsafeBufferPointer { Data(buffer: $0) }
+        let recorded = try AudioReference.normalizedReferenceWav(fromRecordedPCM: pcm)
+        let chosen = try AudioReference.normalizedReferenceWav(fromFile: recorded)
+        defer { for url in [recorded, chosen] { try? FileManager.default.removeItem(at: url) } }
+        XCTAssertNotNil(HoverCard.clearReference(recorded).warning)
+        XCTAssertNil(HoverCard.clearReference(chosen).warning, "a chosen file's original stays")
+    }
+
+    func testStoppingTheSandboxSaysEverythingInItStops() {
+        XCTAssertEqual(HoverCard.stopSandbox.warning?.contains("everything"), true)
+    }
+
     func testTheCardUsesTheScreenUnderTheMiddleOfTheControl() {
         let screens = [(frame: CGRect(x: 0, y: 0, width: 1000, height: 800),
                         visible: CGRect(x: 0, y: 0, width: 1000, height: 775)),

@@ -3033,7 +3033,8 @@
 "Agent Sandbox: the RAM its virtual machine is using." = "Agent 沙盒：其虚拟机正在使用的内存。";
 "Stop the Agent Sandbox" = "停止 Agent 沙盒";
 "The next sandboxed command starts it again." = "下一条沙盒命令会重新启动它。";
-"Ends any terminal session running in it." = "会结束其中运行的所有终端会话。";
+"Stops everything running in it, including terminal sessions." = "其中运行的所有内容都会停止，包括终端会话。";
+"The recording is deleted." = "录音将被删除。";
 "Start the Agent Sandbox" = "启动 Agent 沙盒";
 "Voice chat silence" = "语音对话静音等待时间";
 "How long hands-free voice chat waits after you stop speaking before sending your turn." = "免提语音对话中，停止说话后等待多久再发送本轮内容。";

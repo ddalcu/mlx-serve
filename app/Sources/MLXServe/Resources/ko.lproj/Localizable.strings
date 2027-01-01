@@ -2605,7 +2605,8 @@
 "Agent Sandbox: the RAM its virtual machine is using." = "에이전트 샌드박스: 가상 머신이 사용 중인 RAM입니다.";
 "Stop the Agent Sandbox" = "에이전트 샌드박스 중지";
 "The next sandboxed command starts it again." = "다음 샌드박스 명령이 다시 시작합니다.";
-"Ends any terminal session running in it." = "실행 중인 터미널 세션이 모두 종료됩니다.";
+"Stops everything running in it, including terminal sessions." = "터미널 세션을 포함해 안에서 실행 중인 모든 작업이 중단됩니다.";
+"The recording is deleted." = "녹음이 삭제됩니다.";
 "Start the Agent Sandbox" = "에이전트 샌드박스 시작";
 "Voice chat silence" = "음성 대화 무음 대기 시간";
 "How long hands-free voice chat waits after you stop speaking before sending your turn." = "핸즈프리 음성 대화에서 말이 끝난 후 메시지를 보내기까지 기다리는 시간입니다.";

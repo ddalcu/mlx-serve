@@ -74,6 +74,22 @@ extension HoverCard {
         HoverCard(title: L10n.text("Cancel generation"), warning: L10n.text("The unfinished track is lost."))
     }
 
+    static func removeAttachment(_ clip: ChatAudio) -> HoverCard {
+        HoverCard(title: L10n.text("Remove"),
+                  warning: clip.name == ChatAudio.recordingName ? L10n.text("The recording is deleted.") : nil)
+    }
+
+    static func clearReference(_ clip: URL) -> HoverCard {
+        HoverCard(title: L10n.text("Clear reference"),
+                  warning: AudioReference.isRecording(clip) ? L10n.text("The recording is deleted.") : nil)
+    }
+
+    static var stopSandbox: HoverCard {
+        HoverCard(title: L10n.text("Stop the Agent Sandbox"),
+                  body: L10n.text("The next sandboxed command starts it again."),
+                  warning: L10n.text("Stops everything running in it, including terminal sessions."))
+    }
+
     static func removeProvider(_ entry: ProviderEntry) -> HoverCard {
         let blank = entry.url.isEmpty && entry.apiKey.isEmpty && entry.apiKeyEnv.isEmpty
         return HoverCard(title: L10n.text("Remove this provider"),
