@@ -34,7 +34,7 @@ enum APIError: LocalizedError {
                 Your prompt + tool definitions are larger than the model's context window. Try one of:
                   • Increase context size: Settings ▸ Server ▸ Context size (needs more RAM)
                   • Use a model with a larger context window
-                  • Disable some MCP servers (right-click the puzzle icon ▸ MCP Marketplace…) or turn Tools off
+                  • Disable some MCP servers (in a chat without an agent, right-click the puzzle icon ▸ MCP Marketplace…) or turn Tools off
                 """
             }
             if detail.isEmpty {

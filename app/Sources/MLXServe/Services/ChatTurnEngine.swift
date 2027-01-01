@@ -1042,7 +1042,7 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
                         .map { "• **\($0.key)**: \($0.value)" }
                         .joined(separator: "\n")
                     let hint = self.mcpManager.sessions.isEmpty
-                        ? "No MCP servers are connected — the model has no MCP tools available for this turn. Right-click the puzzle icon ▸ MCP Marketplace… to fix or disable broken servers."
+                        ? "No MCP servers are connected — the model has no MCP tools available for this turn. In a chat without an agent, right-click the puzzle icon ▸ MCP Marketplace… to fix or disable broken servers."
                         : "Some MCP servers couldn't start. The model will only see tools from the ones that did connect."
                     let warning = ChatMessage(
                         role: .assistant,
