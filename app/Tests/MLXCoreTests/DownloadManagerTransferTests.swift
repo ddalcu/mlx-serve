@@ -1104,6 +1104,48 @@ final class DownloadLandedNotificationTests: XCTestCase {
         XCTAssertEqual(notified, 1)
     }
 
+    func testARestartedDownloadStillNotifies() async {
+        let manager = DownloadManager(modelsRoot: tempRoot)
+        var notified = 0
+        manager.onModelsLanded = { notified += 1 }
+        var finished = 0
+
+        await withCheckedContinuation { done in
+            let end: @MainActor () -> Void = { finished += 1; if finished == 2 { done.resume() } }
+            manager.start(repoId: "acme/one", onFinish: end)
+            manager.start(repoId: "acme/one", onFinish: end)
+        }
+
+        XCTAssertEqual(manager.downloads["acme/one"]?.status, .completed)
+        XCTAssertEqual(notified, 1)
+    }
+
+    func testPressingTheVoiceModelDownloadTwiceKeepsTheFirstTransfer() async {
+        /// A failure must not open the modal alert.
+        final class QuietDownloadManager: DownloadManager {
+            override func presentFailureAlert(repoId: String, message: String) {}
+        }
+        _ = NSApplication.shared  // AppState reads NSApp
+        let transferring = expectation(description: "the first transfer is under way")
+        transferring.assertForOverFulfill = false
+        HuggingFaceStubProtocol.serve(repo: TrayTranscript.asrRepo,
+                                      files: [("model.safetensors", Data(count: 4 << 20))],
+                                      throttle: true, onFirstData: { transferring.fulfill() })
+        let app = AppState(startServerAtLaunch: false)
+        app.downloads = QuietDownloadManager(modelsRoot: tempRoot)
+        let landed = expectation(description: "the download lands")
+        app.downloads.onModelsLanded = { landed.fulfill() }
+
+        app.localModels = []
+        app.fixVoiceSetup(.asrMissing)
+        await fulfillment(of: [transferring], timeout: 30)
+        app.localModels = []
+        app.fixVoiceSetup(.asrMissing)
+        await fulfillment(of: [landed], timeout: 30)
+
+        XCTAssertEqual(HuggingFaceStubProtocol.requests.filter { $0.path.hasSuffix("/model.safetensors") }.count, 1)
+    }
+
     func testTheAppListensForLandedDownloads() {
         _ = NSApplication.shared  // AppState reads NSApp
         XCTAssertNotNil(AppState(startServerAtLaunch: false).downloads.onModelsLanded)

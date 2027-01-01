@@ -459,7 +459,9 @@ class AppState: ObservableObject {
             showSettings()
             return
         }
-        downloads.start(repoId: repo) { [weak self] in self?.refreshModels() }
+        if downloads.downloads[repo]?.status != .downloading {
+            downloads.start(repoId: repo) { [weak self] in self?.refreshModels() }
+        }
         showModels(.downloads)
     }
 

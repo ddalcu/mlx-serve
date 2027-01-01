@@ -1063,16 +1063,21 @@ class DownloadManager: ObservableObject {
     func start(repoId: String, onFinish: @escaping @MainActor () -> Void) {
         lastRequest[repoId] = .repo
         activeTasks[repoId]?.cancel()
+        let id = UUID()
+        latestStart[repoId] = id
         let task = Task { @MainActor [weak self] in
             await self?.download(repoId: repoId)
             self?.finalizeIfCancelled(repoId: repoId)
             await self?.autoFillSocket(for: repoId)
             await self?.fetchCompanions(for: repoId)
-            self?.activeTasks.removeValue(forKey: repoId)
+            // A restart's task is in the slot by now.
+            if self?.latestStart[repoId] == id { self?.activeTasks.removeValue(forKey: repoId) }
             onFinish()
         }
         activeTasks[repoId] = task
     }
+
+    private var latestStart: [String: UUID] = [:]
 
     /// What a repo's last transfer was started for, so Resume or Retry on its row asks for the same files: a
     /// GGUF repo's quant, an MLX shelf's variant, a bundle's component selection. The whole-repo request finds
