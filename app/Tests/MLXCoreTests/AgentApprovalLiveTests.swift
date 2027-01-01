@@ -1,5 +1,6 @@
 import XCTest
 import SwiftUI
+import AVFoundation
 @testable import MLXCore
 
 /// Unattended runs and tool approvals through the real scheduler, turn engine
@@ -343,6 +344,216 @@ extension ToolsToggleLiveTests {
         XCTAssertEqual(appState.chatSessions.filter { $0.attachedFolderPath != nil }.map(\.title), ["B"])
     }
 
+    // MARK: - Drafts stay with their chat
+
+    private func composer(in window: NSWindow) throws -> ComposerTextView {
+        func find(_ view: NSView) -> ComposerTextView? {
+            (view as? ComposerTextView) ?? view.subviews.lazy.compactMap { find($0) }.first
+        }
+        return try XCTUnwrap(window.contentView.flatMap(find))
+    }
+
+    private func open(_ id: UUID, _ appState: AppState) async throws {
+        appState.showConversation()
+        appState.activeChatId = id
+        try await Task.sleep(nanoseconds: 700_000_000)
+    }
+
+    /// Two chats in the chat window, the first on screen.
+    private func twoChats() async throws -> (AppState, a: UUID, b: UUID, NSWindow) {
+        let (dir, _) = try workspace()
+        let appState = try windowApp(script: [])
+        let a = agentChat(appState, dir: dir, title: "A")
+        let b = agentChat(appState, dir: dir, title: "B")
+        let window = chatWindow(appState)
+        try await open(a, appState)
+        return (appState, a, b, window)
+    }
+
+    private func compose(_ text: String, in tv: NSTextView) {
+        tv.setMarkedText(text, selectedRange: NSRange(location: (text as NSString).length, length: 0),
+                         replacementRange: NSRange(location: NSNotFound, length: 0))
+    }
+
+    private func enter(_ text: String, in tv: NSTextView) {
+        tv.insertText(text, replacementRange: NSRange(location: NSNotFound, length: 0))
+    }
+
+    func testAComposedStringStaysWithTheChatItWasTypedIn() async throws {
+        for (other, focused) in [("b draft", true), ("", true), ("b draft", false)] {
+            let (appState, a, b, window) = try await twoChats()
+            defer { window.close() }
+            appState.composerDrafts.stash(ComposerDraft(text: other), for: b)
+            compose("にほん", in: try composer(in: window))
+            if !focused { window.makeFirstResponder(nil) }
+
+            try await open(b, appState)
+            let tv = try composer(in: window)
+            XCTAssertEqual(tv.string, other, "B's draft, focused: \(focused)")
+            XCTAssertFalse(tv.hasMarkedText())
+            try await open(a, appState)
+            XCTAssertEqual(try composer(in: window).string, "にほん", "A keeps it, other: \(other)")
+            XCTAssertEqual(appState.composerDrafts.draft(for: b).text, other)
+        }
+    }
+
+    func testAComposedStringSurvivesASwitchToAChatWithNoComposer() async throws {
+        let (appState, a, b, window) = try await twoChats()
+        defer { window.close() }
+        appState.chatSessions[try XCTUnwrap(appState.chatSessions.firstIndex { $0.id == b })].isExternalBridge = true
+        compose("にほん", in: try composer(in: window))
+        try await open(b, appState)
+        XCTAssertEqual(appState.composerDrafts.draft(for: a).text, "にほん")
+        try await open(a, appState)
+        XCTAssertEqual(try composer(in: window).string, "にほん")
+    }
+
+    func testLeavingForSettingsKeepsAComposedString() async throws {
+        let (appState, a, _, window) = try await twoChats()
+        defer { window.close() }
+        compose("にほん", in: try composer(in: window))
+        appState.showSettings()
+        try await Task.sleep(nanoseconds: 700_000_000)
+        XCTAssertEqual(appState.composerDrafts.draft(for: a).text, "にほん")
+        try await open(a, appState)
+        XCTAssertEqual(try composer(in: window).string, "にほん")
+    }
+
+    func testUndoDoesNotCarryIntoAnotherChatsDraft() async throws {
+        let (appState, a, b, window) = try await twoChats()
+        defer { window.close() }
+        appState.composerDrafts.stash(ComposerDraft(text: "b draft"), for: b)
+        /// ⌘Z with the caret in the composer.
+        func undo(_ tv: NSTextView) {
+            XCTAssertTrue(window.makeFirstResponder(tv))
+            _ = tv.tryToPerform(Selector(("undo:")), with: nil)
+        }
+        let elsewhere = try XCTUnwrap(window.undoManager)
+        elsewhere.registerUndo(withTarget: window) { _ in }
+        enter("from A", in: try composer(in: window))
+
+        try await open(b, appState)
+        let tv = try composer(in: window)
+        undo(tv)
+        XCTAssertEqual(tv.string, "b draft")
+        XCTAssertTrue(elsewhere.canUndo, "only the composer's own history goes")
+
+        try await open(a, appState)
+        let back = try composer(in: window)
+        enter(" again", in: back)
+        undo(back)
+        XCTAssertEqual(back.string, "from A", "undo still works in the chat being typed in")
+    }
+
+    /// An audio file long enough that the chat can change while it decodes.
+    private func longRecording() throws -> URL {
+        let url = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("\(UUID().uuidString).wav")
+        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 44_100, channels: 2))
+        let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 44_100 * 120))
+        buffer.frameLength = buffer.frameCapacity
+        try AVAudioFile(forWriting: url, settings: format.settings).write(from: buffer)
+        return url
+    }
+
+    /// Pastes a recording into the chat on screen and returns while it still decodes.
+    private func pasteRecording(_ appState: AppState, _ window: NSWindow) throws {
+        appState.server.modelInfo = APIClient.parseModelInfo(["id": "m", "capabilities": ["chat", "audio"]])
+        let file = try longRecording()
+        holdingOnClipboard(file) {
+            NSApp.sendEvent(NSEvent.keyEvent(
+                with: .keyDown, location: .zero, modifierFlags: .command,
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                context: nil, characters: "v", charactersIgnoringModifiers: "v", isARepeat: false, keyCode: 9)!)
+        }
+    }
+
+    private func attached(_ appState: AppState, _ id: UUID) -> Int {
+        appState.composerDrafts.draft(for: id).audio.count
+    }
+
+    func testAnAttachmentStillLoadingLandsInItsOwnChat() async throws {
+        let (appState, a, b, window) = try await twoChats()
+        defer { window.close() }
+        try await Task.sleep(nanoseconds: 300_000_000)
+        try pasteRecording(appState, window)
+        try await open(b, appState)
+        try await Task.sleep(nanoseconds: 3_000_000_000)
+        try await open(a, appState)
+        XCTAssertEqual(attached(appState, b), 0, "B was given nothing")
+        try await open(b, appState)
+        XCTAssertEqual(attached(appState, a), 1)
+    }
+
+    func testAnAttachmentFinishingInSettingsIsKeptForItsChat() async throws {
+        let (appState, a, b, window) = try await twoChats()
+        defer { window.close() }
+        try pasteRecording(appState, window)
+        appState.showSettings()
+        try await Task.sleep(nanoseconds: 3_000_000_000)
+        XCTAssertEqual(attached(appState, a), 1)
+        try await open(a, appState)
+        try await open(b, appState)
+        XCTAssertEqual(attached(appState, a), 1)
+    }
+
+    func testAnAttachmentFinishingAfterAReturnShowsInTheNewComposer() async throws {
+        let (appState, a, b, window) = try await twoChats()
+        defer { window.close() }
+        try pasteRecording(appState, window)
+        appState.showSettings()
+        await Task.yield()
+        window.contentView?.layoutSubtreeIfNeeded()
+        appState.showConversation()
+        window.contentView?.layoutSubtreeIfNeeded()
+        try await Task.sleep(nanoseconds: 3_000_000_000)
+        try await open(b, appState)
+        XCTAssertEqual(attached(appState, a), 1)
+    }
+
+    func testAnAttachmentForADeletedChatIsDropped() async throws {
+        let (appState, a, b, window) = try await twoChats()
+        defer { window.close() }
+        try pasteRecording(appState, window)
+        appState.activeChatId = b
+        appState.deleteSessions([a])
+        try await Task.sleep(nanoseconds: 3_000_000_000)
+        XCTAssertEqual(attached(appState, a), 0)
+        try await open(a, appState)
+        try await open(b, appState)
+        XCTAssertEqual(attached(appState, b), 0)
+    }
+
+    /// Drops a picture on the middle of the chat, the way a drag ends.
+    private func dropPicture(on window: NSWindow) throws {
+        let bitmap = try XCTUnwrap(NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: 4, pixelsHigh: 4, bitsPerSample: 8, samplesPerPixel: 4,
+            hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0))
+        let pasteboard = NSPasteboard(name: .init(UUID().uuidString))
+        pasteboard.clearContents()
+        pasteboard.setData(try XCTUnwrap(bitmap.representation(using: .png, properties: [:])), forType: .png)
+        let drag = Drag(window, pasteboard, NSPoint(x: 700, y: 400))
+        let content = try XCTUnwrap(window.contentView)
+        func targets(_ view: NSView) -> [NSView] {
+            view.subviews.flatMap(targets) + (view.registeredDraggedTypes.isEmpty ? [] : [view])
+        }
+        let target = try XCTUnwrap(targets(content).first {
+            !($0 is NSTextView) && $0.bounds.contains($0.convert(drag.draggingLocation, from: nil))
+                && $0.draggingEntered(drag) != []
+        })
+        XCTAssertTrue(target.prepareForDragOperation(drag) && target.performDragOperation(drag))
+    }
+
+    func testAPictureDroppedOnAChatReachedByASwitchIsThatChats() async throws {
+        let (appState, a, b, window) = try await twoChats()
+        defer { window.close() }
+        try await open(b, appState)
+        try dropPicture(on: window)
+        try await Task.sleep(nanoseconds: 1_000_000_000)
+        try await open(a, appState)
+        XCTAssertEqual(appState.composerDrafts.draft(for: b).images.count, 1)
+        XCTAssertTrue(appState.composerDrafts.draft(for: a).images.isEmpty)
+    }
+
     /// Runs `body` with `url` as the clipboard. Stands in for it: the real one is
     /// the user's, and a headless session has none.
     private func holdingOnClipboard(_ url: URL, _ body: () -> Void) {
@@ -378,4 +589,32 @@ private final class Clipboard: NSObject {
     init(_ url: URL) { self.url = url }
     @objc(readObjectsForClasses:options:)
     func readObjects(classes: NSArray, options: NSDictionary?) -> NSArray? { [url as NSURL] }
+}
+
+private final class Drag: NSObject, NSDraggingInfo {
+    let draggingDestinationWindow: NSWindow?
+    let draggingPasteboard: NSPasteboard
+    let draggingLocation: NSPoint
+
+    init(_ window: NSWindow, _ pasteboard: NSPasteboard, _ location: NSPoint) {
+        draggingDestinationWindow = window
+        draggingPasteboard = pasteboard
+        draggingLocation = location
+    }
+
+    var draggingSourceOperationMask: NSDragOperation { .copy }
+    var draggedImageLocation: NSPoint { draggingLocation }
+    var draggedImage: NSImage? { nil }
+    var draggingSource: Any? { nil }
+    var draggingSequenceNumber: Int { 1 }
+    var draggingFormation: NSDraggingFormation = .default
+    var animatesToDestination = false
+    var numberOfValidItemsForDrop = 1
+    var springLoadingHighlight: NSSpringLoadingHighlight { .none }
+    func slideDraggedImage(to screenPoint: NSPoint) {}
+    func enumerateDraggingItems(options: NSDraggingItemEnumerationOptions, for view: NSView?,
+                                classes: [AnyClass],
+                                searchOptions: [NSPasteboard.ReadingOptionKey: Any],
+                                using block: (NSDraggingItem, Int, UnsafeMutablePointer<ObjCBool>) -> Void) {}
+    func resetSpringLoading() {}
 }
