@@ -1043,3 +1043,48 @@ final class HuggingFaceStubProtocol: URLProtocol {
         return (start, min(end, size - 1))
     }
 }
+
+/// The GGUF menu says how big each build is, and a failed listing is not "no files".
+@MainActor
+final class GgufListingSizeTests: XCTestCase {
+    private var savedSession: URLSession!
+
+    override func setUp() {
+        super.setUp()
+        savedSession = DownloadSession.shared
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [HuggingFaceStubProtocol.self]
+        DownloadSession.shared = URLSession(configuration: config)
+    }
+
+    override func tearDown() {
+        DownloadSession.shared.invalidateAndCancel()
+        DownloadSession.shared = savedSession
+        HuggingFaceStubProtocol.reset()
+        super.tearDown()
+    }
+
+    func testSplitBuildShowsTheSumOfItsParts() async throws {
+        HuggingFaceStubProtocol.serve(repo: "acme/gguf", files: [
+            ("Q8/m-Q8-00001-of-00002.gguf", Data(count: 3 << 20)),
+            ("Q8/m-Q8-00002-of-00002.gguf", Data(count: 2 << 20)),
+        ])
+        let listed = await DownloadManager(modelsRoot: NSTemporaryDirectory()).listGgufFiles(repoId: "acme/gguf")
+        let sizes = try XCTUnwrap(listed)
+        let quant = try XCTUnwrap(GgufQuant.groupQuants(sizes.keys.sorted()).first)
+
+        XCTAssertEqual(GgufQuantMenuModel.title(quant, sizes: sizes),
+                       "\(quant.label) · \(MemoryInfo.format(5 << 20))")
+    }
+
+    func testAFailedListingIsNotAnEmptyOne() async {
+        HuggingFaceStubProtocol.serve(repos: ["acme/empty": []])
+        let manager = DownloadManager(modelsRoot: NSTemporaryDirectory())
+
+        let empty = await manager.listGgufFiles(repoId: "acme/empty")
+        let failed = await manager.listGgufFiles(repoId: "acme/unreachable")
+
+        XCTAssertEqual(empty, [:])
+        XCTAssertNil(failed)
+    }
+}

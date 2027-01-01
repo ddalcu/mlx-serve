@@ -1101,6 +1101,7 @@
 "Next version of this reply" = "这条回复的下一个版本";
 "No 3D model yet" = "还没有 3D 模型";
 "No GGUF files found" = "未找到 GGUF 文件";
+"Couldn't load the list" = "无法加载列表";
 "No Runs Yet" = "还没有运行记录";
 "No agent selected" = "未选择智能体";
 "No audio yet" = "还没有音频";

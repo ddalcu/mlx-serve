@@ -1246,6 +1246,7 @@
 "Mem %lld%%" = "메모리 %lld%%";
 "Encoding mp4…" = "mp4 인코딩 중…";
 "No GGUF files found" = "GGUF 파일을 찾을 수 없음";
+"Couldn't load the list" = "목록을 불러올 수 없음";
 "Force on" = "강제 켬";
 "Code Launcher" = "코드 런처";
 "Change the symbol" = "기호 변경";
