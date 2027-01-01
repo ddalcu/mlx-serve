@@ -122,6 +122,55 @@ pub fn claimIn(io: std.Io, d: std.Io.Dir) ?*const MediaTable {
     return claim(&fs.packDir());
 }
 
+/// The most voices (or languages) a row lists: a pack's files are untrusted.
+const max_choices = 256;
+
+/// The speech members of the row of the pack in `dir`, as its plugin answers them:
+/// `,"voices":[…],"languages":[…],"voice_cloning":…`, an empty list left out. "" = nothing to say. Caller frees.
+pub fn speechJson(a: std.mem.Allocator, t: *const MediaTable, dir: *const common.PackDir) ![]u8 {
+    if (t.size < @offsetOf(MediaTable, "speech_info") + @sizeOf(@FieldType(MediaTable, "speech_info"))) return a.dupe(u8, "");
+    const ask = t.speech_info orelse return a.dupe(u8, "");
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const Lists = struct {
+        a: std.mem.Allocator,
+        voices: std.ArrayList([]const u8) = .empty,
+        languages: std.ArrayList([]const u8) = .empty,
+
+        fn keep(self: *@This(), list: *std.ArrayList([]const u8), name: []const u8) void {
+            if (list.items.len == max_choices or !std.unicode.utf8ValidateSlice(name)) return;
+            list.append(self.a, self.a.dupe(u8, name) catch return) catch {};
+        }
+        fn voice(ctx: *anyopaque, name: common.Str) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.keep(&self.voices, name.slice());
+        }
+        fn language(ctx: *anyopaque, name: common.Str) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.keep(&self.languages, name.slice());
+        }
+    };
+    var lists: Lists = .{ .a = arena.allocator() };
+    var info: abi.SpeechInfo = .{ .ctx = &lists, .voice = Lists.voice, .language = Lists.language };
+    ask(dir, &info);
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    if (lists.voices.items.len > 0) try out.print(a, ",\"voices\":{f}", .{std.json.fmt(lists.voices.items, .{})});
+    if (lists.languages.items.len > 0) try out.print(a, ",\"languages\":{f}", .{std.json.fmt(lists.languages.items, .{})});
+    try out.print(a, ",\"voice_cloning\":{}", .{info.clones});
+    return out.toOwnedSlice(a);
+}
+
+/// `speechJson` of the pack at absolute `model_dir`; "" when no media plugin serves it.
+pub fn speechJsonAt(io: std.Io, a: std.mem.Allocator, model_dir: []const u8) ![]u8 {
+    if (model_dir.len == 0 or !std.fs.path.isAbsolute(model_dir)) return a.dupe(u8, ""); // openDirAbsolute UB class
+    var d = std.Io.Dir.openDirAbsolute(io, model_dir, .{}) catch return a.dupe(u8, "");
+    defer d.close(io);
+    const fs: FsPackDir = .{ .io = io, .root = d };
+    const dir = fs.packDir();
+    return speechJson(a, claim(&dir) orelse return a.dupe(u8, ""), &dir);
+}
+
 // ── tests ──
 
 const testing = std.testing;
@@ -147,4 +196,60 @@ test "served set: a pack the served plugin claims routes to it; a stranger's pac
     try testing.expect(claimIn(io, tmp.dir) == null);
     try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = "{\"model_type\":\"stable_audio3\"}" });
     try testing.expectEqualStrings("stable_audio3", claimIn(io, tmp.dir).?.name.slice());
+}
+
+const fixture = @import("../../../sdk/testing/fixture.zig");
+
+fn expectSpeech(t: *const MediaTable, files: []const fixture.File, want: []const u8) !void {
+    const mem: fixture.MemDir = .{ .files = files };
+    const got = try speechJson(testing.allocator, t, &mem.packDir());
+    defer testing.allocator.free(got);
+    try testing.expectEqualStrings(want, got);
+}
+
+test "speech choices: each speech plugin answers for its own pack" {
+    const a = testing.allocator;
+    const voices = try fixture.safetensors(a, &.{ .{ .name = "am_adam", .shape = &.{1}, .data = &.{0} }, .{ .name = "af_heart", .shape = &.{1}, .data = &.{0} } });
+    defer a.free(voices);
+    try expectSpeech(byName("kokoro").?, &.{.{ .name = "voices.safetensors", .bytes = voices }}, ",\"voices\":[\"af_heart\",\"am_adam\"],\"voice_cloning\":false");
+    try expectSpeech(byName("supertonic").?, &.{},
+        \\,"voices":["F1","F2","F3","F4","F5","M1","M2","M3","M4","M5"],"languages":["ar","bg","cs","da","de","el","en","es","et","fi","fr","hi","hr","hu","id","it","ja","ko","lt","lv","nl","pl","pt","ro","ru","sk","sl","sv","tr","uk","vi"],"voice_cloning":false
+    );
+
+    const phonon = byName("gradium_phonon_tts").?;
+    try expectSpeech(phonon, &.{.{ .name = "config.json", .bytes = "{\"languages\":[\"en\",\"fr\"],\"conditioners\":[{\"name\":\"num_speakers\",\"lut\":{\"possible_values\":[\"1\"]}},{\"name\":\"voice_name\",\"lut\":{\"possible_values\":[\"amy\",\"ben\"],\"default_value\":\"ben\"}}]}" }}, ",\"voices\":[\"ben\",\"amy\"],\"languages\":[\"en\",\"fr\"],\"voice_cloning\":false");
+    try expectSpeech(phonon, &.{
+        .{ .name = "config.json", .bytes = "{}" },
+        .{ .name = "default-voice.safetensors", .bytes = "x" },
+        .{ .name = "voices/v1.safetensors", .bytes = "x" },
+    }, ",\"voices\":[\"default\",\"v1\"],\"languages\":[\"en\"],\"voice_cloning\":false");
+}
+
+test "speech choices: a Qwen3-TTS pack's kind decides whether it clones, has speakers or neither" {
+    const a = testing.allocator;
+    const t = byName("qwen3_tts").?;
+    const talker = "\"talker_config\":{\"vocab_size\":3072,\"codec_language_id\":{\"english\":2050,\"beijing_dialect\":2074,\"chinese\":2055},\"spk_id\":{\"ryan\":3061,\"dialect_dan\":3062,\"gone\":9999}}}";
+    const languages = ",\"languages\":[\"english\",\"chinese\"]";
+    const weights = try fixture.safetensors(a, &.{.{ .name = "speaker_encoder.fc.weight", .shape = &.{1}, .data = &.{0} }});
+    defer a.free(weights);
+    const clip: fixture.File = .{ .name = "model.safetensors", .bytes = weights };
+    try expectSpeech(t, &.{ .{ .name = "config.json", .bytes = "{\"tts_model_type\":\"base\"," ++ talker }, clip }, languages ++ ",\"voice_cloning\":true");
+    try expectSpeech(t, &.{.{ .name = "config.json", .bytes = "{\"tts_model_type\":\"base\"," ++ talker }}, languages ++ ",\"voice_cloning\":false");
+    try expectSpeech(t, &.{.{ .name = "config.json", .bytes = "{\"tts_model_type\":\"custom_voice\"," ++ talker }}, ",\"voices\":[\"ryan\",\"dialect_dan\"]" ++ languages ++ ",\"voice_cloning\":false");
+    try expectSpeech(t, &.{.{ .name = "config.json", .bytes = "{\"tts_model_type\":\"voice_design\"," ++ talker }}, languages ++ ",\"voice_cloning\":false");
+}
+
+test "speech choices: Ming clones only with its speaker encoder; an older table and another modality say nothing" {
+    const ming = byName("dense").?;
+    for ([_]bool{ false, true }) |encoder| {
+        const mem: fixture.MemDir = .{ .files = if (encoder) &.{.{ .name = "campplus.onnx", .bytes = "x" }} else &.{} };
+        const got = try speechJson(testing.allocator, ming, &mem.packDir());
+        defer testing.allocator.free(got);
+        try testing.expect(std.mem.startsWith(u8, got, ",\"voices\":[\"US_Emma\",\"UK_George\""));
+        try testing.expect(std.mem.endsWith(u8, got, if (encoder) "],\"voice_cloning\":true" else "],\"voice_cloning\":false"));
+    }
+    var older = byName("supertonic").?.*;
+    older.size = @offsetOf(MediaTable, "speech_info");
+    try expectSpeech(&older, &.{}, "");
+    try expectSpeech(byName("flux2").?, &.{}, "");
 }

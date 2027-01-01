@@ -42,6 +42,7 @@ const snake_block = @import("../../sdk/blocks/vae/snake.zig");
 const oobleck = @import("../../sdk/blocks/vae/oobleck.zig");
 const fused_rows = @import("../../sdk/blocks/linear/fused_rows.zig");
 const encoder = @import("encoder.zig");
+const config = @import("config.zig");
 
 const Weights = model_mod.Weights;
 
@@ -57,7 +58,7 @@ pub const TtsConfig = struct {
     t_head_dim: u32 = 128,
     t_rms_eps: f32 = 1e-6,
     t_rope_theta: f32 = 1_000_000.0,
-    codec_vocab: u32 = 3072, // talker codec_embedding / codec_head vocab
+    codec_vocab: u32 = config.default_codec_vocab, // talker codec_embedding / codec_head vocab
     text_vocab: u32 = 151936,
 
     // Code predictor (Qwen3 mini).
@@ -93,8 +94,7 @@ pub const TtsConfig = struct {
     temperature: f32 = 0.9, // 0 → greedy (deterministic); >0 → categorical sampling
     top_k: u32 = 50,
 
-    /// `tts_model_type`: what sets the voice (a reference clip, a built-in speaker, a description).
-    kind: Kind = .base,
+    kind: config.Kind = .base,
     /// `tts_model_size` `0b6`: its CustomVoice was not trained with instructions (the reference drops them).
     small: bool = false,
 
@@ -105,10 +105,9 @@ pub const TtsConfig = struct {
     speakers: [max_speakers]Speaker = undefined,
     n_speakers: u8 = 0,
 
-    pub const Kind = enum { base, custom_voice, voice_design };
-    pub const max_speakers = 32;
+    pub const max_speakers = config.max_names;
     pub const Speaker = struct {
-        name: [24]u8 = undefined,
+        name: [config.max_name_len]u8 = undefined,
         len: u8 = 0,
         /// Its row in the talker's codec table.
         id: i32,
@@ -116,9 +115,9 @@ pub const TtsConfig = struct {
         dialect: ?i32 = null,
     };
 
-    pub const max_languages = 32;
+    pub const max_languages = config.max_names;
     pub const Language = struct {
-        name: [24]u8 = undefined,
+        name: [config.max_name_len]u8 = undefined,
         len: u8 = 0,
         id: i32,
     };
@@ -191,38 +190,25 @@ pub fn parseConfig(allocator: std.mem.Allocator, json_text: []const u8) !TtsConf
             setI32(&cfg.codec_nothink, tc, "codec_nothink_id");
             setI32(&cfg.codec_think_bos, tc, "codec_think_bos_id");
             setI32(&cfg.codec_think_eos, tc, "codec_think_eos_id");
-            if (tc.get("codec_language_id")) |lv| if (lv == .object) {
-                var it = lv.object.iterator();
-                while (it.next()) |kv| {
-                    const name = kv.key_ptr.*;
-                    const id = switch (kv.value_ptr.*) {
-                        .integer => |i| i,
-                        else => continue,
-                    };
-                    if (std.mem.indexOf(u8, name, "dialect") != null) continue;
-                    if (id < 0 or id >= cfg.codec_vocab or name.len > 24 or cfg.n_languages == TtsConfig.max_languages) continue;
-                    var l: TtsConfig.Language = .{ .len = @intCast(name.len), .id = @intCast(id) };
-                    @memcpy(l.name[0..name.len], name);
+            if (config.CodecNames.of(tc, "codec_language_id", cfg.codec_vocab)) |found| {
+                var names = found;
+                while (names.next()) |n| {
+                    var l: TtsConfig.Language = .{ .len = @intCast(n.name.len), .id = n.id };
+                    @memcpy(l.name[0..n.name.len], n.name);
                     cfg.languages[cfg.n_languages] = l;
                     cfg.n_languages += 1;
                 }
-            };
-            if (tc.get("spk_id")) |sv| if (sv == .object) {
-                var it = sv.object.iterator();
-                while (it.next()) |kv| {
-                    const name = kv.key_ptr.*;
-                    const id = switch (kv.value_ptr.*) {
-                        .integer => |i| i,
-                        else => continue,
-                    };
-                    if (id < 0 or id >= cfg.codec_vocab or name.len > 24 or cfg.n_speakers == TtsConfig.max_speakers) continue;
-                    var sp: TtsConfig.Speaker = .{ .len = @intCast(name.len), .id = @intCast(id) };
-                    @memcpy(sp.name[0..name.len], name);
+            }
+            if (config.CodecNames.of(tc, "spk_id", cfg.codec_vocab)) |found| {
+                var names = found;
+                while (names.next()) |n| {
+                    var sp: TtsConfig.Speaker = .{ .len = @intCast(n.name.len), .id = n.id };
+                    @memcpy(sp.name[0..n.name.len], n.name);
                     sp.dialect = dialect: {
                         const dialects = tc.get("spk_is_dialect") orelse break :dialect null;
                         const languages = tc.get("codec_language_id") orelse break :dialect null;
                         if (dialects != .object or languages != .object) break :dialect null;
-                        const d = dialects.object.get(name) orelse break :dialect null;
+                        const d = dialects.object.get(n.name) orelse break :dialect null;
                         if (d != .string) break :dialect null;
                         const lang = languages.object.get(d.string) orelse break :dialect null;
                         break :dialect if (lang == .integer and lang.integer >= 0 and lang.integer < cfg.codec_vocab) @intCast(lang.integer) else null;
@@ -230,7 +216,7 @@ pub fn parseConfig(allocator: std.mem.Allocator, json_text: []const u8) !TtsConf
                     cfg.speakers[cfg.n_speakers] = sp;
                     cfg.n_speakers += 1;
                 }
-            };
+            }
 
             if (tc.get("code_predictor_config")) |cp_v| {
                 if (cp_v == .object) {
@@ -255,7 +241,7 @@ pub fn parseConfig(allocator: std.mem.Allocator, json_text: []const u8) !TtsConf
     setI32(&cfg.im_end, obj, "im_end_token_id");
     setI32(&cfg.assistant_tok, obj, "assistant_token_id");
     if (obj.get("tts_model_type")) |v| if (v == .string) {
-        cfg.kind = std.meta.stringToEnum(TtsConfig.Kind, v.string) orelse .base;
+        cfg.kind = std.meta.stringToEnum(config.Kind, v.string) orelse .base;
     };
     if (obj.get("tts_model_size")) |v| cfg.small = v == .string and std.mem.eql(u8, v.string, "0b6");
     return cfg;
@@ -4218,9 +4204,10 @@ test "voices: the kind, the speakers and their dialects come from the config; a 
     const cfg = try parseConfig(std.testing.allocator,
         \\{"tts_model_type":"custom_voice","tts_model_size":"1b7","talker_config":{"vocab_size":3072,
         \\   "codec_language_id":{"chinese":2055,"english":2050,"beijing_dialect":2074},
-        \\   "spk_id":{"ryan":3061,"dylan":2878,"bogus":9999},"spk_is_dialect":{"ryan":false,"dylan":"beijing_dialect"}}}
+        \\   "spk_id":{"ryan":3061,"dylan":2878,"bogus":9999,"dialect_dan":2900},"spk_is_dialect":{"ryan":false,"dylan":"beijing_dialect"}}}
     );
-    try std.testing.expect(cfg.kind == .custom_voice and cfg.takesInstruct() and cfg.n_speakers == 2);
+    try std.testing.expect(cfg.kind == .custom_voice and cfg.takesInstruct() and cfg.n_speakers == 3);
+    try std.testing.expect(cfg.speaker("dialect_dan") != null and cfg.languageId("beijing_dialect") == null);
     const ryan = cfg.speaker("Ryan").?;
     const dylan = cfg.speaker("dylan").?;
     try std.testing.expect(ryan.id == 3061 and ryan.dialect == null and dylan.dialect.? == 2074);

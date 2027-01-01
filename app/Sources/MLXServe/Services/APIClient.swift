@@ -287,6 +287,8 @@ class APIClient {
             supportsEmbeddings: supportsEmbeddings,
             speaks: speaks,
             voices: first["voices"] as? [String] ?? [],
+            languages: first["languages"] as? [String] ?? [],
+            clonesVoice: first["voice_cloning"] as? Bool,
             capabilities: caps,
             drafterLoaded: meta["drafter_loaded"] as? Bool ?? false,
             drafterPath: meta["drafter_path"] as? String,

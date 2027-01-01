@@ -74,6 +74,10 @@ final class NativeVoiceTests: XCTestCase {
         XCTAssertEqual(LFM3Voice.displayName("british-english-male"), "British English (male)")
         XCTAssertEqual(LFM3Voice.displayName("french-female"), "French (female)")
         XCTAssertEqual(LFM3Voice.voices([], current: "french-female"), ["french-female"], "no server: the pick stays listed")
+        // A text-to-speech model lists voices too; they are not a speaking chat model's.
+        let kokoro = APIClient.parseModelInfo(["id": "kokoro", "modality": "speech", "voices": ["af_heart"], "voice_cloning": false])
+        let lfm3 = APIClient.parseModelInfo(["id": "lfm3", "output_modalities": ["text", "audio"], "voices": ["french-female"]])
+        XCTAssertEqual(LFM3Voice.voices([kokoro, lfm3], current: "x"), ["french-female"])
     }
 
     func testAModelRowListsItsVoices() {

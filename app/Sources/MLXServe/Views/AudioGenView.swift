@@ -98,12 +98,38 @@ struct AudioHistoryShelf: View {
     }
 }
 
+/// A speech model's voices and languages as menus, each only when the model has some to pick.
+struct SpeechVoicePickers: View {
+    let choices: SpeechChoices
+    /// Nil = the model's own.
+    @Binding var voice: String?
+    @Binding var language: String?
+    var clipSetsVoice = false
+
+    var body: some View {
+        if !choices.voices.isEmpty {
+            Picker("Voice", selection: Binding(get: { choices.voice(voice) }, set: { voice = $0 })) {
+                if choices.requiredVoice == nil { Text("Default").tag(String?.none) }
+                ForEach(choices.voices, id: \.self) { Text(verbatim: SpeechChoices.voiceName($0)).tag(String?.some($0)) }
+            }
+            .disabled(clipSetsVoice)
+        }
+        if !choices.languages.isEmpty {
+            Picker("Language", selection: Binding(get: { choices.language(language) }, set: { language = $0 })) {
+                Text("Default").tag(String?.none)
+                ForEach(choices.languages, id: \.self) { Text(verbatim: SpeechChoices.languageName($0)).tag(String?.some($0)) }
+            }
+        }
+    }
+}
+
 struct KokoroVoicePicker: View {
     @Binding var selection: String
+    var voices = AudioModelPreset.kokoroVoices
 
     var body: some View {
         Picker("Voice", selection: $selection) {
-            ForEach(KokoroVoiceCatalog.grouped(), id: \.language) { group in
+            ForEach(KokoroVoiceCatalog.grouped(voices), id: \.language) { group in
                 Section(L10n.text(group.language)) {
                     ForEach(group.voices, id: \.self) { voice in
                         Text(KokoroVoiceCatalog.displayName(for: voice)).font(.app(.body)).tag(voice)
@@ -114,15 +140,49 @@ struct KokoroVoicePicker: View {
     }
 }
 
+/// Phonon's own voice ("default") and the ones its pack or catalog lists.
+struct PhononVoicePicker: View {
+    let repo: String
+    @Binding var groups: [PhononVoiceCatalog.Group]
+    @Binding var selection: String
+    @State private var error: String?
+
+    var body: some View {
+        Picker("Voice", selection: $selection) {
+            Text("Default").tag("default")
+            // A saved voice keeps its row while the list loads, or when it cannot.
+            if selection != "default", !groups.contains(where: { $0.voices.contains { $0.id == selection } }) {
+                Text(verbatim: selection).tag(selection)
+            }
+            ForEach(groups) { group in
+                Section(group.title) {
+                    ForEach(group.voices) { voice in
+                        Text(voice.name).tag(voice.id)
+                    }
+                }
+            }
+        }
+        .task(id: repo) {
+            groups = []
+            error = nil
+            do {
+                let found = try await PhononVoiceCatalog.groups(repo: repo)
+                if !Task.isCancelled { groups = found }
+            } catch {
+                if !Task.isCancelled { self.error = error.localizedDescription }
+            }
+        }
+        if let error {
+            Text(error).font(.app(.caption)).foregroundStyle(.secondary)
+        } else if !groups.isEmpty && groups.first?.id != "built-in" {
+            Text("Additional voices download on first use (~250 KB each).")
+                .font(.app(.caption)).foregroundStyle(.secondary)
+        }
+    }
+}
+
 /// Which of the Voice pane's inputs the chosen model actually takes.
 enum VoiceGenInputs {
-    /// A model that speaks in its own built-in voices takes no `ref_audio`
-    /// (a named 400 server-side), so the whole section goes away rather than
-    /// asking for a clip nothing would read.
-    static func showsReference(_ model: AudioModelPreset) -> Bool {
-        model.supportsCloning
-    }
-
     /// True when the selected model can generate right now: a LAN pick, a
     /// downloaded bundle on disk, or a local model discovered by `/v1/models`
     /// (including external plugins with custom directory layouts).
@@ -150,7 +210,9 @@ struct VoiceGenView: View {
     @AppStorage("audioGenKokoroVoice") private var kokoroVoice = "af_heart"
     @AppStorage("audioGenPhononVoice") private var phononVoice = ""
     @State private var phononGroups: [PhononVoiceCatalog.Group] = []
-    @State private var phononError: String?
+    /// The voice and language picked for each model (`AudioGenSettings`).
+    @State private var voices: [String: String] = [:]
+    @State private var languages: [String: String] = [:]
     /// Selected network model's routing id (`<model>@<peer>`); nil = local.
     @State private var lanModel: String? = nil
     @State private var refAudioURL: URL? = nil
@@ -213,41 +275,25 @@ struct VoiceGenView: View {
         }
     }
 
-    private var selectedVoice: String? {
-        if model.backend == .kokoro { return kokoroVoice }
-        guard model.backend == .phonon, lanModel == nil,
-              phononGroups.contains(where: { $0.voices.contains { $0.id == phononVoice } }) else { return nil }
-        return phononVoice
+    private var choices: SpeechChoices {
+        SpeechChoices(model, lanModel: lanModel, rows: server.allModels)
     }
 
-    @ViewBuilder private var phononVoicePicker: some View {
-        Picker("Voice", selection: Binding(get: { selectedVoice ?? "" }, set: { phononVoice = $0 })) {
-            Text("Default").tag("")
-            ForEach(phononGroups) { group in
-                Section(group.title) {
-                    ForEach(group.voices) { voice in
-                        Text(voice.name).tag(voice.id)
-                    }
-                }
-            }
-        }
-        .task(id: model.repo) {
-            phononGroups = []
-            phononError = nil
-            guard let path = ServerManager.resolveModelDir(repo: model.repo) else { return }
-            do {
-                let groups = try await PhononVoiceCatalog.groups(in: URL(fileURLWithPath: path))
-                if !Task.isCancelled { phononGroups = groups }
-            } catch {
-                if !Task.isCancelled { phononError = error.localizedDescription }
-            }
-        }
-        if let phononError {
-            Text(phononError).font(.app(.caption)).foregroundStyle(.secondary)
-        } else if !phononGroups.isEmpty && phononGroups.first?.id != "built-in" {
-            Text("Additional voices download on first use (~250 KB each).")
-                .font(.app(.caption)).foregroundStyle(.secondary)
-        }
+    private var pickKey: String { LanPick.persisted(lanModel: lanModel, presetId: model.id) }
+
+    /// The app fetches this pack's further voices itself, so its menu lists more than the server can.
+    private var usesPhononCatalog: Bool {
+        model.backend == .phonon && lanModel == nil && downloads.bundleReady(model.bundle)
+    }
+
+    private var clipSetsVoice: Bool { choices.clones && refAudioURL != nil }
+
+    private var selectedVoice: String? {
+        // Kokoro's menu has no Default, so it always names one.
+        if model.backend == .kokoro { return choices.voice(kokoroVoice) ?? choices.voices.first }
+        guard usesPhononCatalog else { return clipSetsVoice ? nil : choices.voice(voices[pickKey]) }
+        guard phononGroups.contains(where: { $0.voices.contains { $0.id == phononVoice } }) else { return nil }
+        return phononVoice
     }
 
     private func play(_ path: String) {
@@ -266,12 +312,20 @@ struct VoiceGenView: View {
                 // it wants — so it is read before the inputs it governs.
                 VStack(alignment: .leading, spacing: 14) {
                     modelSection
-                    if model.backend == .kokoro { KokoroVoicePicker(selection: $kokoroVoice) }
-                    if model.backend == .phonon, lanModel == nil, downloads.bundleReady(model.bundle) {
-                        phononVoicePicker
+                    if model.backend == .kokoro {
+                        KokoroVoicePicker(
+                            selection: Binding(get: { selectedVoice ?? kokoroVoice }, set: { kokoroVoice = $0 }),
+                            voices: choices.voices)
+                    } else if usesPhononCatalog {
+                        PhononVoicePicker(
+                            repo: model.repo, groups: $phononGroups,
+                            selection: Binding(get: { selectedVoice ?? "default" }, set: { phononVoice = $0 }))
+                    } else {
+                        SpeechVoicePickers(choices: choices, voice: $voices[pickKey], language: $languages[pickKey],
+                                           clipSetsVoice: clipSetsVoice)
                     }
                     textSection
-                    if VoiceGenInputs.showsReference(model) { referenceSection }
+                    if choices.clones { referenceSection }
                     // Generate stands apart from the settings it acts on.
                     actionRow.padding(.top, 14)
                 }
@@ -503,11 +557,12 @@ struct VoiceGenView: View {
                     trailing: MediaDropWellOption(
                         title: "Record audio…",
                         systemImage: "microphone.badge.plus",
-                        caption: L10n.format("~%llds recommended", Int64(model.recommendedRefSeconds)),
+                        caption: model.recommendedRefSeconds > 0
+                            ? L10n.format("~%llds recommended", Int64(model.recommendedRefSeconds)) : "",
                         action: startRecording))
             }
 
-            if refAudioURL == nil {
+            if refAudioURL == nil, choices.voices.isEmpty {
                 // The well already says how to add a clip and how long it wants
                 // one; what is left to say is what happens without it.
                 Text("Without a reference, the model's default voice is used.")
@@ -687,6 +742,8 @@ struct VoiceGenView: View {
         lanModel = LanPick.lanId(s.modelId)
         keepResident = s.keepResident
         text = s.text
+        voices = s.voices
+        languages = s.languages
         // The clip is a temp transcode; only restore it while it still exists.
         refAudioURL = s.refAudioPath.flatMap { FileManager.default.fileExists(atPath: $0) ? URL(fileURLWithPath: $0) : nil }
     }
@@ -695,10 +752,12 @@ struct VoiceGenView: View {
     /// blob, so a single `onChange` persists all of it.
     private var stickySnapshot: AudioGenSettings {
         var s = AudioGenSettings()
-        s.modelId = LanPick.persisted(lanModel: lanModel, presetId: model.id)
+        s.modelId = pickKey
         s.keepResident = keepResident
         s.text = text
         s.refAudioPath = refAudioURL?.path
+        s.voices = voices
+        s.languages = languages
         return s
     }
 
@@ -710,12 +769,15 @@ struct VoiceGenView: View {
         stopDictation() // the open mic would pick up the played result
         // A clip the pane is no longer showing must not still shape the
         // request: the same predicate decides both.
-        let clones = VoiceGenInputs.showsReference(model)
+        let choices = choices
+        var model = model
+        model.clones = choices.clones
         let req = AudioGenRequest(
             model: model,
             text: text,
             voice: selectedVoice,
-            refAudioPath: clones ? refAudioURL?.path : nil,
+            language: usesPhononCatalog ? nil : choices.language(languages[pickKey]),
+            refAudioPath: choices.clones ? refAudioURL?.path : nil,
             keepResident: keepResident,
             lanModelId: lanModel
         )

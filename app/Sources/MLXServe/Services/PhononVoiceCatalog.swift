@@ -45,6 +45,12 @@ enum PhononVoiceCatalog {
         }
     }
 
+    /// The voices of the installed pack `repo`; none when it is not on this Mac.
+    @MainActor static func groups(repo: String) async throws -> [Group] {
+        guard let path = ServerManager.resolveModelDir(repo: repo) else { return [] }
+        return try await groups(in: URL(fileURLWithPath: path))
+    }
+
     static func groups(in directory: URL) async throws -> [Group] {
         let config = try Config.read(directory)
         if !config.builtIn.isEmpty {

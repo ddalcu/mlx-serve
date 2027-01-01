@@ -32,11 +32,12 @@ final class VoicePaneInputsTests: XCTestCase {
     /// request cannot disagree about whether a clip is wanted.
     func testThePaneAsksForAClipOnExactlyThoseModels() {
         let customPlain = AudioModelPreset.customSpeech(id: "ext/my-plain-tts")
-        XCTAssertTrue(VoiceGenInputs.showsReference(.qwen3TTS06B8bit))
-        XCTAssertTrue(VoiceGenInputs.showsReference(.mingTTS8bit))
-        XCTAssertFalse(VoiceGenInputs.showsReference(customPlain))
-        XCTAssertFalse(VoiceGenInputs.showsReference(.supertonic))
-        XCTAssertFalse(VoiceGenInputs.showsReference(.kokoro82M))
+        func asks(_ model: AudioModelPreset) -> Bool { SpeechChoices(model, lanModel: nil, rows: []).clones }
+        XCTAssertTrue(asks(.qwen3TTS06B8bit))
+        XCTAssertTrue(asks(.mingTTS8bit))
+        XCTAssertFalse(asks(customPlain))
+        XCTAssertFalse(asks(.supertonic))
+        XCTAssertFalse(asks(.kokoro82M))
 
         XCTAssertEqual(AudioGenRequest.clonableReference(request(.mingTTS8bit, path: "/tmp/voice.wav")),
                        "/tmp/voice.wav")

@@ -33,6 +33,49 @@ pub fn caps(dir: *const abi.PackDir, out: *abi.MediaCaps) callconv(.c) void {
     out.* = .{ .routes = .{ .speech = true } };
 }
 
+pub const EN_VOICES = [_][]const u8{ "US_Emma", "UK_George", "UK_Charlotte" };
+pub const ZH_VOICES = [_][]const u8{
+    "灵小安",
+    "灵语汐",
+    "灵小萌",
+    "灵小柔",
+    "灵小雅",
+    "花小呗",
+    "灵韵",
+    "妩媚妲己",
+    "灵婉",
+    "灵小月",
+    "灵朵儿",
+    "灵小锋",
+    "灵小川",
+    "灵小甄",
+    "灵小知",
+    "灵小惠",
+    "灵小晴",
+    "灵小琪",
+    "灵梦",
+    "灵恬",
+    "灵小汐",
+    "灵小棠",
+    "灵小梨",
+    "灵小芸",
+    "灵空",
+    "灵宇",
+    "灵朗",
+    "灵楷",
+    "灵旭",
+    "灵江",
+    "悲伤女声",
+    "皮六",
+    "悟空",
+};
+
+/// No languages: a request names one with its own clip, never beside a voice, and the text's own is found without it.
+pub fn speechInfo(dir: *const abi.PackDir, out: *abi.SpeechInfo) callconv(.c) void {
+    for (EN_VOICES ++ ZH_VOICES) |v| out.voice(out.ctx, .of(v));
+    out.clones = dir.has("campplus.onnx") or dir.has("campplus.safetensors");
+}
+
 pub fn billLoad(dir: *const abi.PackDir, m: *const abi.Machine) callconv(.c) u64 {
     _ = m;
     return bill.safetensorsIn(dir, "") + bill.files(dir, &.{"campplus.onnx"});

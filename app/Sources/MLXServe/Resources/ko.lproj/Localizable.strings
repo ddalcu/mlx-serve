@@ -2624,7 +2624,7 @@
 "Built-in" = "내장";
 "Characters" = "캐릭터";
 "Gradium's compact English speech model with a built-in voice." = "Gradium의 소형 영어 음성 모델로, 내장 음성을 제공합니다.";
-"Gradium's Phonon 31M reads English aloud using its built-in voice." = "Gradium의 Phonon 31M이 내장 음성으로 영어를 읽어 줍니다.";
+"Gradium's Phonon 31M reads English aloud in the voice you pick." = "Gradium의 Phonon 31M이 선택한 음성으로 영어를 읽어 줍니다.";
 "Show 3D in Sidebar" = "사이드바에 3D 표시";
 "Add 3D Model under Create in the sidebar." = "사이드바의 생성 아래에 3D 모델을 추가합니다.";
 "Terminal Clipboard" = "터미널 클립보드";
@@ -2700,3 +2700,4 @@
 "DeepSeek's newest frontier model, packed to 2.7 bits per weight for the Sushi engine so its weights stay in memory on a Mac with 256 GB, for top-tier reasoning, coding and agent work. A 400 GB download, about half of it a lookup table read from disk as it runs. Text only: no image input on this engine yet." = "DeepSeek의 최신 프런티어 모델을 Sushi 엔진용 2.7비트로 압축해 256 GB Mac에서 가중치가 메모리에 상주합니다. 최상급 추론, 코딩, 에이전트 작업용입니다. 다운로드 400 GB 중 약 절반은 실행 중 디스크에서 읽는 조회 테이블입니다. 텍스트 전용으로, 이 엔진에서는 아직 이미지를 입력할 수 없습니다.";
 "The full weights, for 512 GB" = "전체 가중치, 512 GB용";
 "DeepSeek's newest frontier model exactly as released, with nothing squeezed: the best answers this app can give. About 290 GB stays in memory and the download is 512 GB, so it wants a Mac with 512 GB of memory and a fast internal SSD." = "DeepSeek의 최신 프런티어 모델을 압축 없이 출시된 그대로 제공합니다. 이 앱이 낼 수 있는 가장 좋은 답변입니다. 약 290 GB가 메모리에 상주하고 다운로드는 512 GB이므로, 512 GB 메모리와 빠른 내장 SSD를 갖춘 Mac이 필요합니다.";
+"Speech synthesis model." = "음성 합성 모델입니다.";

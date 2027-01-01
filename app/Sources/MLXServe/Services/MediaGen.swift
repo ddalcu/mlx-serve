@@ -1473,11 +1473,13 @@ struct AudioModelPreset: Identifiable, Hashable {
     /// as a hint next to the record button.
     let recommendedRefSeconds: Int
     /// Plain-English explanation shown under the model in the Media pane.
-    let description: String
+    var description: String
     /// A discovered pack keeps its backend when its ID and repo change.
     enum Backend { case qwen3, ming, kokoro, phonon, supertonic, customSpeech }
     var backend: Backend = .qwen3
-    var supportsCloning: Bool { backend == .qwen3 || backend == .ming }
+    /// The server's answer for this pack; nil = go by the family.
+    var clones: Bool? = nil
+    var supportsCloning: Bool { clones ?? (backend == .qwen3 || backend == .ming) }
 
     static func == (lhs: Self, rhs: Self) -> Bool { lhs.id == rhs.id }
     func hash(into hasher: inout Hasher) { hasher.combine(id) }
@@ -2945,6 +2947,7 @@ struct AudioGenRequest {
     /// The text to speak.
     var text: String
     var voice: String? = nil
+    var language: String? = nil
     /// Path to a normalized 24 kHz mono WAV of the voice to clone. `nil` falls
     /// back to the model's default voice (no cloning).
     var refAudioPath: String? = nil

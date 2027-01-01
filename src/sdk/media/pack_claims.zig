@@ -38,7 +38,16 @@ pub fn modelIndexClassIs(dir: *const PackDir, class_name: []const u8) bool {
     return jsonStringIs(dir, "model_index.json", &.{"_class_name"}, class_name);
 }
 
-/// Whether a tensor name in `folder` contains `needle`: its `model.safetensors.index.json` when it has one, else
+/// `rel`'s safetensors header, into `arena`: an object keyed by tensor name. Null when it is missing or not one.
+pub fn readHeader(arena: std.mem.Allocator, dir: *const PackDir, rel: []const u8) ?std.json.ObjectMap {
+    const buf = arena.alloc(u8, 1 << 20) catch return null;
+    var len: usize = 0;
+    if (!dir.safetensors_header(dir.ctx, .of(rel), buf.ptr, buf.len, &len).isOk()) return null;
+    const v = std.json.parseFromSliceLeaky(std.json.Value, arena, buf[0..len], .{}) catch return null;
+    return if (v == .object) v.object else null;
+}
+
+/// Whether a tensor name in `folder` ("" = the root) contains `needle`: its `model.safetensors.index.json` when it has one, else
 /// every shard's header (never the weights).
 pub fn shardsName(dir: *const PackDir, folder: []const u8, needle: []const u8) bool {
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
@@ -47,13 +56,14 @@ pub fn shardsName(dir: *const PackDir, folder: []const u8, needle: []const u8) b
     const buf = a.alloc(u8, 16 << 20) catch return false;
     var pbuf: [1024]u8 = undefined;
     var why: abi.Verdict = .{};
-    const index = std.fmt.bufPrint(&pbuf, "{s}/model.safetensors.index.json", .{folder}) catch return false;
+    const sep = if (folder.len == 0) "" else "/";
+    const index = std.fmt.bufPrint(&pbuf, "{s}{s}model.safetensors.index.json", .{ folder, sep }) catch return false;
     if (dir.readFile(index, buf, &why)) |idx| return std.mem.indexOf(u8, idx, needle) != null;
     const names = a.alloc(u8, 64 << 10) catch return false;
     var it = dir.entries(folder, names) orelse return false;
     while (it.next()) |e| {
         if (!std.mem.endsWith(u8, e, ".safetensors")) continue;
-        const rel = std.fmt.bufPrint(&pbuf, "{s}/{s}", .{ folder, e }) catch continue;
+        const rel = std.fmt.bufPrint(&pbuf, "{s}{s}{s}", .{ folder, sep, e }) catch continue;
         var len: usize = 0;
         if (!dir.safetensors_header(dir.ctx, .of(rel), buf.ptr, buf.len, &len).isOk()) continue;
         if (std.mem.indexOf(u8, buf[0..len], needle) != null) return true;
@@ -90,5 +100,7 @@ test "pack claims: a tensor name is found through the index or a shard header" {
     try testing.expect(shardsName(&dir, "transformer", "double_stream_modulation_img"));
     try testing.expect(!shardsName(&dir, "transformer", "encoder.conv_in"));
     try testing.expect(shardsName(&dir, "indexed", "encoder.conv_in"));
+    const root: fixture.MemDir = .{ .files = &.{.{ .name = "model.safetensors", .bytes = try t.bytes() }} };
+    try testing.expect(shardsName(&root.packDir(), "", "double_stream_modulation_img"));
     try testing.expect(!shardsName(&dir, "missing", "x"));
 }

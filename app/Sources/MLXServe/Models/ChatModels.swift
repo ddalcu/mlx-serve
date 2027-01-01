@@ -502,8 +502,12 @@ struct ModelInfo: Equatable {
     /// True when the model answers in speech itself (`output_modalities` holds `audio`: LFM3-Audio, Omni). Voice
     /// mode then sends what the user said and plays what the model says, instead of dictation + a system voice.
     var speaks: Bool = false
-    /// The voices a model that speaks answers in (`<language>-<female|male>`), as its row lists them.
+    /// The voices a model that speaks answers in (`<language>-<female|male>`), or a speech model's, as its row lists them.
     var voices: [String] = []
+    /// The `language` values a speech model takes.
+    var languages: [String] = []
+    /// Whether a speech model copies the voice of a clip; nil when the row does not say (an older server).
+    var clonesVoice: Bool? = nil
     /// Raw `capabilities` array as the server sent it ("chat", "vision",
     /// "image", "video", "audio", "embeddings", …). `slotKind` classifies a
     /// registry entry into a tray slot from these.

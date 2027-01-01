@@ -47,6 +47,24 @@ final class VoicePreviewerTests: XCTestCase {
         XCTAssertNil(p.error)
     }
 
+    func testAPhononPreviewSaysTheCatalogNameAndNeverTheId() async {
+        var spoken: [String] = []
+        let p = VoicePreviewer(
+            synthesize: { text, _ in spoken.append(text); return Data() },
+            play: { _ in },
+            phononName: { $0 == "x1_qzv" ? "Marlowe" : nil })
+
+        p.preview("x1_qzv", engine: .phonon)
+        await settle(p)
+        p.preview("x2_wjk", engine: .phonon)
+        await settle(p)
+
+        XCTAssertEqual(spoken.count, 2)
+        XCTAssertTrue(spoken.first?.contains("Marlowe") == true, "\(spoken)")
+        XCTAssertFalse(spoken.joined().lowercased().contains("qzv"), "\(spoken)")
+        XCTAssertFalse(spoken.joined().lowercased().contains("wjk"), "\(spoken)")
+    }
+
     func testActiveTracksTheClickedSpecSoTheRightRowShowsTheSpinner() async {
         let gate = Gate()
         let p = VoicePreviewer(

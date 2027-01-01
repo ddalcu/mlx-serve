@@ -20,8 +20,10 @@ final class VoicePreviewer: ObservableObject {
 
     typealias Synthesize = (_ text: String, _ voice: NeuralVoice) async -> Data?
     typealias Play = (Data) async -> Void
+    typealias PhononName = (_ id: String) async -> String?
 
     private var synthesize: Synthesize
+    private var phononName: PhononName
     private var play: Play
     private var stopPlayback: () -> Void
     private var generation = 0
@@ -36,10 +38,12 @@ final class VoicePreviewer: ObservableObject {
     /// per-call server injection `AudioGenService` uses.
     init(synthesize: @escaping Synthesize = { _, _ in nil },
          play: @escaping Play = { _ in },
-         stopPlayback: @escaping () -> Void = {}) {
+         stopPlayback: @escaping () -> Void = {},
+         phononName: @escaping PhononName = { _ in nil }) {
         self.synthesize = synthesize
         self.play = play
         self.stopPlayback = stopPlayback
+        self.phononName = phononName
     }
 
     /// Bind to the app's server. Idempotent — `.onAppear` fires more than once
@@ -53,6 +57,10 @@ final class VoicePreviewer: ObservableObject {
         synthesize = { text, voice in await tts.synthesize(text: text, voice: voice) }
         play = { data in await player.play(data) }
         stopPlayback = { player.stop() }
+        phononName = { id in
+            let groups = try? await PhononVoiceCatalog.groups(repo: AudioModelPreset.phonon31M.repo)
+            return groups?.flatMap(\.voices).first { $0.id == id }?.name
+        }
     }
 
     /// Audition `spec`: a Kokoro voice id (or a comma-separated blend), or with `engine: .lfm3` an LFM3 voice id.
@@ -60,7 +68,7 @@ final class VoicePreviewer: ObservableObject {
         let voice = spec.trimmingCharacters(in: .whitespaces)
         guard !voice.isEmpty else { return }
         switch engine {
-        case .phonon: preview(.phonon)
+        case .phonon: preview(.phonon(voice: voice))
         case .lfm3: preview(.lfm3(voice: voice))
         default: preview(.kokoro(voice: voice))
         }
@@ -78,7 +86,12 @@ final class VoicePreviewer: ObservableObject {
 
         inFlight = Task { [weak self] in
             guard let self else { return }
-            let text = KokoroVoiceCatalog.previewSentence(for: voice)
+            // A Phonon id is not a name, and Kokoro's rule would read one out of it.
+            let text = if case .phonon = selection {
+                await self.phononName(voice).map { "Hi, I'm \($0). This is how I sound." } ?? "Hi. This is how I sound."
+            } else {
+                KokoroVoiceCatalog.previewSentence(for: voice)
+            }
             let data = await self.synthesize(text, selection)
             // A newer preview started while this one was synthesizing — drop it
             // rather than talking over the voice the user actually wants.

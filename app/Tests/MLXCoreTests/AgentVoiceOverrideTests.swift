@@ -24,13 +24,23 @@ final class AgentVoiceOverrideTests: XCTestCase {
             .clone(clipPath: "/c.wav"))
     }
 
-    @MainActor func testPhononVoice() throws {
-        let options = options { $0.voiceEngine = .phonon }
-        XCTAssertEqual(ActiveAgentVoice.neuralVoice(agent: nil, options: options), .phonon)
-        let body = VoiceCloneTTS.requestBody(model: "phonon", text: "Hello", voice: .phonon)
-        XCTAssertEqual(body["voice"] as? String, "default")
+    @MainActor func testPhononSpeaksInThePickedVoice() throws {
+        let global = options { $0.voiceEngine = .phonon; $0.phononVoice = "amy" }
+        XCTAssertEqual(ActiveAgentVoice.neuralVoice(agent: nil, options: global), .phonon(voice: "amy"))
+        XCTAssertEqual(ActiveAgentVoice.neuralVoice(agent: .phonon("ben"), options: global), .phonon(voice: "ben"))
+        let body = VoiceCloneTTS.requestBody(model: "phonon", text: "Hello", voice: .phonon(voice: "ben"))
+        XCTAssertEqual(body["voice"] as? String, "ben")
         XCTAssertNil(body["ref_audio"])
-        XCTAssertEqual(try JSONDecoder().decode(AgentVoice.self, from: JSONEncoder().encode(AgentVoice.phonon)), .phonon)
+        XCTAssertEqual(try JSONDecoder().decode(AgentVoice.self, from: JSONEncoder().encode(AgentVoice.phonon("ben"))), .phonon("ben"))
+        XCTAssertEqual(try JSONDecoder().decode(ServerOptions.self, from: JSONEncoder().encode(global)).phononVoice, "amy")
+    }
+
+    func testPhononSavedBeforeItHadVoicesKeepsItsDefault() throws {
+        for saved in [#"{"engine":"phonon","value":"default"}"#, #"{"engine":"phonon"}"#] {
+            XCTAssertEqual(try JSONDecoder().decode(AgentVoice.self, from: Data(saved.utf8)), .phonon("default"))
+        }
+        let options = try JSONDecoder().decode(ServerOptions.self, from: Data(#"{"voiceEngine":"phonon"}"#.utf8))
+        XCTAssertEqual(ActiveAgentVoice.neuralVoice(agent: nil, options: options), .phonon(voice: "default"))
     }
 
     func testSettingsOfferNoSystemVoiceAndASavedOneBecomesKokoro() throws {

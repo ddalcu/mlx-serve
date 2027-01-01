@@ -29,6 +29,9 @@ The scaffold is a sine-tone generator: one `gain` weight, a WAV out. Replace the
 Audio packs say which route they serve in `caps.routes` (`speech`, `music`, `sound`), which map to
 `/v1/audio/speech`, `/v1/audio/music-generations` and `/v1/audio/sound-generations`.
 
+`speech_info` (optional) names a speech pack's voices and languages and says whether it clones, for its `/v1/models`
+row; the app builds its voice menu from that. Read it from the pack's small files, never a weight.
+
 ## The job loop
 
 ```zig
