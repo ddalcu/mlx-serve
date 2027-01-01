@@ -60,7 +60,51 @@ final class VoicePaneInputsTests: XCTestCase {
 @MainActor
 final class VoicePaneModelPickTests: XCTestCase {
 
-    func testGeneratingWithTheModelThePaneOpenedOnKeepsIt() async throws {
+    func testCancellingTheRAMWarningPicksNothing() async throws {
+        try await answerRAMWarning("Cancel") { _ in
+            XCTAssertEqual(AudioGenSettings.load().modelId, "")
+        }
+    }
+
+    func testGeneratingAnywayKeepsTheModelThePaneOpenedOn() async throws {
+        try await answerRAMWarning("Generate Anyway") { server in
+            let id = server.allModels[0].name
+            XCTAssertEqual(AudioGenSettings.load().modelId, id)
+            XCTAssertEqual(AudioGenSettings.load().resolvedModel(models: server.allModels) { _ in true }.id, id,
+                           "a pack downloaded later does not take over")
+        }
+    }
+
+    func testAnUnfinishedPackDoesNotBeatAFinishedOne() throws {
+        let root = NSTemporaryDirectory() + "voice-unfinished-\(UUID().uuidString)"
+        defer { try? FileManager.default.removeItem(atPath: root) }
+        func write(_ path: String) throws {
+            try FileManager.default.createDirectory(atPath: (path as NSString).deletingLastPathComponent,
+                                                    withIntermediateDirectories: true)
+            try Data("{}".utf8).write(to: URL(fileURLWithPath: path))
+        }
+        let unfinished = AudioModelPreset.qwen3TTS06B8bit
+        for file in ["config.json", "speech_tokenizer/model.safetensors", "model.safetensors.partial"] {
+            try write(root + "/" + unfinished.repo + "/" + file)
+        }
+        let kokoro = try XCTUnwrap(AudioModelPreset.kokoro82M.bundle.components.first)
+        for file in kokoro.readyMarkers.map({ $0.contains(".") ? $0 : $0 + "/x" }) + ["model.safetensors"] {
+            try write(root + "/" + kokoro.repo + "/" + file)
+        }
+        let downloads = DownloadManager(modelsRoot: root)
+        let server = ServerManager()
+        server.allModels = [ModelInfo(name: unfinished.id, quantBits: 8, layers: 0, hiddenSize: 0, vocabSize: 0,
+                                      contextLength: 0, modelMaxTokens: 0, architecture: "qwen3_tts",
+                                      capabilities: ["audio"], modality: "speech")]
+        let picked = AudioGenSettings().resolvedModel(models: server.allModels, roots: [root]) {
+            VoiceGenView.isAvailable($0, downloads: downloads, server: server)
+        }
+        XCTAssertEqual(picked, .kokoro82M)
+        XCTAssertTrue(VoiceGenView.isAvailable(unfinished, downloads: DownloadManager(modelsRoot: root + "/none"),
+                                               server: server), "a pack only the server can see still counts")
+    }
+
+    private func answerRAMWarning(_ button: String, check: (ServerManager) -> Void) async throws {
         _ = NSApplication.shared
         let defaults = UserDefaults.standard
         let saved = defaults.data(forKey: "audioGenSettings")
@@ -71,15 +115,19 @@ final class VoicePaneModelPickTests: XCTestCase {
         let root = NSTemporaryDirectory() + "voice-pick-\(UUID().uuidString)"
         defer { try? FileManager.default.removeItem(atPath: root) }
 
-        // Too big for any Mac, so Generate stops at the RAM warning and starts no server.
+        // Too big for any Mac, so Generate stops at the RAM warning.
         let id = "local/pick-\(UUID().uuidString)"
         let server = ServerManager()
+        // "Starting" makes a generation wait instead of launching a server.
+        server.status = .starting
+        let service = AudioGenService()
+        defer { service.cancel() }
         server.allModels = [ModelInfo(name: id, quantBits: 8, layers: 0, hiddenSize: 0, vocabSize: 0,
                                       contextLength: 0, modelMaxTokens: 0, architecture: "some_tts",
                                       capabilities: ["audio"], bytesOnDisk: 100_000_000_000_000,
                                       modality: "speech")]
         let view = VoiceGenView()
-            .environmentObject(AudioGenService())
+            .environmentObject(service)
             .environmentObject(server)
             .environmentObject(DownloadManager(modelsRoot: root))
             .environmentObject(AppState(startServerAtLaunch: false))
@@ -105,8 +153,12 @@ final class VoicePaneModelPickTests: XCTestCase {
         }
 
         XCTAssertTrue(handled, "Generate never took the key")
-        XCTAssertEqual(AudioGenSettings.load().modelId, id)
-        XCTAssertEqual(AudioGenSettings.load().resolvedModel(models: server.allModels) { _ in true }.id, id,
-                       "a pack downloaded later does not take over")
+        func buttons(_ view: NSView) -> [NSButton] {
+            ((view as? NSButton).map { [$0] } ?? []) + view.subviews.flatMap(buttons)
+        }
+        let sheet = try XCTUnwrap(window.attachedSheet?.contentView, "no RAM warning")
+        try XCTUnwrap(buttons(sheet).first { $0.title == button }).performClick(nil)
+        try await Task.sleep(nanoseconds: 500_000_000)
+        check(server)
     }
 }

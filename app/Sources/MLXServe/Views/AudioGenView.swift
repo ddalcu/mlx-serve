@@ -304,7 +304,7 @@ struct VoiceGenView: View {
             Button(role: .cancel) { pendingRequest = nil } label: { Text("Cancel")
                 .font(.app(.body)) }
             Button(role: .destructive) {
-                if let req = pendingRequest { service.generate(req, server: server) }
+                if let req = pendingRequest { start(req) }
                 pendingRequest = nil
             } label: { Text("Generate Anyway")
                 .font(.app(.body)) }
@@ -688,8 +688,16 @@ struct VoiceGenView: View {
 
     private func openingModel(_ s: AudioGenSettings) -> AudioModelPreset {
         s.resolvedModel(models: server.allModels) {
-            downloads.bundleReady($0.bundle) || server.hasLocalModel($0.id)
+            Self.isAvailable($0, downloads: downloads, server: server)
         }
+    }
+
+    /// A folder the app can see has to be finished; the server's word counts only for one it can't.
+    static func isAvailable(_ preset: AudioModelPreset, downloads: DownloadManager, server: ServerManager) -> Bool {
+        guard downloads.existingModelDir(for: preset.repo) != nil else {
+            return downloads.bundleReady(preset.bundle) || server.hasLocalModel(preset.id)
+        }
+        return downloads.bundleReady(preset.bundle) && !downloads.hasPartialDownload(preset.repo)
     }
 
     private func hydrate() {
@@ -731,7 +739,6 @@ struct VoiceGenView: View {
             keepResident: keepResident,
             lanModelId: lanModel
         )
-        modelPicked = true
         persist()
         let total = RAMChecker.totalGB
         let needed = model.approxRAMGB
@@ -741,6 +748,13 @@ struct VoiceGenView: View {
             showRAMWarning = true
             return
         }
+        start(req)
+    }
+
+    /// The model is kept only once it is really used: Cancel on the RAM warning leaves nothing picked.
+    private func start(_ req: AudioGenRequest) {
+        modelPicked = true
+        persist()
         service.generate(req, server: server)
     }
 
