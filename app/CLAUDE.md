@@ -166,7 +166,7 @@ A second copy of any of these is how it broke before.
 - **Hide a toolbar's material, never the bar** (`.toolbarBackground(.hidden)`): the traffic lights live in it. Changing content never goes in a `ToolbarItem`, which cannot re-measure; new chat controls go in the composer row.
 - **`.background(.regularMaterial)` fills the safe areas**: pass `ignoresSafeAreaEdges: []`. Frost comes from `scrollEdgeEffectStyle`; a hand-drawn band swallows clicks.
 - **A popover or menu over the composer takes its focus**: the slash menu (`SlashSkillMenu`) is an overlay and hover cards (`HoverCard`) are a window that can never be key. Opening a menu sends no hover exit.
-- **An icon-only button takes `.hoverCard`, not `.help`**: it shows the card and gives VoiceOver the label and hint. Bare Close, Copy, Play, Pause and Stop take `.plainLabel`, as does a `ToolbarItem` button, where the hover anchor may never be placed. A click that deletes or stops something has a `warning`.
+- **An icon-only button takes `.hoverCard`, not `.help`**: it shows the card and gives VoiceOver the label and hint. Outside the chat's own reply buttons, bare Close, Copy, Play, Pause and Stop take `.plainLabel`, as does a `ToolbarItem` button, where the hover anchor may never be placed. A click that deletes or stops something has a `warning`.
 - **An IME composition owns the composer until it commits**: a recovered steering note waits. Guards: `SteeringNotesTests`, `ComposerMarkedTextTests`.
 - **Every resizable scene is `.windowManagerRole(.principal)`**, or the menu-bar app's windows cannot go full screen.
 - **One huge view expression can take the type-checker ten minutes**: when a build time jumps, split the last view you wrote.

@@ -564,6 +564,7 @@ struct ModernPlaylist: View {
             .buttonStyle(.plain)
             .disabled(locked)
             .accessibilityLabel(Text(verbatim: meta.title))
+            .help(path)
             if hover || playing {
                 rowAction("square.and.arrow.down", L10n.text("Export as M4A")) { AudioExport.exportAndReveal(path) }
                 rowAction("folder", L10n.text("Reveal in Finder")) {
@@ -580,7 +581,6 @@ struct ModernPlaylist: View {
         .onHover { inside in
             if inside { hovered = path } else if hovered == path { hovered = nil }
         }
-        .help(path)
     }
 
     private func rowAction(_ symbol: String, _ title: String, action: @escaping () -> Void) -> some View {
