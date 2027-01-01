@@ -109,6 +109,9 @@ struct VideoGenView: View {
     @State private var turbo: Bool = false
     /// Hydration guard — see ImageGenView for the full rationale.
     @State private var hydrating: Bool = false
+    @State private var unresolvedId: String?
+    /// The saved values the stand-in model could not hold, and what it showed instead.
+    @State private var heldForLateModel: (saved: VideoGenSettings, turbo: Bool, steps: Int, windows: Int, frames: Int)?
     @State private var didHydrate: Bool = false
     /// True while a drag carrying a file hovers the first-frame section —
     /// drives that section's dashed-border highlight (see `MediaDropTarget`).
@@ -142,7 +145,7 @@ struct VideoGenView: View {
                 hydrating = true
                 hydrate()
                 didHydrate = true
-                DispatchQueue.main.async { hydrating = false }
+                DispatchQueue.main.async { hydrating = false; adoptUsePick() }
             }
             // The service keeps `.completed` across navigation while this
             // pane unmounts, and no phase change follows: appearing is what
@@ -153,6 +156,13 @@ struct VideoGenView: View {
             // the picker (discovery lands seconds after the server boots).
             if server.status == .running { Task { await server.refreshModels() } }
         }
+        .onChange(of: appState.mediaRowsKey(busy: service.isRunning)) { _, _ in
+            adoptUsePick()
+            let waiting = unresolvedId != nil
+            appState.reselect($unresolvedId, $model, $hydrating, busy: service.isRunning, VideoGenSettings.load().resolvedModel)
+            if waiting, unresolvedId == nil { restoreHeldFields() }
+        }
+        .onDisappear { appState.mediaPick = nil }
         // ONE observation of the whole blob (the Music pane's mechanism):
         // anything in `stickySnapshot` is sticky by construction.
         .onChange(of: stickySnapshot) { _, _ in guard !hydrating else { return }; persist() }
@@ -449,12 +459,12 @@ struct VideoGenView: View {
                 CustomMediaModels.videoPreset(for: $0, from: models)
             },
             bundleOf: { $0.bundle },
-            downloads: downloads,
+            downloads: downloads, appState: appState,
             onDownloadFinished: {
                 appState.refreshModels()
                 speechPreset = Self.resolveSpeechPreset(models: server.allModels)
             },
-            persist: persist,
+            persist: { unresolvedId = nil; persist() },
             status: AnyView(residencyRow),
             accessory: keepResidentToggle)
         .onChange(of: model) { _, _ in guard !hydrating else { return }; applyModelDefaults(); persist() }
@@ -1888,6 +1898,7 @@ struct VideoGenView: View {
                         .buttonStyle(.bordered)
                     } else {
                         Button {
+                            appState.mediaPick = nil
                             tts.generate(AudioGenRequest(model: preset, text: speechText), server: server)
                         } label: {
                             Label(L10n.text(audioURL == nil ? "Create speech" : "Recreate speech"), systemImage: "waveform")
@@ -2466,7 +2477,7 @@ struct VideoGenView: View {
                 case .failed(let notice):
                     MediaFailureView(
                         notice: notice,
-                        onUnloadAndRetry: { service.unloadOtherModelsAndRetry(server: server) },
+                        onUnloadAndRetry: { appState.mediaPick = nil; service.unloadOtherModelsAndRetry(server: server) },
                         onShowLog: showLogWindow
                     )
                 }
@@ -2521,10 +2532,33 @@ struct VideoGenView: View {
 
     // MARK: - Sticky settings
 
+    private func adoptUsePick() {
+        guard let preset = appState.takeMediaPick(.video, catalog: VideoModelPreset.all, custom: CustomMediaModels.videoPreset(for:from:)) else { return }
+        lanModel = nil
+        unresolvedId = nil
+        model = preset
+        // Saved here as in the chooser: picking the current preset fires no onChange.
+        persist()
+    }
+
+    /// Puts back what the late model supports, except what the user changed while waiting.
+    private func restoreHeldFields() {
+        guard let held = heldForLateModel else { return }
+        heldForLateModel = nil
+        // Turbo goes with the step count it was saved with.
+        if turbo == held.turbo, steps == held.steps { turbo = held.saved.turbo && model.supportsTurbo }
+        if chainWindows == held.windows, model.supportsChainedWindows { chainWindows = min(6, max(1, held.saved.chainWindows)) }
+        if numFrames == held.frames { numFrames = held.saved.numFrames }
+        if turboEngaged { bestQuality = false }
+        clampFramesToRAM()
+        persist()
+    }
+
     private func hydrate() {
         let s = VideoGenSettings.load()
-        model = s.resolvedModel(models: server.allModels)
+        model = s.resolvedModel(models: appState.mediaRows())
         lanModel = LanPick.lanId(s.modelId)
+        unresolvedId = lanModel != nil || model.id == s.modelId ? nil : s.modelId
         quality = s.quality
         // The fields are the canvas now. A blob from a build that stored a
         // PRESET row rather than a typed size opens on that row's numbers, so
@@ -2568,6 +2602,7 @@ struct VideoGenView: View {
         // A LoRA file may have moved since last session — drop stale entries.
         loras.removeAll { !FileManager.default.fileExists(atPath: $0.path) }
         clampFramesToRAM()
+        heldForLateModel = unresolvedId == nil ? nil : (s, turbo, steps, chainWindows, numFrames)
 
         // The draft. Files come back only if they are still there. Anchors and
         // references are restored whatever the model, as they survive a
@@ -2617,7 +2652,7 @@ struct VideoGenView: View {
     /// one `onChange` covers all of them.
     private var stickySnapshot: VideoGenSettings {
         var s = VideoGenSettings()
-        s.modelId = LanPick.persisted(lanModel: lanModel, presetId: model.id)
+        s.modelId = unresolvedId ?? LanPick.persisted(lanModel: lanModel, presetId: model.id)
         s.quality = quality
         // Always the Custom sentinel: the typed pair IS the canvas, and every
         // reader that wants numbers (the chat's `generate_video` among them)
@@ -2656,6 +2691,12 @@ struct VideoGenView: View {
         s.showAdvanced = showAdvanced
         s.storyboardMode = storyboardMode
         s.storyboard = shots
+        // The late model's own values, so leaving the page before it arrives keeps them.
+        if unresolvedId != nil, let held = heldForLateModel {
+            if s.turbo == held.turbo, s.steps == held.steps { s.turbo = held.saved.turbo }
+            if s.chainWindows == held.windows { s.chainWindows = held.saved.chainWindows }
+            if s.numFrames == held.frames { s.numFrames = held.saved.numFrames }
+        }
         return s
     }
 
@@ -2735,6 +2776,7 @@ struct VideoGenView: View {
     /// (idle apps get paged out under pressure) — using it as a hard gate
     /// blocked legitimate runs, so we let the user override.
     private func tryGenerate() {
+        appState.mediaPick = nil
         let req = VideoGenRequest(
             model: model,
             prompt: prompt,
@@ -2779,7 +2821,7 @@ struct VideoGenView: View {
         )
         persist()
 
-        let total = RAMChecker.totalGB
+        let total = appState.ramGB
         let needed = model.approxRAMGB
         if total < needed {
             ramWarningMessage = "This model needs about \(needed) GB of RAM, but your Mac has \(total) GB total. It may run very slowly or fail. Continue?"

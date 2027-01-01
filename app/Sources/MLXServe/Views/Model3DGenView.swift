@@ -44,6 +44,7 @@ struct Model3DGenView: View {
     @State private var pendingRequest: Model3DGenRequest? = nil
     /// Hydration guard — see ImageGenView for the full rationale.
     @State private var hydrating: Bool = false
+    @State private var unresolvedId: String?
     @State private var didHydrate: Bool = false
     /// True while a drag carrying a file hovers the photo section — drives its
     /// dashed-border highlight and the well's fill (see `MediaDropTarget`).
@@ -58,12 +59,17 @@ struct Model3DGenView: View {
                 hydrating = true
                 hydrate()
                 didHydrate = true
-                DispatchQueue.main.async { hydrating = false }
+                DispatchQueue.main.async { hydrating = false; adoptUsePick() }
             }
             // Freshen the network-model list so LAN entries are current in
             // the picker (discovery lands seconds after the server boots).
             if server.status == .running { Task { await server.refreshModels() } }
         }
+        .onChange(of: appState.mediaRowsKey(busy: service.isRunning)) { _, _ in
+            adoptUsePick()
+            appState.reselect($unresolvedId, $model, $hydrating, busy: service.isRunning, Model3DGenSettings.load().resolvedModel)
+        }
+        .onDisappear { appState.mediaPick = nil }
         // ONE observation of the whole blob (the Music pane's mechanism):
         // anything in `stickySnapshot` is sticky by construction.
         .onChange(of: stickySnapshot) { _, _ in guard !hydrating else { return }; persist() }
@@ -153,9 +159,9 @@ struct Model3DGenView: View {
                 CustomMediaModels.meshPreset(for: $0, from: models)
             },
             bundleOf: { $0.bundle },
-            downloads: downloads,
+            downloads: downloads, appState: appState,
             onDownloadFinished: { appState.refreshModels() },
-            persist: persist,
+            persist: { unresolvedId = nil; persist() },
             accessory: keepResidentToggle)
     }
 
@@ -475,10 +481,20 @@ struct Model3DGenView: View {
 
     // MARK: - Sticky settings
 
+    private func adoptUsePick() {
+        guard let preset = appState.takeMediaPick(.mesh, catalog: Model3DModelPreset.all, custom: CustomMediaModels.meshPreset(for:from:)) else { return }
+        lanModel = nil
+        unresolvedId = nil
+        model = preset
+        // Saved here as in the chooser: picking the current preset fires no onChange.
+        persist()
+    }
+
     private func hydrate() {
         let s = Model3DGenSettings.load()
-        model = s.resolvedModel(models: server.allModels)
+        model = s.resolvedModel(models: appState.mediaRows())
         lanModel = LanPick.lanId(s.modelId)
+        unresolvedId = lanModel != nil || model.id == s.modelId ? nil : s.modelId
         steps = s.steps
         guidance = s.guidance
         resolution = s.resolution
@@ -502,7 +518,7 @@ struct Model3DGenView: View {
     /// `onChange` watches this rather than each field.
     private var stickySnapshot: Model3DGenSettings {
         var s = Model3DGenSettings()
-        s.modelId = LanPick.persisted(lanModel: lanModel, presetId: model.id)
+        s.modelId = unresolvedId ?? LanPick.persisted(lanModel: lanModel, presetId: model.id)
         s.steps = steps
         s.guidance = guidance
         s.resolution = resolution
@@ -527,6 +543,7 @@ struct Model3DGenView: View {
     // MARK: - Generate
 
     private func tryGenerate() {
+        appState.mediaPick = nil
         guard let photoURL else { return }
         let req = Model3DGenRequest(
             model: model,
@@ -547,7 +564,7 @@ struct Model3DGenView: View {
             splatPhoto: splatPhoto
         )
         persist()
-        let total = RAMChecker.totalGB
+        let total = appState.ramGB
         let needed = model.approxRAMGB(trellisResolution: trellisResolution)
         if total < needed {
             ramWarningMessage = "This model needs about \(needed) GB of RAM, but your Mac has \(total) GB total. It may run very slowly or fail. Continue?"

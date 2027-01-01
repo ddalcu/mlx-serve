@@ -176,6 +176,7 @@ struct VoiceGenView: View {
     @State private var keepResident: Bool = false
     /// Hydration guard — see ImageGenView for the full rationale.
     @State private var hydrating: Bool = false
+    @State private var unresolvedId: String?
     @State private var didHydrate: Bool = false
 
     var body: some View {
@@ -187,24 +188,21 @@ struct VoiceGenView: View {
                 hydrating = true
                 hydrate()
                 didHydrate = true
-                DispatchQueue.main.async { hydrating = false }
+                DispatchQueue.main.async { hydrating = false; adoptUsePick() }
             }
             // Freshen the network-model list so LAN entries are current in
             // the picker (discovery lands seconds after the server boots).
             if server.status == .running { Task { await server.refreshModels() } }
         }
-        .onDisappear { stopDictation() }
+        .onDisappear {
+            stopDictation()
+            appState.mediaPick = nil
+        }
         .onChange(of: model) { _, _ in guard !hydrating else { return }; persist() }
         .onChange(of: stickySnapshot) { _, _ in guard !hydrating else { return }; persist() }
-        .onChange(of: server.allModels.map(\.name)) { _, _ in
-            let s = AudioGenSettings.load()
-            guard lanModel == nil, model.id != s.modelId else { return }
-            let resolved = s.resolvedModel(models: server.allModels)
-            if resolved.id != model.id {
-                hydrating = true
-                model = resolved
-                DispatchQueue.main.async { hydrating = false }
-            }
+        .onChange(of: appState.mediaRowsKey(busy: service.isRunning)) { _, _ in
+            adoptUsePick()
+            appState.reselect($unresolvedId, $model, $hydrating, busy: service.isRunning, AudioGenSettings.load().resolvedModel)
         }
         .onChange(of: service.phase) { _, phase in
             // A new generation stops whatever is still playing.
@@ -440,9 +438,9 @@ struct VoiceGenView: View {
                 CustomMediaModels.audioPreset(for: $0, from: models)
             },
             bundleOf: { $0.bundle },
-            downloads: downloads,
+            downloads: downloads, appState: appState,
             onDownloadFinished: { appState.refreshModels() },
-            persist: persist,
+            persist: { unresolvedId = nil; persist() },
             accessory: keepResidentToggle)
         .onChange(of: model) { _, _ in guard !hydrating else { return }; persist() }
     }
@@ -681,10 +679,20 @@ struct VoiceGenView: View {
 
     // MARK: - Sticky settings
 
+    private func adoptUsePick() {
+        guard let preset = appState.takeMediaPick(.voice, catalog: AudioModelPreset.allIncludingVoiceOnly, custom: CustomMediaModels.audioPreset(for:from:)) else { return }
+        lanModel = nil
+        unresolvedId = nil
+        model = preset
+        // Saved here as in the chooser: picking the current preset fires no onChange.
+        persist()
+    }
+
     private func hydrate() {
         let s = AudioGenSettings.load()
-        model = s.resolvedModel(models: server.allModels)
+        model = s.resolvedModel(models: appState.mediaRows())
         lanModel = LanPick.lanId(s.modelId)
+        unresolvedId = lanModel != nil || model.id == s.modelId ? nil : s.modelId
         keepResident = s.keepResident
         text = s.text
         // The clip is a temp transcode; only restore it while it still exists.
@@ -695,7 +703,7 @@ struct VoiceGenView: View {
     /// blob, so a single `onChange` persists all of it.
     private var stickySnapshot: AudioGenSettings {
         var s = AudioGenSettings()
-        s.modelId = LanPick.persisted(lanModel: lanModel, presetId: model.id)
+        s.modelId = unresolvedId ?? LanPick.persisted(lanModel: lanModel, presetId: model.id)
         s.keepResident = keepResident
         s.text = text
         s.refAudioPath = refAudioURL?.path
@@ -707,6 +715,7 @@ struct VoiceGenView: View {
     // MARK: - Generate
 
     private func tryGenerate() {
+        appState.mediaPick = nil
         stopDictation() // the open mic would pick up the played result
         // A clip the pane is no longer showing must not still shape the
         // request: the same predicate decides both.
@@ -720,7 +729,7 @@ struct VoiceGenView: View {
             lanModelId: lanModel
         )
         persist()
-        let total = RAMChecker.totalGB
+        let total = appState.ramGB
         let needed = model.approxRAMGB
         if total < needed {
             ramWarningMessage = "This model needs about \(needed) GB of RAM, but your Mac has \(total) GB total. It may run very slowly or fail. Continue?"

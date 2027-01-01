@@ -604,6 +604,58 @@ class AppState: ObservableObject {
         chatWorkspace = .models(section)
     }
 
+    /// What a media pane resolves a model id against: this Mac's rows, a stand-in for each folder the
+    /// server has not listed, then the network's. `path` is the folder to prefer among same-named ones.
+    func mediaRows(preferring path: String? = nil) -> [ModelInfo] {
+        let folders = localModels.filter { $0.path == path } + localModels.filter { $0.path != path }
+        let standIns = folders.filter { !$0.mediaModelType.isEmpty && !server.hasLocalModel($0.name) }.map {
+            ModelInfo(name: $0.name, quantBits: 0, layers: 0, hiddenSize: 0, vocabSize: 0,
+                      contextLength: 0, modelMaxTokens: 0, architecture: $0.mediaModelType)
+        }
+        // A peer's row with the same id must not stand in for this Mac's folder.
+        return server.allModels.filter { $0.lanPeer == nil } + standIns + server.allModels.filter { $0.lanPeer != nil }
+    }
+
+    /// Changes when an unknown saved model may be selectable: new server rows or folders, or a generation ending.
+    func mediaRowsKey(busy: Bool) -> [[String]] { [server.allModels.map(\.name), localModels.map(\.path), ["\(busy)"]] }
+
+    /// Selects a saved model once it can be found, without restoring fields edited since the pane opened.
+    func reselect<P: Identifiable>(_ unresolved: Binding<String?>, _ model: Binding<P>, _ hydrating: Binding<Bool>,
+                                   busy: Bool, _ resolve: ([ModelInfo]) -> P) where P.ID == String {
+        guard let id = unresolved.wrappedValue, !busy else { return }
+        let found = resolve(mediaRows())
+        guard found.id == id else { return }
+        hydrating.wrappedValue = true
+        model.wrappedValue = found
+        unresolved.wrappedValue = nil
+        DispatchQueue.main.async { hydrating.wrappedValue = false }
+    }
+
+    /// The model a "Use" click named, until its pane selects it.
+    var mediaPick: (modality: MediaModality, id: String, path: String?)?
+
+    /// What the media panes warn against. Per instance so a test can set it.
+    var ramGB = RAMChecker.totalGB
+
+    /// An id the server lists is used as is. Otherwise its own id for the pack at `path` wins over the folder's name.
+    func pickMediaModel(_ modality: MediaModality, id: String, path: String? = nil) {
+        let served = server.hasLocalModel(id) ? nil : path.flatMap { ModelSettingsApply.row(for: $0, in: server.allModels.filter { $0.lanPeer == nil })?.name }
+        mediaPick = (modality, served ?? id, path)
+    }
+
+    /// The preset `modality`'s pane should select, once. A pick nothing here knows stays pending until the server lists it.
+    func takeMediaPick<P: CustomizableMediaPreset>(_ modality: MediaModality, catalog: [P],
+                                                   custom: (String, [ModelInfo]) -> P?) -> P? {
+        guard let pick = mediaPick, pick.modality == modality else { return nil }
+        let id = pick.id
+        // A flat (pre org/name) folder is known by the repo's last component alone.
+        guard let preset = catalog.first(where: { $0.repo == id || (!id.contains("/") && $0.repo.hasSuffix("/" + id)) })
+                ?? custom(id, mediaRows(preferring: pick.path)) else { return nil }
+        mediaPick = nil
+        server.pickedModelDirs[preset.repo] = pick.path
+        return preset
+    }
+
     /// Show a media generator — the ONE way in, same shape as `showModels()`.
     /// The four used to be four `Window` scenes; they are pages of this window
     /// now, so a request has to both pick the page and bring the window up.

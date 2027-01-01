@@ -846,8 +846,13 @@ class ServerManager: ObservableObject {
     }
 
     func resolveModelDir(_ repo: String) -> String? {
-        modelDirResolver(repo)
+        if let dir = pickedModelDirs[repo], DownloadManager.holdsWeightLayout(dir),
+           DownloadManager.holdsCompleteMediaPack(dir) { return dir }
+        return modelDirResolver(repo)
     }
+
+    /// The copy of a repo the user clicked Use on. It wins over the first root holding that repo.
+    var pickedModelDirs: [String: String] = [:]
 
     /// Free a model's resident GPU state (registry keeps the stub). Used by the
     /// media-gen load→generate→unload flow. Idempotent.

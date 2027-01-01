@@ -69,6 +69,7 @@ struct ImageGenView: View {
     /// applyQualityDefaults) which would clobber the just-restored
     /// steps/resolution — so every reset + persist is guarded on this.
     @State private var hydrating: Bool = false
+    @State private var unresolvedId: String?
     /// Hydrate exactly once per window lifetime (the first `.onAppear`).
     @State private var didHydrate: Bool = false
     /// True while a drag carrying a file is hovering the source-image section
@@ -93,12 +94,17 @@ struct ImageGenView: View {
                 didHydrate = true
                 // Clear on the next runloop tick so the cascade of `.onChange`
                 // fired by hydration's state writes is ignored.
-                DispatchQueue.main.async { hydrating = false }
+                DispatchQueue.main.async { hydrating = false; adoptUsePick() }
             }
             // Freshen the network-model list so LAN entries are current in
             // the picker (discovery lands seconds after the server boots).
             if server.status == .running { Task { await server.refreshModels() } }
         }
+        .onChange(of: appState.mediaRowsKey(busy: service.isRunning)) { _, _ in
+            adoptUsePick()
+            appState.reselect($unresolvedId, $model, $hydrating, busy: service.isRunning, ImageGenSettings.load().resolvedModel)
+        }
+        .onDisappear { appState.mediaPick = nil }
         // One persistence site for every sticky control: what is captured in
         // `stickySnapshot` is sticky by construction.
         .onChange(of: stickySnapshot) { _, _ in guard !hydrating else { return }; persist() }
@@ -429,9 +435,9 @@ struct ImageGenView: View {
                 CustomMediaModels.imagePreset(for: $0, from: models)
             },
             bundleOf: { $0.bundle },
-            downloads: downloads,
+            downloads: downloads, appState: appState,
             onDownloadFinished: { appState.refreshModels() },
-            persist: persist,
+            persist: { unresolvedId = nil; persist() },
             accessory: keepResidentToggle)
         .onChange(of: model) { _, _ in guard !hydrating else { return }; applyModelDefaults() }
     }
@@ -971,7 +977,7 @@ struct ImageGenView: View {
                 case .failed(let notice):
                     MediaFailureView(
                         notice: notice,
-                        onUnloadAndRetry: { service.unloadOtherModelsAndRetry(server: server) },
+                        onUnloadAndRetry: { appState.mediaPick = nil; service.unloadOtherModelsAndRetry(server: server) },
                         onShowLog: showLogWindow
                     )
                 }
@@ -1018,14 +1024,24 @@ struct ImageGenView: View {
 
     // MARK: - Sticky settings
 
+    private func adoptUsePick() {
+        guard let preset = appState.takeMediaPick(.image, catalog: ImageModelPreset.all, custom: CustomMediaModels.imagePreset(for:from:)) else { return }
+        lanModel = nil
+        unresolvedId = nil
+        model = preset
+        // Saved here as in the chooser: picking the current preset fires no onChange.
+        persist()
+    }
+
     /// Seed `@State` from the last-used settings. Saved values win; quality is
     /// revalidated against the restored model so it stays in-range. Runs under
     /// `hydrating == true` so the `.onChange` cascade these writes trigger
     /// doesn't reapply preset defaults over them.
     private func hydrate() {
         let s = ImageGenSettings.load()
-        model = s.resolvedModel(models: server.allModels)
+        model = s.resolvedModel(models: appState.mediaRows())
         lanModel = LanPick.lanId(s.modelId)
+        unresolvedId = lanModel != nil || model.id == s.modelId ? nil : s.modelId
         quality = s.quality
         // The fields are the canvas. A blob that stored a PRESET row rather
         // than a typed size opens on that row's numbers, so nobody's saved
@@ -1069,7 +1085,7 @@ struct ImageGenView: View {
     /// to persist, and by `persist()` to save.
     private var stickySnapshot: ImageGenSettings {
         var s = ImageGenSettings()
-        s.modelId = LanPick.persisted(lanModel: lanModel, presetId: model.id)
+        s.modelId = unresolvedId ?? LanPick.persisted(lanModel: lanModel, presetId: model.id)
         s.quality = quality
         // The typed pair IS the canvas, saved as the Custom sentinel that every
         // reader wanting numbers (the chat's `generate_image` among them)
@@ -1133,6 +1149,7 @@ struct ImageGenView: View {
     /// out idle apps under unified-memory pressure, so a "5 GB free" reading
     /// rarely means the system can't allocate the working set.
     private func tryGenerate() {
+        appState.mediaPick = nil
         let req = ImageGenRequest(
             model: model,
             prompt: prompt,
@@ -1159,7 +1176,7 @@ struct ImageGenView: View {
         )
         persist()  // final capture — the agent's generate_image reuses these
 
-        let total = RAMChecker.totalGB
+        let total = appState.ramGB
         let needed = model.approxRAMGB
         if total < needed {
             ramWarningMessage = "This model needs about \(needed) GB of RAM, but your Mac has \(total) GB total. It may run very slowly or fail. Continue?"

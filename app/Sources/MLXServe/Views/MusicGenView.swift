@@ -96,6 +96,7 @@ struct MusicGenView: View {
 
     /// Hydration guard — see ImageGenView for the full rationale.
     @State private var hydrating: Bool = false
+    @State private var unresolvedId: String?
     @State private var didHydrate: Bool = false
 
     var body: some View {
@@ -107,12 +108,18 @@ struct MusicGenView: View {
                 hydrating = true
                 hydrate()
                 didHydrate = true
-                DispatchQueue.main.async { hydrating = false }
+                DispatchQueue.main.async { hydrating = false; adoptUsePick() }
             }
             // Freshen the network-model list so LAN entries are current in
             // the picker (discovery lands seconds after the server boots).
             if server.status == .running { Task { await server.refreshModels() } }
         }
+        .onChange(of: appState.mediaRowsKey(busy: service.isRunning || radio.isOn)) { _, _ in
+            adoptUsePick()
+            appState.reselect($unresolvedId, $model, $hydrating, busy: service.isRunning || radio.isOn, MusicGenSettings.load().resolvedModel)
+            if !model.availableTasks.contains(task) { task = .text2music }
+        }
+        .onDisappear { appState.mediaPick = nil }
         .task(id: model) { fetchAceMusicDrafter() }
         .onChange(of: model) { _, m in
             guard !hydrating else { return }
@@ -790,9 +797,9 @@ struct MusicGenView: View {
                 CustomMediaModels.musicPreset(for: $0, from: models)
             },
             bundleOf: { $0.bundle },
-            downloads: downloads,
+            downloads: downloads, appState: appState,
             onDownloadFinished: { appState.refreshModels() },
-            persist: persist,
+            persist: { unresolvedId = nil; persist() },
             accessory: keepResidentToggle)
     }
 
@@ -1125,10 +1132,20 @@ struct MusicGenView: View {
 
     // MARK: - Sticky settings
 
+    private func adoptUsePick() {
+        guard let preset = appState.takeMediaPick(.music, catalog: MusicModelPreset.all, custom: CustomMediaModels.musicPreset(for:from:)) else { return }
+        lanModel = nil
+        unresolvedId = nil
+        model = preset
+        // Saved here as in the chooser: picking the current preset fires no onChange.
+        persist()
+    }
+
     private func hydrate() {
         let s = MusicGenSettings.load()
-        model = s.resolvedModel(models: server.allModels)
+        model = s.resolvedModel(models: appState.mediaRows())
         lanModel = LanPick.lanId(s.modelId)
+        unresolvedId = lanModel != nil || model.id == s.modelId ? nil : s.modelId
         durationSeconds = Double(s.durationSeconds)
         autoLength = s.autoLength
         vocalLanguage = s.vocalLanguage
@@ -1162,7 +1179,7 @@ struct MusicGenView: View {
     /// one `onChange` covers all of them.
     private var stickySnapshot: MusicGenSettings {
         var s = MusicGenSettings()
-        s.modelId = LanPick.persisted(lanModel: lanModel, presetId: model.id)
+        s.modelId = unresolvedId ?? LanPick.persisted(lanModel: lanModel, presetId: model.id)
         s.durationSeconds = Int(durationSeconds)
         s.autoLength = autoLength
         s.vocalLanguage = vocalLanguage
@@ -1319,15 +1336,17 @@ struct MusicGenView: View {
 
     private func startRadio() {
         guard !radioTheme.isBlank else { return }
+        appState.mediaPick = nil
         persist()
         radio.start(theme: radioTheme, template: currentRequest(), service: service, server: server,
                     downloads: downloads, appState: appState)
     }
 
     private func tryGenerate() {
+        appState.mediaPick = nil
         let req = currentRequest()
         persist()
-        let total = RAMChecker.totalGB
+        let total = appState.ramGB
         let needed = model.approxRAMGB
         if total < needed {
             ramWarningMessage = "This model needs about \(needed) GB of RAM, but your Mac has \(total) GB total. It may run very slowly or fail. Continue?"

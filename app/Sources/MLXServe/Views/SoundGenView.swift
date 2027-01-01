@@ -22,6 +22,7 @@ struct SoundGenView: View {
     @State private var showAdvanced: Bool = true
     @State private var showRAMWarning = false
     @State private var hydrating = false
+    @State private var unresolvedId: String?
     @State private var didHydrate = false
 
     var body: some View {
@@ -59,10 +60,15 @@ struct SoundGenView: View {
                 hydrating = true
                 hydrate()
                 didHydrate = true
-                DispatchQueue.main.async { hydrating = false }
+                DispatchQueue.main.async { hydrating = false; adoptUsePick() }
             }
             if server.status == .running { Task { await server.refreshModels() } }
         }
+        .onChange(of: appState.mediaRowsKey(busy: service.isRunning)) { _, _ in
+            adoptUsePick()
+            appState.reselect($unresolvedId, $model, $hydrating, busy: service.isRunning, SoundGenSettings.load().resolvedModel)
+        }
+        .onDisappear { appState.mediaPick = nil }
         .onChange(of: snapshot) { _, s in if !hydrating { s.save() } }
         .onChange(of: service.phase) { _, phase in
             if case .running = phase { clipPlayer.stop() }
@@ -75,7 +81,7 @@ struct SoundGenView: View {
             }
         } message: {
             Text(L10n.format("This model needs about %d GB of RAM, but your Mac has %d GB total. It may run very slowly or fail. Continue?",
-                             model.approxRAMGB, RAMChecker.totalGB)).font(.app(.body))
+                             model.approxRAMGB, appState.ramGB)).font(.app(.body))
         }
     }
 
@@ -91,9 +97,9 @@ struct SoundGenView: View {
                 capabilityOf: { _ in "Sound effects" },
                 resolveCustom: { [models = server.allModels] in CustomMediaModels.soundPreset(for: $0, from: models) },
                 bundleOf: { $0.bundle },
-                downloads: downloads,
+                downloads: downloads, appState: appState,
                 onDownloadFinished: { appState.refreshModels() },
-                persist: { snapshot.save() },
+                persist: { unresolvedId = nil; snapshot.save() },
                 accessory: AnyView(
                     Toggle(isOn: $keepResident) {
                         Text("Keep model loaded after generating").lineLimit(1).truncationMode(.tail)
@@ -242,7 +248,8 @@ struct SoundGenView: View {
     }
 
     private func generate() {
-        if RAMChecker.totalGB < model.approxRAMGB {
+        appState.mediaPick = nil
+        if appState.ramGB < model.approxRAMGB {
             showRAMWarning = true
             return
         }
@@ -251,7 +258,7 @@ struct SoundGenView: View {
 
     private var snapshot: SoundGenSettings {
         var s = SoundGenSettings()
-        s.modelId = LanPick.persisted(lanModel: lanModel, presetId: model.id)
+        s.modelId = unresolvedId ?? LanPick.persisted(lanModel: lanModel, presetId: model.id)
         s.prompt = prompt
         s.durationSeconds = durationSeconds
         s.steps = steps
@@ -261,10 +268,20 @@ struct SoundGenView: View {
         return s
     }
 
+    private func adoptUsePick() {
+        guard let preset = appState.takeMediaPick(.sound, catalog: SoundModelPreset.all, custom: CustomMediaModels.soundPreset(for:from:)) else { return }
+        lanModel = nil
+        unresolvedId = nil
+        model = preset
+        // Saved here as in the chooser: picking the current preset fires no onChange.
+        snapshot.save()
+    }
+
     private func hydrate() {
         let s = SoundGenSettings.load()
-        model = s.resolvedModel(models: server.allModels)
+        model = s.resolvedModel(models: appState.mediaRows())
         lanModel = LanPick.lanId(s.modelId)
+        unresolvedId = lanModel != nil || model.id == s.modelId ? nil : s.modelId
         prompt = s.prompt
         durationSeconds = min(max(s.durationSeconds, model.durationRange.lowerBound), model.durationRange.upperBound)
         steps = s.steps
