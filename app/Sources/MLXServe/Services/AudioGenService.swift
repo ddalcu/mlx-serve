@@ -92,7 +92,7 @@ final class AudioGenService: ObservableObject {
                     try Task.checkCancellation()
                 }
                 let (port, modelId, unloadId) = try await server.prepareGenModel(
-                    lanModelId: request.lanModelId, repo: request.model.repo)
+                    lanModelId: request.lanModelId, repo: request.model.repo, announce: false)
                 loadedId = unloadId
                 if Task.isCancelled { await releaseIfNeeded(); phase = .idle; return }
                 // SSE: audio length is model-determined, so `progress` events carry

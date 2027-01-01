@@ -121,7 +121,7 @@ final class ImageGenService: ObservableObject {
                     }
                 }
                 let (port, modelId, unloadId) = try await server.prepareGenModel(
-                    lanModelId: request.lanModelId, repo: request.model.repo)
+                    lanModelId: request.lanModelId, repo: request.model.repo, announce: false)
                 loadedId = unloadId
                 if Task.isCancelled { await releaseIfNeeded(); setPhase(.idle, for: gen); return }
                 // SSE: per-step `progress` events drive a determinate bar, then a

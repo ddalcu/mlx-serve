@@ -19,10 +19,10 @@ final class ModelReadyNoticeTests: XCTestCase {
     func testTheLoadBehindACreationSaysNothingItself() async throws {
         let server = RecordingServer(resolveModelDir: { _ in "/models/acme/video" }, api: StubAPI())
         server.status = .running
-        _ = try await server.prepareGenModel(lanModelId: nil, repo: "acme/video")
+        _ = try await server.prepareGenModel(lanModelId: nil, repo: "acme/video", announce: false)
         XCTAssertEqual(server.said, [], "the finished creation is the notice")
 
-        _ = try await server.loadModel(id: "/models/acme/chat")
-        XCTAssertEqual(server.said.count, 1)
+        _ = try await server.prepareGenModel(lanModelId: nil, repo: "acme/video")
+        XCTAssertEqual(server.said.count, 1, "a chat tool has no notice of its own")
     }
 }

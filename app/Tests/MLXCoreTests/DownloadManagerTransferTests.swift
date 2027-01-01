@@ -780,6 +780,16 @@ final class DownloadManagerTransferTests: XCTestCase {
         XCTAssertEqual(roomy.announced.map(\.failure), [nil])
     }
 
+    func testAnUpdateSaysHowItEnded() async throws {
+        let model = try writeInterrupted(at: DownloadManager.newLayoutDir(rootDir: tempRoot, repoId: repoId))
+        HuggingFaceStubProtocol.serve(repo: repoId, files: Self.resumeFiles())
+        let manager = AnnouncingManager(modelsRoot: tempRoot)
+        let check = await manager.checkForUpdate(model, drafterOff: false)
+        await settle { manager.applyUpdate(check, for: model, onFinish: $0) }
+        XCTAssertEqual(manager.announced.map(\.repo), [repoId])
+        XCTAssertEqual(manager.announced.map(\.failure), [nil])
+    }
+
     func testABundleSaysHowItEndedOnceAndNothingForItsParts() async throws {
         let installed = "acme/text-encoder"
         _ = try writeModel(installed, Self.fixtureFiles())

@@ -1122,9 +1122,7 @@ class DownloadManager: ObservableObject {
         case .gguf(let quant): startGguf(repoId: repoId, quant: quant, onFinish: onFinish)
         case .mlxVariant(let variant): startMlxVariant(repoId: repoId, variant: variant, onFinish: onFinish)
         case .bundle(let bundle): startBundle(bundle, onFinish: onFinish)
-        case .update(let check):
-            begin(repoId, ModelDisplayName.pretty(repoId))
-            startUpdate(check, onFinish: onFinish)
+        case .update(let check): startUpdate(check, onFinish: onFinish)
         case .resume(let model): resume(model, onFinish: onFinish)
         case .repo, nil: start(repoId: repoId, onFinish: onFinish)
         }
@@ -1381,6 +1379,7 @@ class DownloadManager: ObservableObject {
         let repo = check.repo, dir = check.dir
         guard activeTasks[repo] == nil else { return }
         lastRequest[repo] = .update(check)
+        if asked[repo] == nil { begin(repo, ModelDisplayName.pretty(repo)) }  // a resume already did
         let task = Task { @MainActor [weak self] in
             guard let self else { return }
             switch check.selection {

@@ -201,7 +201,7 @@ final class VideoGenService: ObservableObject {
                     return
                 }
                 let (port, modelId, unloadId) = try await server.prepareGenModel(
-                    lanModelId: request.lanModelId, repo: request.model.repo)
+                    lanModelId: request.lanModelId, repo: request.model.repo, announce: false)
                 loadedId = unloadId
                 // Cancelled right after load: deliberately leave the model
                 // resident (an unload from a cancelled task can't run anyway,
@@ -433,7 +433,7 @@ final class VideoGenService: ObservableObject {
                 }
                 shotIndex = 0
                 let (port, modelId, unloadId) = try await server.prepareGenModel(
-                    lanModelId: base.lanModelId, repo: base.model.repo)
+                    lanModelId: base.lanModelId, repo: base.model.repo, announce: false)
                 loadedId = unloadId
                 var shotURLs: [URL] = []
                 var settings: [String] = []

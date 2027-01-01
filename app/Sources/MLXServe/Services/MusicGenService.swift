@@ -322,7 +322,7 @@ final class MusicGenService: ObservableObject {
             }
             do {
                 let (port, modelId, unloadId) = try await server.prepareGenModel(
-                    lanModelId: request.lanModelId, repo: request.model.repo)
+                    lanModelId: request.lanModelId, repo: request.model.repo, announce: false)
                 loadedId = unloadId
                 if Task.isCancelled { await releaseIfNeeded(); phase = .idle; return }
                 // SSE stages: encode (conditioning) → diffuse (8 turbo steps)
