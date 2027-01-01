@@ -293,7 +293,6 @@ extension DownloadManager {
 
     /// Refresh one pack's listing and pending update. `force` skips the daily gate.
     func checkPackUpdate(repoId: String, dir: String, source: LocalModelSource? = nil, force: Bool = false) async {
-        if let source, PackUpdateCheck.ownershipSkipReason(for: source) != nil { return }
         guard PackUpdateCheck.isChecked(repoId: repoId),
               FileManager.default.fileExists(atPath: (dir as NSString).appendingPathComponent("config.json")) else { return }
         let key = "packUpdateChecked." + PackUpdateCheck.folderKey(dir)
@@ -302,6 +301,8 @@ extension DownloadManager {
         guard let entries = await fetchListing(repoId: repoId) else { return }
         UserDefaults.standard.set(Date(), forKey: key)
         packListings[repoId] = PackUpdateCheck.sizes(entries)
+        // Another app's pack is never offered an update, but its drafter menu still needs the listing.
+        if let source, PackUpdateCheck.ownershipSkipReason(for: source) != nil { return }
         judge(repoId: repoId, dir: dir, entries: entries, packUpdateRequested: true)
     }
 

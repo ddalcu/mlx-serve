@@ -245,8 +245,9 @@ final class DownloadManagerTransferTests: XCTestCase {
         let manager = DownloadManager(modelsRoot: tempRoot)
 
         for source in [LocalModelSource.lmStudio, .huggingFace, .mtplx, .osaurus] {
-            await manager.checkPackUpdate(repoId: pack, dir: dir, source: source)
+            await manager.checkPackUpdate(repoId: pack, dir: dir, source: source, force: true)
             XCTAssertNil(manager.packUpdates[PackUpdateCheck.folderKey(dir)], "\(source)")
+            XCTAssertNotNil(manager.packListings[pack], "the drafter menu has nothing to offer")
         }
     }
 
