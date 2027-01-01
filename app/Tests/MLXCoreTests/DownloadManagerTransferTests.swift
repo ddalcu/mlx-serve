@@ -1,4 +1,6 @@
 import Combine
+import AppKit
+import Network
 import XCTest
 @testable import MLXCore
 
@@ -881,11 +883,11 @@ final class HuggingFaceStubProtocol: URLProtocol {
 
     /// Several repos at once — for a download that pulls a companion (a Gemma 4
     /// model and its assistant drafter).
-    static func serve(repos: [String: [(String, Data)]]) {
+    static func serve(repos: [String: [(String, Data)]], throttle: Bool = false) {
         lock.lock(); defer { lock.unlock() }
         self.generation &+= 1
         self.repos = repos
-        self.throttle = false
+        self.throttle = throttle
         self.shardChunkFailuresLeft = 0
         self.listingsLeft = nil
         self.recorded = []
@@ -1042,4 +1044,412 @@ final class HuggingFaceStubProtocol: URLProtocol {
         let end = parts.count > 1 ? (Int(parts[1]) ?? size - 1) : size - 1
         return (start, min(end, size - 1))
     }
+}
+
+/// The running server only scans at boot, so every finished transfer has to say so, once.
+@MainActor
+final class DownloadLandedNotificationTests: XCTestCase {
+    private var tempRoot: String!
+    private var savedSession: URLSession!
+
+    override func setUpWithError() throws {
+        tempRoot = NSTemporaryDirectory() + "mlx-serve-landed-\(UUID().uuidString)"
+        try FileManager.default.createDirectory(atPath: tempRoot, withIntermediateDirectories: true)
+        savedSession = DownloadSession.shared
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [HuggingFaceStubProtocol.self]
+        DownloadSession.shared = URLSession(configuration: config)
+        let files = [("config.json", Data(#"{"model_type":"llama"}"#.utf8)),
+                     ("model.safetensors", Data(count: 1024))]
+        HuggingFaceStubProtocol.serve(repos: ["acme/one": files, "acme/two": files])
+    }
+
+    override func tearDownWithError() throws {
+        DownloadSession.shared.invalidateAndCancel()
+        DownloadSession.shared = savedSession
+        HuggingFaceStubProtocol.reset()
+        try? FileManager.default.removeItem(atPath: tempRoot)
+    }
+
+    func testATwoPartBundleNotifiesOnce() async {
+        let manager = DownloadManager(modelsRoot: tempRoot)
+        var notified = 0
+        manager.onModelsLanded = { notified += 1 }
+        let parts = ["acme/one", "acme/two"].map {
+            MediaComponent(repo: $0, selection: .chatDefault, readyMarkers: ["config.json"])
+        }
+        let bundle = MediaBundle(id: "pair", displayName: "Pair", components: parts, sizeEstimateGB: 0)
+
+        await withCheckedContinuation { done in manager.startBundle(bundle) { done.resume() } }
+
+        XCTAssertEqual(manager.downloads["acme/two"]?.status, .completed)
+        XCTAssertEqual(notified, 1)
+    }
+
+    func testAFailedDownloadBesideABundleDoesNotRescanBeforeTheBundleLands() async throws {
+        final class QuietDownloadManager: DownloadManager {
+            override func presentFailureAlert(repoId: String, message: String) {}
+        }
+        let files = [("config.json", Data(#"{"model_type":"llama"}"#.utf8)),
+                     ("model.safetensors", Data(count: 4 << 20))]
+        HuggingFaceStubProtocol.serve(repos: ["acme/one": files, "acme/two": files], throttle: true)
+        let manager = QuietDownloadManager(modelsRoot: tempRoot)
+        var notified = 0
+        manager.onModelsLanded = { notified += 1 }
+        let parts = ["acme/one", "acme/two"].map {
+            MediaComponent(repo: $0, selection: .chatDefault, readyMarkers: ["config.json"])
+        }
+        let bundle = MediaBundle(id: "pair", displayName: "Pair", components: parts, sizeEstimateGB: 0)
+
+        let firstLanded = expectation(description: "the first component lands")
+        firstLanded.assertForOverFulfill = false
+        let watch = manager.$downloads.sink {
+            if $0["acme/one"]?.status == .completed { firstLanded.fulfill() }
+        }
+        defer { watch.cancel() }
+        var bundleDone = false
+        manager.startBundle(bundle) { bundleDone = true }
+        await fulfillment(of: [firstLanded], timeout: 30)
+
+        let failed = expectation(description: "the unrelated download fails")
+        manager.start(repoId: "acme/missing") { failed.fulfill() }
+        await fulfillment(of: [failed], timeout: 30)
+
+        XCTAssertEqual(manager.downloads["acme/missing"]?.status, .failed)
+        XCTAssertFalse(bundleDone, "the second component is still transferring")
+        XCTAssertEqual(notified, 0, "the bundle has not landed yet")
+
+        for _ in 0..<300 where !bundleDone {
+            try await Task.sleep(nanoseconds: 100_000_000)
+        }
+        XCTAssertTrue(bundleDone)
+        XCTAssertEqual(notified, 1, "exactly one rescan, when the whole bundle lands")
+    }
+
+    func testAPlainDownloadNotifiesAndAFailedOneDoesNot() async {
+        /// The real alert is modal: it would wait for a click.
+        final class QuietDownloadManager: DownloadManager {
+            var failures: [String] = []
+            override func presentFailureAlert(repoId: String, message: String) { failures.append(repoId) }
+        }
+        let manager = QuietDownloadManager(modelsRoot: tempRoot)
+        var notified = 0
+        manager.onModelsLanded = { notified += 1 }
+
+        await withCheckedContinuation { done in manager.start(repoId: "acme/one") { done.resume() } }
+        XCTAssertEqual(notified, 1)
+
+        await withCheckedContinuation { done in manager.start(repoId: "acme/missing") { done.resume() } }
+        XCTAssertEqual(manager.downloads["acme/missing"]?.status, .failed)
+        XCTAssertEqual(manager.failures, ["acme/missing"])
+        XCTAssertEqual(notified, 1)
+    }
+
+    func testARestartedDownloadStillNotifies() async {
+        let manager = DownloadManager(modelsRoot: tempRoot)
+        var notified = 0
+        manager.onModelsLanded = { notified += 1 }
+        var finished = 0
+
+        await withCheckedContinuation { done in
+            let end: @MainActor () -> Void = { finished += 1; if finished == 2 { done.resume() } }
+            manager.start(repoId: "acme/one", onFinish: end)
+            manager.start(repoId: "acme/one", onFinish: end)
+        }
+
+        XCTAssertEqual(manager.downloads["acme/one"]?.status, .completed)
+        XCTAssertEqual(notified, 1)
+    }
+
+    private func throttleFiles(_ names: [String]) -> [(String, Data)] {
+        names.map { ($0, Data(repeating: 0x5A, count: 4 << 20)) }
+    }
+
+    private func variantFiles(_ folders: [String]) -> [(String, Data)] {
+        folders.flatMap { folder in
+            [("\(folder)/config.json", Data(#"{"model_type":"lfm2"}"#.utf8)),
+             ("\(folder)/model.safetensors", Data(repeating: 0x5A, count: 4 << 20))]
+        }
+    }
+
+    func testStartingASecondGgufQuantWhileTheCancelledOneUnwindsStillRescansOnce() async {
+        let repo = "acme/shelf"
+        let quantA = GgufQuant(filename: "a-Q4_K_M.gguf", label: "Q4_K_M")
+        let quantB = GgufQuant(filename: "b-Q8_0.gguf", label: "Q8_0")
+        let started = expectation(description: "A transfers")
+        HuggingFaceStubProtocol.serve(repo: repo, files: throttleFiles([quantA.filename, quantB.filename]),
+                                      throttle: true) { started.fulfill() }
+        let manager = DownloadManager(modelsRoot: tempRoot)
+        var notified = 0
+        manager.onModelsLanded = { notified += 1 }
+
+        let aDone = expectation(description: "A settled")
+        manager.startGguf(repoId: repo, quant: quantA) { aDone.fulfill() }
+        await fulfillment(of: [started], timeout: 10)
+
+        manager.cancel(repo)
+        let bDone = expectation(description: "B settled")
+        manager.startGguf(repoId: repo, quant: quantB) { bDone.fulfill() }
+        await fulfillment(of: [aDone], timeout: 10)
+        XCTAssertEqual(manager.downloads[repo]?.status, .downloading, "B must still be transferring after A exits")
+
+        await fulfillment(of: [bDone], timeout: 30)
+        XCTAssertEqual(manager.downloads[repo]?.status, .completed)
+        XCTAssertEqual(notified, 1, "B's landing is announced once")
+    }
+
+    func testASecondGgufQuantStartedWhileTheCancelledOneUnwindsStaysCancellable() async {
+        let repo = "acme/shelf"
+        let quantA = GgufQuant(filename: "a-Q4_K_M.gguf", label: "Q4_K_M")
+        let quantB = GgufQuant(filename: "b-Q8_0.gguf", label: "Q8_0")
+        let started = expectation(description: "A transfers")
+        HuggingFaceStubProtocol.serve(repo: repo, files: throttleFiles([quantA.filename, quantB.filename]),
+                                      throttle: true) { started.fulfill() }
+        let manager = DownloadManager(modelsRoot: tempRoot)
+        var notified = 0
+        manager.onModelsLanded = { notified += 1 }
+
+        let aDone = expectation(description: "A settled")
+        manager.startGguf(repoId: repo, quant: quantA) { aDone.fulfill() }
+        await fulfillment(of: [started], timeout: 10)
+
+        manager.cancel(repo)
+        let bDone = expectation(description: "B settled")
+        manager.startGguf(repoId: repo, quant: quantB) { bDone.fulfill() }
+        await fulfillment(of: [aDone], timeout: 10)
+        XCTAssertEqual(manager.downloads[repo]?.status, .downloading, "B must still be transferring after A exits")
+
+        manager.cancel(repo)
+        await fulfillment(of: [bDone], timeout: 30)
+        XCTAssertNil(manager.downloads[repo], "B was cancelled")
+        let dir = DownloadManager.newLayoutDir(rootDir: tempRoot, repoId: repo)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: (dir as NSString).appendingPathComponent(quantB.filename)))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: (dir as NSString).appendingPathComponent(quantB.filename + ".partial")))
+        XCTAssertEqual(notified, 0)
+    }
+
+    func testStartingASecondMlxVariantWhileTheCancelledOneUnwindsStillRescansOnce() async {
+        let repo = "acme/shelf"
+        let variantA = MlxVariant(folder: "4bit", label: "4-bit", sizeBytes: 4 << 20)
+        let variantB = MlxVariant(folder: "8bit", label: "8-bit", sizeBytes: 4 << 20)
+        let started = expectation(description: "A transfers")
+        HuggingFaceStubProtocol.serve(repo: repo, files: variantFiles(["4bit", "8bit"]),
+                                      throttle: true) { started.fulfill() }
+        let manager = DownloadManager(modelsRoot: tempRoot)
+        var notified = 0
+        manager.onModelsLanded = { notified += 1 }
+
+        let aDone = expectation(description: "A settled")
+        manager.startMlxVariant(repoId: repo, variant: variantA) { aDone.fulfill() }
+        await fulfillment(of: [started], timeout: 10)
+
+        manager.cancel(repo)
+        let bDone = expectation(description: "B settled")
+        manager.startMlxVariant(repoId: repo, variant: variantB) { bDone.fulfill() }
+        await fulfillment(of: [aDone], timeout: 10)
+        XCTAssertEqual(manager.downloads[repo]?.status, .downloading, "B must still be transferring after A exits")
+
+        await fulfillment(of: [bDone], timeout: 30)
+        XCTAssertEqual(manager.downloads[repo]?.status, .completed)
+        XCTAssertEqual(notified, 1, "B's landing is announced once")
+    }
+
+    func testASecondMlxVariantStartedWhileTheCancelledOneUnwindsStaysCancellable() async {
+        let repo = "acme/shelf"
+        let variantA = MlxVariant(folder: "4bit", label: "4-bit", sizeBytes: 4 << 20)
+        let variantB = MlxVariant(folder: "8bit", label: "8-bit", sizeBytes: 4 << 20)
+        let started = expectation(description: "A transfers")
+        HuggingFaceStubProtocol.serve(repo: repo, files: variantFiles(["4bit", "8bit"]),
+                                      throttle: true) { started.fulfill() }
+        let manager = DownloadManager(modelsRoot: tempRoot)
+        var notified = 0
+        manager.onModelsLanded = { notified += 1 }
+
+        let aDone = expectation(description: "A settled")
+        manager.startMlxVariant(repoId: repo, variant: variantA) { aDone.fulfill() }
+        await fulfillment(of: [started], timeout: 10)
+
+        manager.cancel(repo)
+        let bDone = expectation(description: "B settled")
+        manager.startMlxVariant(repoId: repo, variant: variantB) { bDone.fulfill() }
+        await fulfillment(of: [aDone], timeout: 10)
+        XCTAssertEqual(manager.downloads[repo]?.status, .downloading, "B must still be transferring after A exits")
+
+        manager.cancel(repo)
+        await fulfillment(of: [bDone], timeout: 30)
+        XCTAssertNil(manager.downloads[repo], "B was cancelled")
+        let destB = MlxVariantScan.localRepoId(repoId: repo, folder: variantB.folder)
+        let dir = DownloadManager.newLayoutDir(rootDir: tempRoot, repoId: destB)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: dir), "a cancelled variant leaves no folder")
+        XCTAssertEqual(notified, 0)
+    }
+
+    func testPressingTheVoiceModelDownloadTwiceKeepsTheFirstTransfer() async {
+        /// A failure must not open the modal alert.
+        final class QuietDownloadManager: DownloadManager {
+            override func presentFailureAlert(repoId: String, message: String) {}
+        }
+        _ = NSApplication.shared  // AppState reads NSApp
+        let transferring = expectation(description: "the first transfer is under way")
+        transferring.assertForOverFulfill = false
+        HuggingFaceStubProtocol.serve(repo: TrayTranscript.asrRepo,
+                                      files: [("model.safetensors", Data(count: 4 << 20))],
+                                      throttle: true, onFirstData: { transferring.fulfill() })
+        let app = AppState(startServerAtLaunch: false)
+        app.downloads = QuietDownloadManager(modelsRoot: tempRoot)
+        let landed = expectation(description: "the download lands")
+        app.downloads.onModelsLanded = { landed.fulfill() }
+
+        app.localModels = []
+        app.fixVoiceSetup(.asrMissing)
+        await fulfillment(of: [transferring], timeout: 30)
+        app.localModels = []
+        app.fixVoiceSetup(.asrMissing)
+        await fulfillment(of: [landed], timeout: 30)
+
+        XCTAssertEqual(HuggingFaceStubProtocol.requests.filter { $0.path.hasSuffix("/model.safetensors") }.count, 1)
+    }
+
+    private func oneRepoBundle(_ repo: String) -> MediaBundle {
+        MediaBundle(id: "one:\(repo)", displayName: "One",
+                    components: [MediaComponent(repo: repo, selection: .chatDefault, readyMarkers: ["model.safetensors"])],
+                    sizeEstimateGB: 0)
+    }
+
+    private func serveSlowly(_ repo: String, transferring: XCTestExpectation) {
+        transferring.assertForOverFulfill = false
+        HuggingFaceStubProtocol.serve(repo: repo,
+                                      files: [("config.json", Data(#"{"model_type":"llama"}"#.utf8)),
+                                              ("model.safetensors", Data(count: 4 << 20))],
+                                      throttle: true, onFirstData: { transferring.fulfill() })
+    }
+
+    func testPressingABundleDownloadTwiceKeepsTheFirstTransferAndItsNotification() async {
+        let transferring = expectation(description: "the first transfer is under way")
+        serveSlowly("acme/one", transferring: transferring)
+        let manager = DownloadManager(modelsRoot: tempRoot)
+        var notified = 0
+        manager.onModelsLanded = { notified += 1 }
+        let bundle = oneRepoBundle("acme/one")
+        let finished = expectation(description: "the first press finishes")
+
+        manager.startBundle(bundle) { finished.fulfill() }
+        await fulfillment(of: [transferring], timeout: 30)
+        manager.startBundle(bundle) {}
+        await fulfillment(of: [finished], timeout: 30)
+
+        XCTAssertEqual(manager.downloads["acme/one"]?.status, .completed)
+        XCTAssertEqual(notified, 1)
+        XCTAssertEqual(HuggingFaceStubProtocol.requests.filter { $0.path.hasSuffix("/model.safetensors") }.count, 1)
+    }
+
+    func testABundleStartsAgainAfterAFailureAPauseAndACancel() async {
+        final class QuietDownloadManager: DownloadManager {
+            override func presentFailureAlert(repoId: String, message: String) {}
+        }
+        let manager = QuietDownloadManager(modelsRoot: tempRoot)
+        let bundle = oneRepoBundle("acme/slow")
+        var watch: AnyCancellable?
+        func reaching(_ status: DownloadManager.DownloadState.Status?) -> XCTestExpectation {
+            let reached = expectation(description: "the row reads \(String(describing: status))")
+            reached.assertForOverFulfill = false
+            watch = manager.$downloads.sink { if $0["acme/slow"]?.status == status { reached.fulfill() } }
+            return reached
+        }
+
+        var reached = reaching(.failed)
+        manager.startBundle(bundle) {}
+        await fulfillment(of: [reached], timeout: 30)
+
+        var transferring = expectation(description: "the retry transfers")
+        serveSlowly("acme/slow", transferring: transferring)
+        manager.retry(repoId: "acme/slow") {}
+        await fulfillment(of: [transferring], timeout: 30)
+
+        reached = reaching(.paused)
+        manager.pauseBundle(bundle)
+        await fulfillment(of: [reached], timeout: 30)
+
+        transferring = expectation(description: "the resume transfers")
+        serveSlowly("acme/slow", transferring: transferring)
+        manager.startBundle(bundle) {}
+        await fulfillment(of: [transferring], timeout: 30)
+
+        reached = reaching(nil)
+        manager.cancelBundle(bundle)
+        await fulfillment(of: [reached], timeout: 30)
+
+        serveSlowly("acme/slow", transferring: expectation(description: "the new download transfers"))
+        reached = reaching(.completed)
+        manager.startBundle(bundle) {}
+        await fulfillment(of: [reached], timeout: 30)
+        await waitForExpectations(timeout: 30)
+        watch?.cancel()
+    }
+
+    func testADownloadThatLandsWhileTheServerStartsIsScannedOnceItRuns() async throws {
+        let stub = try LoopbackRecorder()
+        defer { stub.cancel() }
+        _ = NSApplication.shared
+        let server = ServerManager()
+        server.port = try await stub.start()
+        server.status = .starting
+        defer { server.status = .stopped }
+
+        server.rescanModels()
+        try await Task.sleep(nanoseconds: 300_000_000)
+        XCTAssertFalse(stub.paths.contains("POST /v1/models/rescan"), "nothing to scan before it runs")
+        server.forceRunning()
+        for _ in 0..<100 where !stub.paths.contains("POST /v1/models/rescan") {
+            try await Task.sleep(nanoseconds: 100_000_000)
+        }
+
+        XCTAssertTrue(stub.paths.contains("POST /v1/models/rescan"), "asked for: \(stub.paths)")
+    }
+
+    func testTheAppListensForLandedDownloads() {
+        _ = NSApplication.shared  // AppState reads NSApp
+        XCTAssertNotNil(AppState(startServerAtLaunch: false).downloads.onModelsLanded)
+    }
+}
+
+/// A server on a free loopback port that answers `{}` and records each request line.
+private final class LoopbackRecorder: @unchecked Sendable {
+    private let listener: NWListener
+    private let lock = NSLock()
+    private var seen: [String] = []
+
+    var paths: [String] {
+        lock.lock(); defer { lock.unlock() }
+        return seen
+    }
+
+    init() throws {
+        let params = NWParameters.tcp
+        params.requiredLocalEndpoint = NWEndpoint.hostPort(host: NWEndpoint.Host("127.0.0.1"), port: .any)
+        listener = try NWListener(using: params)
+    }
+
+    func start() async throws -> UInt16 {
+        listener.newConnectionHandler = { [weak self] connection in
+            connection.start(queue: .global())
+            connection.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { data, _, _, _ in
+                guard let self, let data, let line = String(decoding: data, as: UTF8.self)
+                    .components(separatedBy: "\r\n").first else { return connection.cancel() }
+                self.lock.lock()
+                self.seen.append(line.components(separatedBy: " ").prefix(2).joined(separator: " "))
+                self.lock.unlock()
+                let reply = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+                connection.send(content: Data(reply.utf8), completion: .contentProcessed { _ in connection.cancel() })
+            }
+        }
+        listener.start(queue: .global())
+        for _ in 0..<100 {
+            if let port = listener.port?.rawValue, port != 0 { return port }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        throw URLError(.cannotConnectToHost)
+    }
+
+    func cancel() { listener.cancel() }
 }

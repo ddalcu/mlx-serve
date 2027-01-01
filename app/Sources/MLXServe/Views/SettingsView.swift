@@ -3682,10 +3682,7 @@ private struct VoiceCloneSectionContent: View {
                     Text(L10n.text("Speaking needs LFM3 Audio 2B (about 2.5 GB)."))
                         .font(.app(.caption)).foregroundStyle(.secondary)
                     Button {
-                        downloads.start(repoId: LFM3Voice.repo) {
-                            appState.refreshModels()
-                            appState.server.rescanModels()
-                        }
+                        downloads.start(repoId: LFM3Voice.repo) { appState.refreshModels() }
                     } label: { Text(L10n.text("Download")).font(.app(.body)) }
                     .disabled(downloads.downloads[LFM3Voice.repo]?.status == .downloading)
                 }

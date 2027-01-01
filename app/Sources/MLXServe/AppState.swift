@@ -491,9 +491,8 @@ class AppState: ObservableObject {
             showSettings()
             return
         }
-        downloads.start(repoId: repo) { [weak self] in
-            self?.refreshModels()
-            self?.server.rescanModels()
+        if downloads.downloads[repo]?.status != .downloading {
+            downloads.start(repoId: repo) { [weak self] in self?.refreshModels() }
         }
         showModels(.downloads)
     }
@@ -716,6 +715,8 @@ class AppState: ObservableObject {
         self.defaultAgentId = UserDefaults.standard.string(forKey: "defaultAgentId")
             .flatMap(UUID.init(uuidString:))
         clusterWorker.reconcile(opts)
+        // The server scans its folders at boot; anything downloaded later needs a rescan.
+        downloads.onModelsLanded = { [weak self] in self?.server.rescanModels() }
         server.objectWillChange
             .sink { [weak self] _ in self?.objectWillChange.send() }
             .store(in: &cancellables)
