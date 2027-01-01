@@ -609,7 +609,7 @@ const Chat = struct {
         const slot = settle.slotId(b, &live.ctx);
         try driver.bindHostPrefix(live.xfm, &live.ctx);
         if (c.n != 0) try testing.expect(driver.auxRestoreAt(live.xfm, slot, c.snap, c.n).isOk() and tensor_prefix.restore(peer, slot, c.id, c.n));
-        try testing.expect(driver.auxBeginPrompt(live.xfm, slot, prompt, null, c.n, true).isOk() and try tensor_prefix.begin(peer, slot, prompt, c.n, true));
+        try testing.expect(driver.auxBeginPrompt(live.xfm, slot, prompt, null, c.n, true).isOk() and try tensor_prefix.begin(peer, slot, prompt, c.n, prompt.len - 1));
         live.pos = c.n;
         return c.n;
     }

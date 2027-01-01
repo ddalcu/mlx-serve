@@ -1239,8 +1239,8 @@ pub const AuxExport = extern struct {
 /// Every call runs on the inference thread, except `free` at process teardown, which runs on the thread tearing the
 /// model down after the inference thread has exited. A snapshot's caller owns it until `free`.
 pub const AuxHooks = extern struct {
-    /// The smallest table a host accepts: the required members. `import_plan_details` and `settings_key` are optional
-    /// tails, absent from a table that ends before them.
+    /// The smallest table a host accepts: the required members. `import_plan_details`, `settings_key` and
+    /// `begin_prompt_at` are optional tails, absent from a table that ends before them.
     pub const min_size = @offsetOf(AuxHooks, "import_plan_details");
 
     size: u32 = @sizeOf(AuxHooks),
@@ -1281,6 +1281,11 @@ pub const AuxHooks = extern struct {
     /// A hash of this loaded instance's settings that change the bytes it caches, beyond the engine's own (a numerics
     /// lever, the arm the load chose). Hosts refuse a peer's entry when it differs; null contributes nothing.
     settings_key: ?*const fn (m: *anyopaque) callconv(.c) u64 = null,
+    /// `begin_prompt` with the capture armed at `capture_at`, which is at least 1 and from `restored_at` to
+    /// `prompt.len - 1`: the state of that many tokens, also where one forward runs past them. Asked on a tensor group,
+    /// which restores a snapshot only whole, so that a prompt which repeats all but another's last tokens finds one.
+    /// Null: captures at `prompt.len - 1` alone.
+    begin_prompt_at: ?*const fn (m: *anyopaque, slot: u32, prompt: Span(u32), media_rows: Array, restored_at: u64, capture_at: u64) callconv(.c) Verdict = null,
 };
 
 pub const CacheHooks = extern struct {

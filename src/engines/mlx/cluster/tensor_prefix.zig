@@ -18,7 +18,7 @@ fn word(lo: i32, hi: i32) u64 {
     return @bitCast([2]i32{ lo, hi });
 }
 
-/// `gen` is the generation the message is for; a drop names none.
+/// `gen` is the generation the message is for; a drop names none. `id` is a snapshot's, or in a begin where it is taken.
 fn request(op: Op, gen: u32, id: u64, n: usize, key: u64) wire.Msg {
     const i = halves(id);
     const k = halves(key);
@@ -51,11 +51,13 @@ fn exchange(peer: *dist.Peer, m: wire.Msg, prompt: ?mlx.mlx_array) !?u64 {
     return if (accepted) largest else null;
 }
 
-pub fn begin(peer: *dist.Peer, gen: u32, ids: []const u32, pos: usize, capture: bool) !bool {
-    if (pos >= ids.len or ids.len > std.math.maxInt(i32)) return error.DistBadMessage;
-    var m = request(.begin, gen, 0, pos, 0);
+/// `capture_at`: where every rank takes the prompt's state, null for nowhere.
+pub fn begin(peer: *dist.Peer, gen: u32, ids: []const u32, pos: usize, capture_at: ?usize) !bool {
+    const at = capture_at orelse ids.len -| 1;
+    if (pos > at or at >= ids.len or ids.len > std.math.maxInt(i32)) return error.DistBadMessage;
+    var m = request(.begin, gen, at, pos, 0);
     m[5] = @intCast(ids.len);
-    m[6] = @intFromBool(capture);
+    m[6] = @intFromBool(capture_at != null);
     const a = mlx.mlx_array_new_data(ids.ptr, &.{m[5]}, 1, .int32);
     defer _ = mlx.mlx_array_free(a);
     if (a.ctx == null) return error.MlxError;
@@ -99,10 +101,10 @@ pub const Worker = struct {
     }
 
     fn save(w: *Worker, gen: u32, st: *dist.TensorWorker.State, id: u64, n: usize, key: u64, room: u64) ?u64 {
-        // A module's prompt is taken before its last token, the host's where `HostPrefix.reach` took it.
+        // A module's state is taken where rank zero asked for it, the host's where `HostPrefix.reach` took it.
         const whole = w.xfm.plugin.?.host_prefix == null;
         if (w.xfm.plugin.?.host_prefix) |h| h.bind(gen, st.slot()) catch return null;
-        if (st.prompt.items.len <= n or (whole and st.prompt.items.len != n + 1) or st.pos <= n) return null;
+        if (st.prompt.items.len <= n or (whole and st.capture_at != n) or st.pos <= n) return null;
         const snap = driver.auxSnapshot(w.xfm, gen) orelse return null;
         var retained = false;
         defer if (!retained) driver.auxFree(w.xfm, snap);
@@ -135,13 +137,14 @@ pub const Worker = struct {
         defer mlx.dropLatchedErrorUnless(had_error);
         switch (op) {
             .begin => {
-                if (m[5] != ids.len or n >= ids.len or (m[6] != 0 and m[6] != 1)) return error.DistBadMessage;
+                if (m[5] != ids.len or n > id or id >= ids.len or (m[6] != 0 and m[6] != 1)) return error.DistBadMessage;
                 const st = try live.state(gen, 0);
                 if (n != 0 and st.pos != n) return error.DistBadMessage;
                 try st.prompt.resize(live.allocator, ids.len);
                 for (st.prompt.items, ids) |*t, v| t.* = std.math.cast(u32, v) orelse return error.DistBadMessage;
                 if (w.xfm.plugin.?.host_prefix) |h| try h.bind(gen, st.slot());
-                const v = driver.auxBeginPrompt(w.xfm, gen, st.prompt.items, null, n, m[6] == 1);
+                st.capture_at = @intCast(id);
+                const v = driver.auxBeginPromptAt(w.xfm, gen, st.prompt.items, null, n, if (m[6] == 1) id else null);
                 if (v.isOk() and !mlx.errorPending()) st.pos = n else ack[7] = 1;
             },
             .store => {
