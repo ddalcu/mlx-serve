@@ -38,7 +38,7 @@ struct BundleDownloadBar: View {
                  ? "This model isn't downloaded yet."
                  : "This model isn't downloaded yet — use Download above."
 ))
-                .font(.app(.explainer)).foregroundStyle(.secondary)
+                .font(.app(.caption)).foregroundStyle(.secondary)
             if showsStartButton {
             Button {
                 downloads.startBundle(bundle) { appState.refreshModels() }

@@ -590,7 +590,7 @@ private struct RestartBanner: View {
                 .foregroundStyle(.orange)
             VStack(alignment: .leading, spacing: 2) {
                 Text(L10n.text("Some changes require a server restart"))
-                    .font(.app(.subheadline).weight(.semibold))
+                    .font(.app(.rowTitle).weight(.semibold))
                 Text(L10n.text("Click Restart Now to apply, or Discard to revert the unsaved server-launch fields."))
                     .font(.app(.explainer))
                     .foregroundStyle(.secondary)
@@ -1600,7 +1600,7 @@ private struct ClusterMapView: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 Divider()
-                Text("On your network").font(.app(.caption).weight(.semibold)).foregroundStyle(.secondary)
+                Text("On your network").font(.app(.explainer).weight(.semibold)).foregroundStyle(.secondary)
                 let peers = networkMachines
                 if peers.isEmpty {
                     Text(appState.serverOptions.lanDiscoverEnabled
@@ -1769,7 +1769,7 @@ private struct ClusterSplitBar: View {
             Text(verbatim: cluster.mode == "tensor"
                  ? L10n.text("Every layer on both Macs, each with half of every expert")
                  : L10n.format("Layers 1–%lld here, %lld–%lld on the worker", Int64(cluster.here), Int64(cluster.here + 1), Int64(cluster.layers)))
-                .font(.app(.caption2)).foregroundStyle(.secondary)
+                .font(.app(.explainer)).foregroundStyle(.secondary)
         }
         .padding(.vertical, 4)
     }
@@ -2752,7 +2752,7 @@ private struct PerformanceSectionContent: View {
                     }
                     if server.residentChatModel?.engine.isMlxPath == true, let b = server.batching, appState.serverOptions.batchedDecode {
                         Text(L10n.text(b.label))
-                            .font(.app(.caption))
+                            .font(.app(.explainer))
                             .foregroundStyle(b.supported ? .secondary : Color.orange)
                     }
                 }
@@ -4070,7 +4070,7 @@ private struct MessagingSectionContent: View {
                 Divider()
                     .padding(.bottom, 6)
                 Text("Setup")
-                    .font(.app(.caption).weight(.semibold))
+                    .font(.app(.explainer).weight(.semibold))
                 Text("1. In Telegram, open @BotFather and send /newbot.")
                     .font(.app(.explainer)).foregroundStyle(.secondary)
                 Text("2. Copy the token it gives you and paste it above.")
