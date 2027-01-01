@@ -90,6 +90,18 @@ final class SecurityScopedBookmarkTests: XCTestCase {
         XCTAssertTrue(SecurityScopedBookmark.workingFolderName(a).contains(a.uuidString))
     }
 
+    func testProjectChatKeepsItsFolderGrantWhenItsProjectGoesAway() throws {
+        let project = UUID(), chat = UUID()
+        let root = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true).resolvingSymlinksInPath()
+        let slot = SecurityScopedBookmark.projectFolderName(project)
+        XCTAssertTrue(SecurityScopedBookmark.store(root, name: slot, defaults: defaults))
+        SecurityScopedBookmark.inheritProjectFolder(project, for: chat, defaults: defaults)
+        SecurityScopedBookmark.clear(name: slot, defaults: defaults)
+        let path = SecurityScopedBookmark.withResolved(name: SecurityScopedBookmark.workingFolderName(chat),
+                                                       defaults: defaults) { $0.resolvingSymlinksInPath().path }
+        XCTAssertEqual(path, root.path)
+    }
+
     /// The agent-turn seam calls this before tools touch the session's cwd: it
     /// resolves the stored bookmark and holds the scope for the rest of the
     /// launch (a turn runs for minutes; a scope balanced per-call would drop
@@ -109,6 +121,10 @@ final class SecurityScopedBookmarkTests: XCTestCase {
         XCTAssertEqual(first?.resolvingSymlinksInPath().path, dir.path)
         let second = SecurityScopedBookmark.startAccessOnce(name: name, defaults: defaults)
         XCTAssertEqual(second?.path, first?.path, "repeat calls return the same live grant")
+        let parent = dir.deletingLastPathComponent()
+        SecurityScopedBookmark.store(parent, name: name, defaults: defaults)
+        let updated = SecurityScopedBookmark.startAccessOnce(name: name, defaults: defaults)
+        XCTAssertEqual(updated?.resolvingSymlinksInPath().path, parent.resolvingSymlinksInPath().path)
     }
 
     func testStartAccessOnceIsNilWithoutABookmark() {

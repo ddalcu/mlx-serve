@@ -165,6 +165,32 @@ enum SandboxSmoke {
                 } else {
                     log("[smoke]   ✓ routed command clean (sentinel round-trips)")
                 }
+                let projects = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+                defer { try? FileManager.default.removeItem(at: projects) }
+                for name in ["first", "second"] {
+                    let folder = projects.appendingPathComponent(name)
+                    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                    try Data(name.utf8).write(to: folder.appendingPathComponent("MARKER"))
+                }
+                for name in ["first", "second", "first"] {
+                    let folder = projects.appendingPathComponent(name)
+                    let output = syncAwait {
+                        try? await handler.execute(parameters: ["command": "pwd; echo PROJECT_$(cat MARKER)"],
+                                                   workingDirectory: folder.path)
+                    }
+                    guard output?.contains("PROJECT_\(name)") == true else {
+                        throw AgentSandbox.SandboxError(message: "Wrong project for \(name): \(output ?? "no output")")
+                    }
+                }
+                let missing = projects.appendingPathComponent("missing").path
+                let rejected = syncAwait {
+                    do {
+                        _ = try await handler.execute(parameters: ["command": "pwd"], workingDirectory: missing)
+                        return false
+                    } catch { return error.localizedDescription.contains(missing) }
+                }
+                log("[smoke] project switch first → second → first passed, missing folder rejected=\(rejected)")
+                if !rejected { ok = false }
                 // Under real provisioning, verify the freshly-pulled image + config:
                 // image ENV reaches the guest, and the agent toolchain is present.
                 if mode.realProvision {

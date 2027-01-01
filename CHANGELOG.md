@@ -1,62 +1,120 @@
 # Changelog
 
-## v27.1.1 — Splash, voices and a safer server
+## v27.1.1 — Bigger models. Faster answers.
 
-### Highlights
+![MLX-Serve v27.1.1 — Panda holding sushi and a wave. Qwen4 35B on a 24 GB Mac, HY4.1 Flash on a 96 GB Mac. Sushi is back. Meet Splash.](https://raw.githubusercontent.com/ddalcu/mlx-serve/main/media/v27.1.1/banner.png)
 
-- **Splash, a second engine for Apple Silicon.** On M3 and later with macOS 26.4+, Qwen4-35B, Qwen3.8-27B, Qwen3.6-35B, Qwen3.5-122B and Muse-Glimmer 1.5 run on Splash when their DFlash2 draft is on disk. Qwen4-35B on an M5 Ultra read a 17,000-token prompt about **1.5x faster** and counted out numbers about **1.6x faster** than on MLX; ordinary prose gains far less. Without the draft, on a Mac with the memory for it (64 GB for the recommended Qwen4-35B), the app offers to download it, showing its license, and the server logs the `mlx-serve pull` command and stays on MLX.
-- **Meta's own INT4 Muse Glimmer.** `meta-models/Muse-Glimmer-1.5-30B-INT4` now loads on both the MLX and Splash engines, and the app recommends it for 36 GB and 48 GB Macs.
-- **New speech.** Phonon and Supertonic 3 voices, a live microphone conversation API, live face, head and body motion from speech, and system-wide dictation in the app. Phonon speaks on the CPU, so 12 listeners cost a running chat about 3% of its speed instead of 14%.
-- **Photo to 3D in seconds** with FLiTo Gaussian splats (research and non-commercial use only).
-- **Share one prompt cache between machines** through Valkey or Redis (trusted networks only), size it per model while the server runs, and partition it with `X-Cache-Group`.
-- **Faster everyday work.** Long chats start their next turn sooner, edits that repeat a file draft faster (Qwen3.6-27B with MTP on an M5 Ultra: 28% more tokens per second over five file edits), and Muse-Glimmer 1.5 writes code about 4x faster with its DFlash2 assistant.
-- **More room on big and multiple Macs.** NemoChonk Flash frees 31 GiB when it needs the space, takes images and drafts across machines, and Nemotron Labs Dory 2.0 4B is new.
+### What's new
 
-### Fixes
+#### 🍣 Sushi is back
 
-- **Security:** other websites can no longer use your server, saved provider keys cannot be spent from the network, and unattended agent runs stay inside their working folder. On Linux the server no longer looks for libraries in the folder you start it from.
-- **Qwen4 packs converted with mlx-vlm** that leave the n-gram table unquantized (BF16) now load instead of failing with `EmbeddedPleMissing`.
-- **Tool calls** are more reliable: no stalls or cut-offs on replies that merely mention a tool, arguments containing `<parameter=` arrive whole, a required call (`tool_choice`) to NemoChonk or Mistral no longer arrives with empty arguments, and Qwen3.5+ and Qwen4 on MLX call only the tools you declared.
-- **Requests sent together** no longer fail or break each other's replies.
-- **`--max-concurrent` now limits Splash too**: with `--max-concurrent 4`, Splash runs 4 requests at once instead of 36; without the flag nothing changes.
-- **Memory:** large GGUF files count against the limit, idle models and old cached prompts make room first, and oversized pictures, video and audio are refused by name.
-- **Sushi and engine plugins** count against `--max-resident-mem` too: loading one unloads idle models first instead of running out of GPU memory.
-- **A model's own `kv_quant` and `int8_prefill` settings now reach Splash**. `"kv_quant": "off"` keeps a BF16 KV cache and `"int8_prefill": false` requests BF16 activations. On Muse-Glimmer 1.5, the Neural Engine still uses INT8 for its share of the feed-forward network.
-- **The app** keeps your prompt after a quit or crash, uses far less memory with a long media-filled history, and Stop now stops the running command.
-- **Chat model pickers no longer offer Qwen3-Embedding** and other MLX embedding packs, whether or not the server is running; they stay in My Models (#983).
-- **The app** counts tokens while a model thinks, and voice mode, the Models list and long replies hold up the window less.
-- **Plugins** built for an earlier release are offered a rebuild after the update instead of showing a loader error.
-- **Downloads** no longer leave corrupt or half-installed models, and cancelling one keeps the models you already had.
-- **NVIDIA and Linux:** faster music generation (lossy MXFP8 by default on RTX 50 cards; `--no-w8a8` turns it off), no VRAM lost to a host-RAM reserve, compiled kernels survive a reboot, and long prompts no longer fail with `--kv-quant 4` or `8`.
-- **Homebrew:** STQ packs find their engine instead of failing to load.
-- **Every model Sushi supports now runs on it without an update here**: the server asks the bundled Sushi engine which packs it serves instead of keeping its own list, which adds Mistral 5 (NemoChonk) STQ packs. Packs MLX already serves stay on MLX.
-- **NemoChonk Nano runs on Splash**, pictures included, when its DFlash2 draft (`tlwu/NemoChonk-Nano-95B-A7B-DFlash2`) is on disk; the bundled Splash is now 1.9.3.
-- **New recommended models for every Mac**, the same list on the welcome screen, the first-run card and the Recommended tab: Qwen4 (Sushi) from 24 GB, Mistral 5 Nano from 36 GB and DeepSeek-V4.1-Flash on 256 and 512 GB. A model that does not fit your Mac is no longer suggested first.
-- **Sushi packs** now download with their optional looped-reasoning adapter.
-- **A rescan removes inactive, auto-discovered models whose folders are gone** from `/v1/models`, so clients stop offering them without a server restart.
-- **A warm-up that a busy server cut short runs again at the next load**, instead of never.
-- **A streamed chat or `/v1/messages` reply logs how long it took**: its `<- N+M tokens streamed (Nms)` line carries the time, as a streamed `/v1/completions` reply's already did.
+Sushi is on by default. Its compact, text-only edition of Qwen4 35B uses about **13 GB of memory**. Most of the 54 GB download is a lookup table that Sushi reads from your SSD as needed.
+
+**What can your Mac run?** The welcome screen and Recommended tab now suggest models that fit your memory. Here are a few to try.
+
+| Mac memory | Try this |
+|---|---|
+| 8 GB | LFM3 1.7B |
+| 16 GB | Bonsai 2 27B |
+| 24 GB | Qwen4 35B with Sushi |
+| 32 GB | Meta's Muse Glimmer 1.5 30B |
+| 36–48 GB | Mistral 5 Nano or Meta's Muse Glimmer 1.5 30B |
+| 64 GB | Qwen4 35B in 8-bit, with optional Splash acceleration |
+| 96–192 GB | Mistral 5 Nano and Hy4.1-Flash STQ packs |
+| 128 GB | DeepSeek V4.1 Flash streamed from your SSD |
+| 256–512 GB | DeepSeek V4.1 Flash, including a lossless version for 512 GB |
+
+#### 💦 Meet Splash
+
+Paste a long document into chat and spend less time waiting for the first word. On an M5 Ultra, **Splash processed a 17,000-token prompt about 1.5× faster** than MLX with Qwen4 35B. The difference is smaller when generating everyday prose.
+
+Splash joins MLX and Sushi as a third engine for Apple Silicon. On M3 and newer Macs running macOS 26.4 or later, the app offers to download a companion model if you have enough memory. Supported models switch to Splash automatically once it's installed. (M1, M2 stay on MLX + Sushi)
+
+#### 📁 Introducing Projects
+
+Choose **Sessions → + → New Project**, pick a folder, and start chatting. Use the project's **+** to open another chat, coding agent, or terminal in the same folder. Every new project chat starts with Tools on.
+
+Switch between projects without restarting the sandbox. Your sessions sit under their project names, and you can collapse **Create** to tuck away Agents, Tasks, and the creative tools.
+
+#### 🎙️ Talk, dictate, and animate
+
+Dictate into any app on your Mac, try the new **Phonon** and **Supertonic 3** voices, or use speech to animate a character's face, head, and body in real time. Phonon runs on the CPU, leaving more GPU time for your chat.
+
+#### 📸 From one photo to 3D in seconds
+
+Turn a photograph into a 3D scene and explore it from a different angle. Powered by FLiTo Gaussian splats, for research and non-commercial use only.
+
+#### 🖥️ Let your Macs share the work
+
+If one Mac has already processed a long prompt, another can reuse that work. Share a prompt cache across machines on a trusted network and adjust how much space each model gets while the server runs.
+
+### Everyday improvements
+
+- **Find a model that's ready to chat.** The picker puts **Currently Loaded** first. Green dots show what's running locally or on another Mac. A checkmark shows which model you're using.
+- **Spend less time waiting for code.** Muse Glimmer 1.5 generated code about **4× faster** with its DFlash2 assistant. In a separate test on an M5 Ultra, Qwen3.6 27B on MLX delivered **28% more tokens per second** across five file edits with multi-token prediction.
+- **Pick up where you left off.** Draft prompts survive a quit or crash. Long chats start their next reply sooner, and histories full of photos, video, or audio use less memory.
+- **Stay in control of agents.** Stop ends the running command. The sandbox keeps earlier folders accessible when you switch projects and refuses to launch commands or terminals if it can't open the selected folder.
+- **See progress as the model thinks.** Token counts update during reasoning. The app also stays more responsive during voice chats, while browsing models, and as long replies come in.
+- **Download with confidence.** Cancelling a download keeps the models you already have. Interrupted downloads no longer leave half-installed models behind.
+- **Safer sharing by default.** Unapproved websites can't use your server, network clients can't use your saved provider keys, and unattended agents stay inside their working folders.
+
+### For developers
+
+<details>
+<summary><strong>Models, engines, and performance</strong></summary>
+
+- Splash 1.9.3 supports Qwen4-35B, Qwen3.8-27B, Qwen3.6-35B, Qwen3.5-122B, Muse Glimmer 1.5, and NemoChonk Nano with image input. Nano uses the `tlwu/NemoChonk-Nano-95B-A7B-DFlash2` draft. Without a compatible draft, the app shows its license before download and the server logs the `mlx-serve pull` command while continuing on MLX.
+- On an M5 Ultra, Qwen4-35B counted out numbers about 1.6× faster on Splash than on MLX. Gains were much smaller for ordinary prose.
+- Splash honors `--max-concurrent` and per-model settings. With `--max-concurrent 4`, it runs four requests at once instead of 36. The default is unchanged. Set `kv_quant` to `"off"` for a BF16 cache or `int8_prefill` to `false` for BF16 activations. Muse Glimmer's Neural Engine work still uses INT8.
+- Meta's `meta-models/Muse-Glimmer-1.5-30B-INT4` loads on MLX and Splash. Qwen4 packs converted with mlx-vlm now load even when the n-gram table stays in BF16.
+- Sushi now reports which packs it supports, including Mistral 5 (NemoChonk) STQ packs. Models already served by MLX stay on MLX. Sushi downloads include the optional looped-reasoning adapter, and Homebrew installs now find the STQ engine.
+- NemoChonk Flash can free 31 GiB on demand, accept images, and split drafting across machines. Nemotron Labs Dory 2.0 4B is also available.
+- The chat picker recognizes GGUF models by filename and distinguishes quantizations in a shared folder. Embedding models such as Qwen3-Embedding stay in My Models, even when the server is offline.
+
+</details>
+
+<details>
+<summary><strong>APIs, voice, and tool calls</strong></summary>
+
+- The live microphone API supports real-time conversations. In a test with 12 listeners, running Phonon on the CPU reduced the slowdown for a simultaneous chat from about 14% to 3%.
+- Use Valkey or Redis on a trusted network to share prompt caches. Partition requests with `X-Cache-Group`.
+- Simultaneous requests no longer interrupt each other's replies. Streamed chat and `/v1/messages` responses now log elapsed time alongside token counts, matching `/v1/completions`.
+- Replies that mention tools no longer stall or end early. Arguments containing `<parameter=` arrive intact. Required tool calls on NemoChonk and Mistral retain their arguments, and Qwen3.5+ and Qwen4 on MLX call only declared tools.
+- Rescanning removes inactive, auto-discovered models with missing folders from `/v1/models` without a restart. A warm-up interrupted by a busy server runs again at the next load.
+
+</details>
+
+<details>
+<summary><strong>Memory, plugins, NVIDIA, and Linux</strong></summary>
+
+- Large GGUF files, Sushi, and engine plugins count toward `--max-resident-mem`. Idle models and old cached prompts make room first. Errors identify oversized images, video, and audio by name.
+- The app offers to rebuild plugins made for an earlier release.
+- RTX 50 cards generate music faster with lossy MXFP8 enabled by default. Use `--no-w8a8` to turn it off.
+- On NVIDIA, the host memory reserve no longer reduces available VRAM, compiled kernels survive a reboot, and long prompts work with `--kv-quant 4` or `8`.
+- On Linux, the server no longer searches the launch folder for libraries.
+
+</details>
 
 ### Before you upgrade
 
-| If you use | What’s changed |
+| If you use | What to know |
 |---|---|
-| The server from another device or a container | It now answers this Mac only. Set Settings → Server → Host to `0.0.0.0` (`--host 0.0.0.0`). |
-| A web app from another origin | List it in Settings → “Allowed web origins” (`--allow-origins`): `app://…` for desktop apps, `null` for `file://` pages. Pages served from `localhost` need nothing. |
-| The console or API in a browser under a domain name (Tailscale `*.ts.net`, your own DNS) | List that origin there too. IP addresses, `localhost` and `.local` or `.lan` names need nothing. |
-| A reverse proxy on the same machine | Its clients no longer count as this Mac: with an API key set, they now need it. |
-| A supported model with a DFlash2 draft | On M3+ with macOS 26.4+ it runs on Splash, which refuses JSON mode and JSON schemas, forced tool choice, log probabilities, video input and embeddings. Pick `MLX (GPU)` in the model’s settings, or start with `--no-splash`. |
+| Sidebar groups | Your groups become projects and keep their sessions. Set or change the folder from the project's **…** menu. All chats in the project follow that folder, including chats you move into it. The wrench menu shows the folder read-only. |
+| Another device or a container | To allow remote connections, set **Settings → Server → Host** to `0.0.0.0` (`--host 0.0.0.0`). This listens on all network interfaces. |
 | LAN sharing with a key | Update every Mac together. |
-| Hy4-Flash STQ packs | They no longer load. |
-| `--prefix-cache-mem`, `--prefix-cache-disk`, `--max-resident-mem` | A number with no unit now means GB. |
-| The SSD prompt cache | At load, older prompts of other models beyond the disk limit are removed. |
-| Qwen3-TTS speech | Text over 4,096 characters is now refused; send it in parts. |
-| `--lora` or `--glp` with a GGUF model | Refused instead of silently ignored. |
-| Apple Intelligence chat or Quick Create | Both are removed. |
+| A web app from another origin | Add it to **Settings → Allowed web origins** (`--allow-origins`). Use `app://…` for desktop apps or `null` for `file://` pages. Pages served from `localhost` need no changes. |
+| The console or API through a domain name | Add the browser origin too, including Tailscale `*.ts.net` or your own domain. IP addresses, `localhost`, and `.local` or `.lan` names need no changes. |
+| A reverse proxy on the same machine | If you set an API key, clients behind the proxy now need it. |
+| JSON mode, JSON schemas, forced tool choice, log probabilities, video input, or embeddings | Splash doesn't support these features. Choose **MLX (GPU)** in the model's settings or start with `--no-splash`. |
+| `--prefix-cache-mem`, `--prefix-cache-disk`, or `--max-resident-mem` | A number without a unit now means GB. |
+| SSD prompt cache | When you load a model, older prompts from other models may be removed to keep the cache within its disk limit. |
+| Qwen3-TTS | Split text longer than 4,096 characters into shorter requests. |
+| `--lora` or `--glp` with a GGUF model | The server now rejects these combinations. |
+| Apple Intelligence chat or Quick Create | Both features have been removed. |
 
 ### Thank you
 
-@altoption, @beamivalice, @bitworks-io, @cango91, @CerebralCoding, @chrisunderscorek, @chrisvil, @d-b, @ddalcu, @dellathefella, @deZeus89, @dmumber, @elkaix, @etal37, @Fe2-O3, @joshuaswarren, @jsirish, @nicosuave, @nikolai-vysotskyi, @Rhystic1, @STRML, @Teejer, @thoro, @trbutler, @trigger2k20 and @zjinh.
+@altoption, @beamivalice, @bitworks-io, @cango91, @celestial-rose, @CerebralCoding, @chrisunderscorek, @chrisvil, @d-b, @daniel-bale, @ddalcu, @dellathefella, @deZeus89, @dmumber, @elkaix, @etal37, @Fe2-O3, @joshuaswarren, @jsirish, @nicosuave, @nikolai-vysotskyi, @pcoppinger, @Rhystic1, @STRML, @Teejer, @thoro, @titan550, @trbutler, @trigger2k20 and @zjinh.
 
 ---
 

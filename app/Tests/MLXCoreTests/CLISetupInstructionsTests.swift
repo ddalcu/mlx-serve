@@ -68,6 +68,17 @@ final class CLISetupInstructionsTests: XCTestCase {
         XCTAssertTrue(script.contains("exec"), script)
     }
 
+    func testProjectShellEntersQuotedFolderAndStopsIfItDisappears() throws {
+        let root = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
+            .appendingPathComponent("Sam's project \(UUID())")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let command = CLILauncher.workspaceCommand(root.path)
+        XCTAssertEqual(try shell(command + "\nprintf %s \"$PWD\""), root.path)
+        try FileManager.default.removeItem(at: root)
+        XCTAssertEqual(try shell(command + "\nprintf started"), "")
+    }
+
     /// The plain shell rides beside the detected CLIs but is not a candidate:
     /// there is no binary to probe and no instructions tab for it.
     func testShellIsOfferedButNotDetected() {

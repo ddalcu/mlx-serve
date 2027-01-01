@@ -147,8 +147,7 @@ enum ModelUseState: Equatable {
             if served.state == "loading" { return .loading }
             guard served.loaded else { return .idle }
             // One row covers every quant in a GGUF folder: the app's own pick among them is the one loaded.
-            let sibling = selectedPath != path && servedRow(for: selectedPath, in: [served]) != nil
-            return sibling ? .idle : .inUse
+            return isSibling(path, of: selectedPath, served: served) ? .idle : .inUse
         }
         guard path == selectedPath else { return .idle }
         switch serverStatus {
@@ -161,8 +160,19 @@ enum ModelUseState: Equatable {
     /// The local server's row for `path`. A GGUF quant's path is its FILE, in the repo folder the server names
     /// or one sub-folder below it, so its parent then grandparent folder is asked, nearest first.
     static func servedRow(for path: String, in rows: [ModelInfo]) -> ModelInfo? {
-        let local = rows.filter { $0.lanPeer == nil && $0.provider == nil }
-        if let row = ModelSettingsApply.row(for: path, in: local) { return row }
+        localRow(for: path, in: rows.filter { $0.lanPeer == nil && $0.provider == nil })
+    }
+
+    static func isSibling(_ path: String, of selectedPath: String, served: ModelInfo) -> Bool {
+        selectedPath != path && !selectedPath.isEmpty && localRow(for: selectedPath, in: [served]) != nil
+    }
+
+    static func localRow(for path: String, name: String? = nil, in local: [ModelInfo]) -> ModelInfo? {
+        if path.lowercased().hasSuffix(".gguf") {
+            let stem = ((path as NSString).lastPathComponent as NSString).deletingPathExtension
+            if let exact = local.first(where: { $0.name == stem || $0.name == path }) { return exact }
+        }
+        if let row = ModelSettingsApply.row(for: path, name: name, in: local) { return row }
         guard path.lowercased().hasSuffix(".gguf") else { return nil }
         let parent = (path as NSString).deletingLastPathComponent
         return ModelSettingsApply.row(for: parent, in: local)

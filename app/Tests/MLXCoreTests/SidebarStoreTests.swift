@@ -100,7 +100,7 @@ final class SidebarStoreTests: XCTestCase {
         try makeVersion1Database([chat("New", created: 10), chat("Old", created: 0)])
         let store = try open()
 
-        XCTAssertEqual(try store.chats.database.userVersion(), 2)
+        XCTAssertEqual(try store.chats.database.userVersion(), ChatStore.version)
         let chats = store.chats.load()
         XCTAssertEqual(chats.map(\.title), ["New", "Old"])
         XCTAssertTrue(chats.allSatisfy { $0.groupId == nil && $0.sidebarPosition == nil })
@@ -110,9 +110,33 @@ final class SidebarStoreTests: XCTestCase {
 
     // MARK: - Round trips
 
+    func testExistingGroupsUpgradeWithoutReimportingTheOldSidebar() throws {
+        try makeVersion1Database([chat("Old", created: 0)])
+        let id = UUID()
+        do {
+            let db = try SQLiteDatabase(path: dbPath)
+            try db.execute(ChatStore.schemaV2)
+            try db.run("INSERT INTO sidebar_groups (id, name, position, collapsed) VALUES (?, 'Work', 0, 1)",
+                       [.text(id.uuidString)])
+            try db.run("UPDATE chat_sessions SET group_id = ?", [.text(id.uuidString)])
+            try db.setUserVersion(2)
+        }
+        let old = try oldGroups([.init(id: UUID(), name: "Obsolete", collapsed: false)], membership: [:])
+        let store = try open(LegacySidebar(groups: old))
+        XCTAssertEqual(try store.chats.database.userVersion(), 3)
+        var groups = store.sidebar.loadGroups()
+        XCTAssertEqual(groups.ordered.map(\.id), [id])
+        XCTAssertTrue(try XCTUnwrap(groups.ordered.first).collapsed)
+        XCTAssertEqual(store.chats.load().first?.groupId, id)
+        XCTAssertNil(groups.root(of: id))
+        groups.setRoot(id, to: "/Users/me/Work")
+        store.sidebar.saveGroups(groups)
+        XCTAssertEqual(try open().sidebar.loadGroups().ordered, groups.ordered)
+    }
+
     func testGroupsSurviveTheRoundTrip() throws {
         var groups = SidebarGroups()
-        let work = try XCTUnwrap(groups.create("Work"))
+        let work = try XCTUnwrap(groups.createProject(at: URL(fileURLWithPath: "/Users/me/Work")))
         _ = try XCTUnwrap(groups.create("Inside", in: work))
         _ = try XCTUnwrap(groups.create("Home"))
         groups.toggleCollapsed(work)
