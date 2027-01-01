@@ -7544,18 +7544,19 @@ pub const Snap = struct {
 
 /// A snapshot of the longest prefix of at most `len` tokens that `sn` restores at: `sn`'s own when it ends there,
 /// else its global rows and index keys cut where every pooling group is closed, the windows left to `rewind`.
-/// Null: none (past its end, nothing left, image rows, a tensor split).
+/// Null: none (past its end, nothing left, image rows inside the cut, a tensor split).
 pub fn sliceSnap(m: *const Dsv41Model, gpa: std.mem.Allocator, sn: *const Snap, len: usize) !?Snap {
     if (len >= sn.n) return if (len == sn.n) try sn.clone(gpa) else null;
-    if (m.tp != null or m.pair != null or sn.vision_key != 0) return null;
+    if (m.tp != null or m.pair != null) return null;
     var group: usize = 1;
     for (m.layers[0..sn.layers.len], sn.layers) |*ly, l| if (l.comp != null) {
         group = group / std.math.gcd(group, ly.ratio) * ly.ratio;
     };
     const n = len - len % group;
-    if (n == 0) return null;
+    if (n == 0 or (sn.vision_key != 0 and m.imageRows(sn.ids[0..n]) != 0)) return null;
     var out = try sn.clone(gpa);
     errdefer out.deinit(gpa);
+    out.vision_key = 0;
     out.ids = try gpa.realloc(out.ids, n);
     out.hist = try gpa.realloc(out.hist, @min(out.hist.len, n));
     out.n = n;
