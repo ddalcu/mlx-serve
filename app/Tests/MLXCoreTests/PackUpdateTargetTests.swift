@@ -55,9 +55,35 @@ final class PackUpdateTargetTests: XCTestCase {
     func testMissingOnHuggingFaceIsALocalCopy() throws {
         let dir = try tempDir()
         XCTAssertEqual(PackUpdateCheck.classify(status: 404, wanted: [], inDir: dir), .localCopy)
-        XCTAssertEqual(PackUpdateCheck.classify(status: 401, wanted: [], inDir: dir), .localCopy)
+        XCTAssertEqual(PackUpdateCheck.classify(status: 401, wanted: [], inDir: dir), .inaccessible)
+        XCTAssertEqual(PackUpdateCheck.classify(status: 403, wanted: [], inDir: dir), .inaccessible)
         XCTAssertEqual(PackUpdateCheck.classify(status: 200, wanted: [], inDir: dir), .localCopy, "a repo with none of our files is not our source")
         XCTAssertEqual(PackUpdateCheck.classify(status: 503, wanted: [("config.json", 1)], inDir: dir), .failed)
+    }
+
+    func testAnInaccessibleRepoHasItsOwnResult() throws {
+        let m = model("org/private")
+        let checks = [m.id: UpdateCheck(result: .inaccessible)]
+        XCTAssertEqual(PackUpdateCheck.noUpdatesMessage(checks, models: [m]), """
+            Private or not on Hugging Face:
+            org/private
+            """)
+        XCTAssertEqual(PackUpdateCheck.summary(checks, models: [m]), "1 private or not on Hugging Face")
+        XCTAssertEqual(PackUpdateCheck.uncheckedTag(.inaccessible)?.label, "Private or missing")
+        XCTAssertEqual(PackUpdateCheck.uncheckedTag(.inaccessible)?.help,
+                       "Hugging Face has no public repo with this name. It may be private, or a copy that is only on this Mac.")
+    }
+
+    func testAModelWithNoCheckResultIsNotDroppedFromTheSummary() {
+        let checked = model("org/checked"), added = model("org/added")
+        let checks = [checked.id: UpdateCheck(result: .upToDate)]
+        XCTAssertEqual(PackUpdateCheck.summary(checks, models: [checked, added]), "1 up to date, 1 not checked")
+        XCTAssertEqual(PackUpdateCheck.noUpdatesMessage(checks, models: [checked, added]), """
+            1 model is up to date.
+
+            Not checked:
+            org/added
+            """)
     }
 
     func testNoUpdatesNamesEveryModelItCouldNotCheckAndWhy() {

@@ -2088,6 +2088,10 @@
 "Checking %lld/%lld…" = "확인 중 %lld/%lld…";
 "Local copy" = "로컬 사본";
 "Not on Hugging Face under this name, so there is nothing to update from." = "Hugging Face에 이 이름의 저장소가 없어 업데이트할 대상이 없습니다.";
+"Private or not on Hugging Face:" = "비공개이거나 Hugging Face에 없음:";
+"Private or missing" = "비공개 또는 없음";
+"%lld private or not on Hugging Face" = "%lld개 비공개이거나 Hugging Face에 없음";
+"Hugging Face has no public repo with this name. It may be private, or a copy that is only on this Mac." = "Hugging Face에 이 이름의 공개 저장소가 없습니다. 비공개이거나 이 Mac에만 있는 사본일 수 있습니다.";
 "Replace Files?" = "파일을 교체할까요?";
 "Replace" = "교체";
 "%lld file differs from Hugging Face and will be replaced." = "파일 %lld개가 Hugging Face와 달라 교체됩니다.";

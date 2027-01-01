@@ -47,6 +47,8 @@ enum UpdateResult: Equatable {
     case upToDate
     /// The repo is not on Hugging Face (or holds none of the model's files): a local conversion or copy.
     case localCopy
+    /// Hugging Face answers 401 for a private repo and for a name that does not exist.
+    case inaccessible
     case update(PackUpdate)
     case skipped(String)
     case failed
@@ -162,17 +164,20 @@ enum PackUpdateCheck {
 
     /// The alert body when nothing has an update: how many are current, then each model that was not compared and why.
     static func noUpdatesMessage(_ checks: [String: UpdateCheck], models: [LocalModel]) -> String {
-        var current = 0
-        var missing: [String] = [], skipped: [String] = [], failed: [String] = []
+        var current = 0, checked = 0
+        var missing: [String] = [], skipped: [String] = [], denied: [String] = [], failed: [String] = []
         for m in models {
             switch checks[m.id]?.result {
-            case .upToDate: current += 1
-            case .localCopy: missing.append(m.displayLabel)
-            case .skipped(let why): skipped.append("\(m.displayLabel) (\(L10n.text(why)))")
-            case .failed: failed.append(m.displayLabel)
-            case .update, nil: break
+            case .upToDate: current += 1; checked += 1
+            case .localCopy: missing.append(m.displayLabel); checked += 1
+            case .skipped(let why): skipped.append("\(m.displayLabel) (\(L10n.text(why)))"); checked += 1
+            case .inaccessible: denied.append(m.displayLabel); checked += 1
+            case .failed: failed.append(m.displayLabel); checked += 1
+            case .update: checked += 1
+            case nil: skipped.append(m.displayLabel)
             }
         }
+        guard checked > 0 else { return L10n.text("No models were checked.") }
         func section(_ title: String, _ names: [String]) -> String? {
             guard !names.isEmpty else { return nil }
             return ([title] + names.prefix(5) + (names.count > 5 ? [L10n.format("and %lld more", Int64(names.count - 5))] : [])).joined(separator: "\n")
@@ -181,6 +186,7 @@ enum PackUpdateCheck {
             : L10n.format(current == 1 ? "%lld model is up to date." : "%lld models are up to date.", Int64(current))
         let message = [count,
                 section(L10n.text("Not found on Hugging Face:"), missing),
+                section(L10n.text("Private or not on Hugging Face:"), denied),
                 section(L10n.text("Not checked:"), skipped),
                 section(L10n.text("Couldn't check. Try again later:"), failed)]
             .compactMap { $0 }.joined(separator: "\n\n")
@@ -189,7 +195,11 @@ enum PackUpdateCheck {
 
     /// "2 updates, 9 up to date, 4 not on Hugging Face, 3 not checked" for the My Models footer.
     static func summary(_ results: [UpdateResult]) -> String {
-        var counts = [0, 0, 0, 0, 0]
+        summary(results, unchecked: 0)
+    }
+
+    private static func summary(_ results: [UpdateResult], unchecked: Int) -> String {
+        var counts = [0, 0, 0, 0, 0, 0]
         for r in results {
             switch r {
             case .update: counts[0] += 1
@@ -197,26 +207,30 @@ enum PackUpdateCheck {
             case .localCopy: counts[2] += 1
             case .skipped: counts[3] += 1
             case .failed: counts[4] += 1
+            case .inaccessible: counts[5] += 1
             }
         }
-        guard counts[1] < results.count else { return L10n.text("All up to date") }
+        counts[3] += unchecked
+        guard counts[1] < results.count + unchecked else { return L10n.text("All up to date") }
         var parts: [String] = []
         if counts[0] > 0 { parts.append(L10n.format(counts[0] == 1 ? "%lld update" : "%lld updates", Int64(counts[0]))) }
         if counts[1] > 0 { parts.append(L10n.format("%lld up to date", Int64(counts[1]))) }
         if counts[2] > 0 { parts.append(L10n.format("%lld not on Hugging Face", Int64(counts[2]))) }
         if counts[3] > 0 { parts.append(L10n.format("%lld not checked", Int64(counts[3]))) }
         if counts[4] > 0 { parts.append(L10n.format("%lld failed", Int64(counts[4]))) }
+        if counts[5] > 0 { parts.append(L10n.format("%lld private or not on Hugging Face", Int64(counts[5]))) }
         return parts.joined(separator: ", ")
     }
 
     static func summary(_ checks: [String: UpdateCheck], models: [LocalModel]) -> String? {
         let results = models.compactMap { checks[$0.id]?.result }
-        return results.isEmpty ? nil : summary(results)
+        return results.isEmpty ? nil : summary(results, unchecked: models.count - results.count)
     }
 
     static func uncheckedTag(_ result: UpdateResult?) -> (label: String, help: String)? {
         switch result {
         case .skipped(let why): return (L10n.text("Not checked"), L10n.text("Not checked:") + " " + L10n.text(why))
+        case .inaccessible: return (L10n.text("Private or missing"), L10n.text("Hugging Face has no public repo with this name. It may be private, or a copy that is only on this Mac."))
         case .failed: return (L10n.text("Check failed"), L10n.text("Couldn't check for updates. Try again later."))
         default: return nil
         }
@@ -224,7 +238,8 @@ enum PackUpdateCheck {
 
     /// A listing's HTTP status and the wanted files, judged against `dir`.
     static func classify(status: Int, wanted: [(String, Int64)], inDir dir: String) -> UpdateResult {
-        if status == 401 || status == 404 { return .localCopy }
+        if status == 401 || status == 403 { return .inaccessible }
+        if status == 404 { return .localCopy }
         guard status == 200 else { return .failed }
         guard !wanted.isEmpty else { return .localCopy }
         return pending(wanted, inDir: dir).map { .update($0) } ?? .upToDate

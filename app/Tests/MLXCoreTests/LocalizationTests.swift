@@ -848,6 +848,7 @@ final class LocalizationTests: XCTestCase {
             [.localCopy],
             [.localCopy, .localCopy],
             [.skipped("no repo")],
+            [.inaccessible],
             [.failed],
         ] {
             assertResolves(PackUpdateCheck.summary(sample), "pack update summary", keys: keys)
@@ -861,7 +862,7 @@ final class LocalizationTests: XCTestCase {
             return (m, .skipped(why))
         }
         XCTAssertFalse(unchecked.contains { $0.1 == .failed })
-        for result: UpdateResult in [.upToDate, .localCopy, .skipped("managed by MTPLX"), .failed] {
+        for result: UpdateResult in [.upToDate, .localCopy, .skipped("managed by MTPLX"), .inaccessible, .failed] {
             for count in [1, 7] {
                 let models = (0..<count).map {
                     LocalModel(id: "\($0)", name: "MdL", path: "/tmp/m", sizeFormatted: "1 GB",
@@ -875,11 +876,12 @@ final class LocalizationTests: XCTestCase {
             }
         }
         assertResolves(PackUpdateCheck.noUpdatesMessage([:], models: []), "pack nothing checked", keys: keys)
-        for result: UpdateResult in [.failed, .skipped("managed by MTPLX")] {
+        for result: UpdateResult in [.failed, .skipped("managed by MTPLX"), .inaccessible] {
             guard let tag = PackUpdateCheck.uncheckedTag(result) else { XCTFail("no row tag for \(result)"); continue }
             assertResolves(tag.label, "pack row tag", keys: keys)
         }
         assertResolves(PackUpdateCheck.uncheckedTag(.failed)?.help ?? "", "pack failed tag help", keys: keys)
+        assertResolves(PackUpdateCheck.uncheckedTag(.inaccessible)?.help ?? "", "pack inaccessible tag help", keys: keys)
         for (files, replaces) in [(1, 0), (2, 1), (2, 2)] {
             let m = LocalModel(id: "org/MdL", name: "MdL", path: "/tmp/m",
                                sizeFormatted: "1 GB", modelType: "mlx", source: .mlxServe, kind: .base)

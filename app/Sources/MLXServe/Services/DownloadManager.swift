@@ -1346,6 +1346,7 @@ class DownloadManager: ObservableObject {
             switch check.result {
             case .update: return self.startUpdate(check, onFinish: onFinish)
             case .skipped(let reason): why = "Cannot resume: \(reason)."
+            case .inaccessible: why = L10n.text("Hugging Face has no public repo with this name. It may be private, or a copy that is only on this Mac.")
             case .failed: why = "Could not reach Hugging Face."
             case .upToDate, .localCopy: why = "Nothing to resume: Hugging Face has no missing files for this folder."
             }

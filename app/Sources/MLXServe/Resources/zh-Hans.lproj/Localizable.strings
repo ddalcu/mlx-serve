@@ -2951,6 +2951,10 @@
 "%lld models are up to date." = "%lld 个模型已是最新。";
 "No models were checked." = "未检查任何模型。";
 "Not found on Hugging Face:" = "在 Hugging Face 上未找到：";
+"Private or not on Hugging Face:" = "私有或不在 Hugging Face 上：";
+"Private or missing" = "私有或不存在";
+"%lld private or not on Hugging Face" = "%lld 个私有或不在 Hugging Face 上";
+"Hugging Face has no public repo with this name. It may be private, or a copy that is only on this Mac." = "Hugging Face 上没有此名称的公开仓库。它可能是私有的，或者只是这台 Mac 上的副本。";
 "Not checked" = "未检查";
 "Not checked:" = "未检查：";
 "Couldn't check. Try again later:" = "无法检查，请稍后重试：";
