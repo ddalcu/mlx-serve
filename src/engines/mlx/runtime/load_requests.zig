@@ -92,7 +92,8 @@ fn makeRoomInCap(sch: *Scheduler, entry: *LoadedModel) bool {
         reg.mutex.lockUncancelable(sch.io);
         const reserved = reg.reserved_bytes;
         reg.mutex.unlock(sch.io);
-        const missing = (system.memoryNow().active +| reserved) -| reg.max_resident_mem;
+        const sushi = reg.residentUsage(sch.io).sushi.active;
+        const missing = (system.memoryNow().active +| sushi +| reserved) -| reg.max_resident_mem;
         if (cache_budget.yieldForLoad(sch, missing) >= missing) return true;
         reg.refreshKeepResident();
         publishHotCacheResidency(sch);
