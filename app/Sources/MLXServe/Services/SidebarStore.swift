@@ -21,7 +21,7 @@ final class SidebarStore {
         .init(key: "position", name: "position", kind: .integer),
     ]
 
-    private static let groupColumns = ["id", "name", "parent_id", "position", "collapsed"]
+    private static let groupColumns = ["id", "name", "parent_id", "position", "collapsed", "root_path"]
 
     let database: SQLiteDatabase
 
@@ -47,7 +47,8 @@ final class SidebarStore {
                     return
                 }
                 let group = SidebarGroups.Group(id: id, name: name, parentId: row.text(2).flatMap(UUID.init(uuidString:)),
-                                                position: row.integer(3), collapsed: row.integer(4) != 0)
+                                                position: row.integer(3), collapsed: row.integer(4) != 0,
+                                                root: row.text(5))
                 savedGroups[id] = Self.values(of: group)
                 groups.append(group)
             }
@@ -70,7 +71,7 @@ final class SidebarStore {
 
     private static func values(of group: SidebarGroups.Group) -> [SQLiteDatabase.Value] {
         [.text(group.id.uuidString), .text(group.name), group.parentId.map { .text($0.uuidString) } ?? .null,
-         .integer(group.position), .integer(group.collapsed ? 1 : 0)]
+         .integer(group.position), .integer(group.collapsed ? 1 : 0), group.root.map { .text($0) } ?? .null]
     }
 
     // MARK: - Terminals

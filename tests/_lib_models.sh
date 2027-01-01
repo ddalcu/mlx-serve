@@ -39,14 +39,52 @@ find_model() {
     return 1
 }
 
-# On-disk size in whole GB, rounded up, following symlinked shards.
+# Budget logical bytes. du counts allocated blocks, which can be zero for a
+# sparse file or a mounted share. Follow shard links, but never count a loop.
 model_gb() {
-    local kb ngram
-    kb=$(du -skL "$1" 2>/dev/null | cut -f1)
-    # qwen4_exp's n-gram table is mmapped and read by row, never wired: it is not GPU weight.
-    ngram=$(du -skL "$1/ngram_table.bin" 2>/dev/null | cut -f1)
-    kb=$(( ${kb:-0} - ${ngram:-0} ))
-    echo $(( (${kb:-0} + 1048575) / 1048576 ))
+    [[ -n "$1" ]] || return 1
+    python3 - "$1" "${2:-}" <<'PY'
+import stat, sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+check_weights = sys.argv[2] == "--require-weights"
+has_weights = False
+
+def model_file(path):
+    if path.suffix.lower() != ".gguf":
+        return path == root or path.suffix.lower() in (".safetensors", ".npz", ".bin", ".stq")
+    # Mirror ggufGroup and isGgufSidecarBasename. Sidecars still count towards the budget.
+    name = path.name.lower()
+    return not (name.startswith(("mmproj", "imatrix", "mtp-", "dspark-")) or
+                "tokenizer" in name or name.endswith("-vision.gguf") or
+                any(mark in name for mark in ("-mtp-", "-mtp.", "-dspark-", "-dspark.")))
+
+def size(path, parents):
+    global has_weights
+    st = path.stat()
+    if stat.S_ISREG(st.st_mode):
+        if check_weights and model_file(path):
+            if not st.st_size:
+                sys.exit("empty model weights")
+            has_weights = True
+        return st.st_size
+    if not stat.S_ISDIR(st.st_mode):
+        raise ValueError("unexpected file type")
+    directory = path.resolve(strict=True)
+    if directory in parents:
+        raise ValueError("directory cycle")
+    # qwen4_exp's n-gram table is read by row and never wired.
+    return sum(size(p, parents | {directory}) for p in path.iterdir() if p != root / "ngram_table.bin")
+
+try:
+    total = size(root, set())
+    if check_weights and not has_weights:
+        sys.exit(1)
+    print((total + 2**30 - 1) // 2**30)
+except (OSError, ValueError, RuntimeError):
+    sys.exit("cannot determine model size")
+PY
 }
 
 # What a load can count on right now, read as the server's preflight reads it
@@ -93,15 +131,25 @@ max_model_gb() {
 }
 
 model_fits() {
-    [[ "$(model_gb "$1")" -le "$(max_model_gb)" ]]
+    local gb file
+    [[ -n "$1" ]] || return 1
+    # An unfinished or empty copy must not hide a usable one on another root.
+    for file in "$1"/.pull-incomplete "$1"/*.partial "$1"/*/*.partial; do
+        [[ ! -e "$file" && ! -L "$file" ]] || return 1
+    done
+    gb=$(model_gb "$1" --require-weights) || return 1
+    [[ "$gb" -gt 0 && "$gb" -le "$(max_model_gb)" ]]
 }
 
 # Like find_model, but a candidate past the budget is passed over for the next
 # one. A test with a big prompt raises MODEL_HEADROOM_GB for its KV.
 find_fitting_model() {
-    local rel m
+    local rel root m
     for rel in "$@"; do
-        m=$(find_model "$rel") && model_fits "$m" && { echo "$m"; return 0; }
+        while IFS= read -r root; do
+            m="$root/$rel"
+            [[ -e "$m" ]] && model_fits "$m" && { echo "$m"; return 0; }
+        done < <(model_roots)
     done
     return 1
 }

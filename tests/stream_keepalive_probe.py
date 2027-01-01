@@ -90,7 +90,34 @@ while True:
     raw += chunk
 sock.close()
 elapsed = time.time() - t0
-text = raw.decode("utf-8", "replace")
+head, sep, text = raw.decode("utf-8", "replace").partition("\r\n\r\n")
+if not sep or not re.match(r"^HTTP/1\.[01] 200\b", head):
+    sys.exit("FAIL: missing or unsuccessful HTTP response")
+
+# Only a completed stream can be too fast to measure. A quick error or a
+# closed socket before the protocol's terminal event must fail the probe.
+events = []
+complete = False
+for line in text.splitlines():
+    if not line.startswith("data:"):
+        continue
+    data = line[5:].strip()
+    if data == "[DONE]":
+        if SURFACE == "chat":
+            complete = True
+        continue
+    try:
+        ev = json.loads(data)
+    except json.JSONDecodeError:
+        sys.exit("FAIL: malformed SSE data")
+    if not isinstance(ev, dict) or ev.get("error") or ev.get("type") in ("error", "response.failed", "response.incomplete"):
+        sys.exit("FAIL: streaming error")
+    events.append(ev)
+    if ((SURFACE == "messages" and ev.get("type") == "message_stop") or
+            (SURFACE == "responses" and ev.get("type") == "response.completed")):
+        complete = True
+if not complete:
+    sys.exit("FAIL: stream ended without a completion event")
 
 beats = text.count(": keepalive") + text.count("event: ping")
 print(f"elapsed={elapsed:.1f}s bytes={len(raw)} max_gap={max_gap:.1f}s "
@@ -123,26 +150,14 @@ if SURFACE == "chat":
     if frags:
         args = json.loads(f'"{"".join(frags)}"')
 elif SURFACE == "messages":
-    for line in text.splitlines():
-        if not line.startswith("data: "):
-            continue
-        try:
-            ev = json.loads(line[6:])
-        except json.JSONDecodeError:
-            continue
+    for ev in events:
         blk = ev.get("content_block") or {}
         if blk.get("type") == "tool_use":
             name = blk.get("name")
         if ev.get("delta", {}).get("type") == "input_json_delta":
             args = (args or "") + ev["delta"].get("partial_json", "")
 else:  # responses
-    for line in text.splitlines():
-        if not line.startswith("data: "):
-            continue
-        try:
-            ev = json.loads(line[6:])
-        except json.JSONDecodeError:
-            continue
+    for ev in events:
         item = ev.get("item") or {}
         if item.get("type") == "function_call":
             name = item.get("name")

@@ -45,7 +45,7 @@ changelog_top_version() {
 # "Extract version" step in .github/workflows/release.yml verbatim.
 computed_release_version() {
   local prefix last_n
-  prefix="$(date -u +%y.%-m)"
+  prefix="$(TZ=America/New_York date +%y.%-m)"
   last_n="$(gh release list --limit 100 --json tagName \
     --jq "[.[] | .tagName | select(test(\"^v${prefix}\\\\.[0-9]+$\")) | sub(\"^v${prefix}\\\\.\"; \"\") | tonumber] | max // 0")"
   echo "${prefix}.$((last_n + 1))"

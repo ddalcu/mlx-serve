@@ -1,0 +1,92 @@
+--- a/src/group_sched.zig
++++ b/src/group_sched.zig
+@@ -1264,6 +1264,8 @@
+                 m.reset();
+             }
+             m.parkSeat(r);
++            // The next turn reserves its own end. Release unused rows when parking.
++            if (reusable and H.prefix.trimSeat(m, seat_idx) > 0) need_trim = true;
+             const had_logits = r.logits_fixed[0] != null or r.logits_fixed[1] != null;
+             if (had_logits) {
+                 r.freeLogits();
+--- a/src/arch/prefix_controller.zig
++++ b/src/arch/prefix_controller.zig
+@@ -1736,14 +1736,16 @@
+             Ctrl.seatRequest(hc, m, r, kv, prompt, has_tools, media_limits, request_id);
+         }
+
+-        fn trimSeat(m: State, i: usize) u64 {
++        pub fn trimSeat(m: State, i: usize) u64 {
+             const seat = &m.seats[i];
++            if (seat.holder != null or seat.req.pos == 0) return 0;
++            const lent = m.lend(&seat.req);
++            defer lent.end();
++            if (!m.storesExceed(seat.req.pos)) return 0;
+             const before = seatBytesMut(m, i);
+             {
+                 const latch = Bridge.Latch.begin();
+                 defer latch.drop();
+-                const lent = m.lend(&seat.req);
+-                defer lent.end();
+                 const cap = mlx.engine.uncapped();
+                 defer mlx.engine.capped(cap);
+                 m.reserveFor(seat.req.pos) catch |e| log.warn(prefix_log_tag ++ " a parked seat keeps its reserve: {s}\n", .{@errorName(e)});
+--- a/src/hy4flash/hy4_prefix.zig
++++ b/src/hy4flash/hy4_prefix.zig
+@@ -111,6 +111,7 @@
+ pub const checkLent = P.checkLent;
+ pub const parkedBytes = P.parkedBytes;
+ pub const seatRequest = P.seatRequest;
++pub const trimSeat = P.trimSeat;
+ pub const releaseSeats = P.releaseSeats;
+ pub const releaseSeatsWithFlush = P.releaseSeatsWithFlush;
+ pub const flushSeats = P.flushSeats;
+--- a/src/hy4flash/hy4_model.zig
++++ b/src/hy4flash/hy4_model.zig
+@@ -315,6 +315,10 @@
+         return self.pos;
+     }
+
++    pub fn needsReserve(self: *const Request, end: usize) bool {
++        return end > self.reach;
++    }
++
+     pub fn countHeld(self: *const Request, gpa: std.mem.Allocator, seen: *std.AutoHashMapUnmanaged(usize, void), bytes: *u64, layers: usize) !void {
+         const helper = struct {
+             fn take(g: std.mem.Allocator, s: *std.AutoHashMapUnmanaged(usize, void), total: *u64, a: Arr) !void {
+@@ -2004,7 +2008,11 @@
+
+     pub fn reserveFor(self: *Model, reach: usize) !void {
+         const req_ = self.req();
+-        try hy4_kv.reserveStoresAndBlocks(self.kvEnv(), req_.kvMut(), reach);
++        // The ledger covers the full reply. Materialize the prompt and one more block,
++        // growing between forwards before the next decode or verification enters its arena.
++        const prompt = req_.pending_turn.asked;
++        const target = if (prompt == 0) reach else @min(reach, @max(prompt, req_.pos) +| 1024);
++        try hy4_kv.reserveStoresAndBlocks(self.kvEnv(), req_.kvMut(), target);
+         if (self.bound != null and !self.isParkedSeat(req_) and (self.plans != null or self.logits_fixed[0] != null)) {
+             try self.makeRequestLogits(req_);
+         }
+--- a/src/hy4flash/hy4_plan.zig
++++ b/src/hy4flash/hy4_plan.zig
+@@ -737,6 +737,7 @@
+ }
+
+ const ExecSpec = struct {
++    pub const reserve_joined_requests = true;
+     pub const Model = hy4_model.Model;
+     pub const Request = hy4_model.Request;
+     pub const Plans = @import("hy4_plan.zig").Plans;
+--- a/src/hy4flash/hy4_drafter.zig
++++ b/src/hy4flash/hy4_drafter.zig
+@@ -193,6 +193,10 @@
+
+     pub fn verifyRowsCap(m: *const hy4_model.Model) usize {
+         return @max(@as(usize, @intCast(hy4_forward.verify_rows_max)), @as(usize, m.verify_rows_cap));
++    }
++
++    pub fn ensureVerifyReserve(m: *hy4_model.Model, r: *hy4_model.Request, ctx: *trunk_mod.ForwardCtx, rows: usize) !void {
++        if (r.needsReserve(r.pos + rows)) try m.reserveFor(@max(ctx.cache.end_tokens, r.pos + rows));
+     }
+
+     pub fn copyArm(xfm: *Trunk, exact: bool) ?drafter_round.CopyArm {

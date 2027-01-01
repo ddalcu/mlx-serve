@@ -304,6 +304,22 @@ final class VoiceModeControllerTests: XCTestCase {
 
     // MARK: Chat-window voice (its own instance: no wake word, the tray yields the mic)
 
+    func testChatWithMissingNemotronStartsOnlyWhenTheModelHearsAudioDirectly() async {
+        for hears in [false, true] {
+            let rec = FakeRecognizer()
+            let c = VoiceModeController(recognizer: rec, synthesizer: FakeSynth(), voices: Self.testVoices,
+                                        loadingCue: FakeCue(), chime: FakeWakeChime(), chatMode: true)
+            c.modelSpeaks = { hears }
+            let ready = VoicePreflight.asrReady(wantsWords: rec.wantsWords?() ?? true, onDisk: false)
+            rec.preflightSnapshot = .init(micAuthorized: true, asrReady: ready, engine: .nemotron)
+            let began = await c.begin()
+            XCTAssertEqual(began, hears)
+            XCTAssertEqual(c.setupIssue, hears ? nil : .nemotronMissing)
+            XCTAssertEqual(rec.startCount, hears ? 1 : 0)
+            c.end()
+        }
+    }
+
     func testChatVoiceNeedsNoWakeWord() async {
         let rec = FakeRecognizer(); let runner = FakeRunner()
         let c = VoiceModeController(recognizer: rec, synthesizer: FakeSynth(), voices: Self.testVoices,
@@ -1011,6 +1027,131 @@ final class VoiceModeControllerTests: XCTestCase {
     }
 
     // MARK: Tool approval routing
+
+    func testVoiceAgentAsksEveryTimeAfterAllowAll() async throws {
+        let (c, rec, _, runner, _) = makeRunnable()
+        defer { c.end() }
+        let call = APIClient.ToolCall(id: "1", name: "readFile", arguments: [:], rawArguments: "{}")
+        c.autoApproveTools = false
+        var prompts = 0
+        let cards = c.$pendingApproval.compactMap { $0 }.sink { _ in
+            prompts += 1
+            Task { @MainActor in
+                if c.autoApproveTools { c.resolve(.deny) }
+                else { c.resolve(.allow, allowAll: true) }
+            }
+        }
+        defer { cards.cancel() }
+        let first = await c.approvalDecision(for: call)
+        XCTAssertTrue(first)
+        XCTAssertTrue(c.autoApproveTools)
+
+        let agent = Agent(name: "Reviewer", systemPrompt: "", capabilities: .init(tools: true),
+                          autoApproveTools: false)
+        c.resolveTurn = { AgentResolution.resolve(agent: agent, defaults: .init(autoApprove: true)) }
+        await beginAndSubmit(c, rec)
+        let config = try XCTUnwrap(runner.calls.last?.config)
+        XCTAssertTrue(config.agentMode)
+        XCTAssertFalse(config.autoApprove)
+        let approve = try XCTUnwrap(runner.lastApproval)
+        let allowed = await approve(call)
+        XCTAssertEqual(prompts, 2)
+        XCTAssertFalse(allowed)
+        XCTAssertNil(c.pendingApproval)
+        XCTAssertTrue(c.autoApproveTools)
+    }
+
+    func testHandsFreeApprovalExpiresWhenVoiceEnds() async throws {
+        // Exercise both the inherited tray default and an agent that opts in
+        // when the tray itself would ask.
+        for inherited in [true, false] {
+            let (c, rec, _, runner, _) = makeRunnable()
+            defer { c.end() }
+            c.autoApproveTools = inherited
+            let agent = Agent(name: "Assistant", systemPrompt: "", capabilities: .init(tools: true),
+                              autoApproveTools: inherited ? nil : true)
+            c.resolveTurn = { AgentResolution.resolve(agent: agent, defaults: .init(autoApprove: inherited)) }
+            let cards = c.$pendingApproval.compactMap { $0 }.sink { req in
+                XCTFail("Hands-free approval unexpectedly prompted")
+                Task { @MainActor in c.resolve(.deny, requestID: req.id) }
+            }
+            defer { cards.cancel() }
+            await beginAndSubmit(c, rec)
+            let config = try XCTUnwrap(runner.calls.last?.config)
+            XCTAssertTrue(config.agentMode)
+            XCTAssertFalse(config.autoApprove, "The engine would bypass the voice turn guard")
+            let approve = try XCTUnwrap(runner.lastApproval)
+            let call = Self.toolCall("readFile")
+            let active = await approve(call)
+            XCTAssertTrue(active)
+            c.end()
+            let ended = await approve(call)
+            XCTAssertFalse(ended)
+            await beginAndSubmit(c, rec)
+            let stale = await approve(call)
+            XCTAssertFalse(stale)
+        }
+    }
+
+    func testVoiceApprovalExpiresOnRestartEvenInSameChat() async throws {
+        let (c, rec, _, runner, _) = makeRunnable()
+        defer { c.end() }
+        c.agentMode = true
+        c.autoApproveTools = false
+        await beginAndSubmit(c, rec)
+        let old = try XCTUnwrap(runner.lastApproval)
+        c.end()
+        await beginAndSubmit(c, rec)
+        let current = try XCTUnwrap(runner.lastApproval)
+        c.autoApproveTools = true
+        let stale = await old(Self.toolCall("readFile"))
+        XCTAssertFalse(stale)
+        c.bargeIn()
+        let interrupted = await current(Self.toolCall("readFile"))
+        XCTAssertFalse(interrupted)
+        XCTAssertNil(c.pendingApproval)
+    }
+
+    func testVoiceEndBeforeApprovalResumesDeniesCall() async throws {
+        let (c, rec, _, runner, _) = makeRunnable()
+        c.agentMode = true
+        c.autoApproveTools = false
+        await beginAndSubmit(c, rec)
+        let approve = try XCTUnwrap(runner.lastApproval)
+        let cards = c.$pendingApproval.compactMap { $0 }.sink { req in
+            Task { @MainActor in
+                c.resolve(.allow, requestID: req.id)
+                c.end()
+            }
+        }
+        defer { cards.cancel() }
+        let allowed = await approve(Self.toolCall("readFile"))
+        XCTAssertFalse(allowed)
+        XCTAssertFalse(c.isActive)
+    }
+
+    func testVoiceStaleCardCannotApproveAnotherCall() async {
+        let (c, _, _, _, _) = makeRunnable()
+        defer { c.end() }
+        c.autoApproveTools = false
+        var previous: UUID?
+        let cards = c.$pendingApproval.compactMap { $0 }.sink { req in
+            Task { @MainActor in
+                if let previous {
+                    c.resolve(.allow, allowAll: true, requestID: previous)
+                    XCTAssertEqual(c.pendingApproval?.id, req.id)
+                }
+                previous = req.id
+                c.resolve(.deny, requestID: req.id)
+            }
+        }
+        defer { cards.cancel() }
+        for name in ["readFile", "writeFile"] {
+            let allowed = await c.approvalDecision(for: Self.toolCall(name))
+            XCTAssertFalse(allowed)
+        }
+        XCTAssertFalse(c.autoApproveTools)
+    }
 
     func testAutoApproveReturnsTrueWithoutPrompting() async {
         let (c, _, _, _, _) = makeRunnable()

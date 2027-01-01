@@ -206,13 +206,19 @@ enum WorkspacePicker {
     /// practice — `AppActivation` just makes it explicit).
     @MainActor
     static func pickDirectory() -> String? {
+        pickFolder(prompt: L10n.text("Select Working Directory"))?.path
+    }
+
+    @MainActor
+    static func pickFolder(prompt: String, message: String? = nil, directory: String? = nil) -> URL? {
         let panel = OpenPanel.make()
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
         panel.allowsMultipleSelection = false
         panel.canCreateDirectories = true
-        panel.prompt = "Select Working Directory"
-        guard AppActivation.runModal(panel) == .OK, let url = panel.url else { return nil }
-        return url.path
+        panel.prompt = prompt
+        panel.message = message
+        if let directory { panel.directoryURL = URL(fileURLWithPath: directory) }
+        return AppActivation.runModal(panel) == .OK ? panel.url : nil
     }
 }

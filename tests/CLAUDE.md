@@ -35,7 +35,7 @@ plus the rules for running them. What a script checks, what it needs and how to 
 | `zig build test -Dtest-filter="format corpus"` | Format corpus: captured outputs per family + no-tag-leak / valid-JSON-args invariants. |
 | `zig build preview-test` | JPEG / latent->RGB preview tests, no MLX (Linux too). |
 | `bash app/test.sh` | Swift unit tests. `cd app-web && npm ci && npm test` the console. |
-| `node --test tests/*.test.mjs`, `node tests/website_*_logic.mjs` | film skill, llmprobe smoke planner, website logic. |
+| `node --test tests/*.test.mjs` | film skill and llmprobe smoke planner. |
 | `bash tests/test_lib_server.sh`, `bash tests/test_lib_models.sh` | The harness libs. |
 
 ## Script index
@@ -66,9 +66,10 @@ Marks: **H** no model needed; **E** env-gated on a pack (SKIP without); **R** ne
 - `test_model_queue_ws.py` **R** unconditional unload with an idle Responses socket and competing HTTP admission on a private capped text model
 - `test_index_page.sh` **H** console at GET / · `test_route_404_no_load.sh` unknown path loads nothing · `test_model_fallback_log.sh` unknown model id logged + counted · `test_unregistered_model_400.sh` a media 400 after a fallback names the unregistered id
 - `test_request_log_privacy.sh` request text stays out of the default-level log (stderr and `--log-file`)
+- `test_streamed_log_timing.sh` a streamed reply's done line carries `(Nms)` on chat, messages and completions (`--log-file`)
 - `test_headless_spec_flags.sh` **H** headless honours spec flags, 404 before resolution
 - `test_providers.sh` **H** upstream providers via stubs · `test_launch_cmd.sh` `mlx-serve launch <agent>`
-- `test_launch_script.sh` **H** GET /launch · `test_website_agent_install.sh` **H** website/agent.sh
+- `test_launch_script.sh` **H** GET /launch
 - `test_run_quiet.sh` **H** REPL greeting has no discovery noise · `test_partial_download.sh` **H** interrupted pull resumes
 - `test_hf_endpoint.sh` **H** `pull` through `HF_ENDPOINT` (a stub hub): files land, the token rides to it, a non-URL is ignored
 - `test_pull_registers_org_id.sh` **H** `/api/pull org/name` id · `test_lan_share.sh`, `test_lan_peer_key.sh` two servers over LAN · `test_default_bind.sh` **H** loopback only unless `--host`/`--lan-share`
@@ -139,6 +140,7 @@ Marks: **H** no model needed; **E** env-gated on a pack (SKIP without); **R** ne
 - `test_tokenize_cache.sh`, `test_tokenize_ms_present.sh` tokenize cache · `diff_restore_dump.py` diff restore dumps
 
 **Engines and runtime**
+- `test_sushi_memory.sh` Hy4 STQ parked KV, prefix reuse, concurrency and memory reporting
 - `test_llama_gguf.sh` **E**, `test_llama_concurrent.sh` **E**, `test_llama_multi_session.sh`, `test_llama_persistent_session.sh` llama.cpp · `test_llama_q2_0.sh` **E** a Q2_0 GGUF answers correctly
 - `test_mlx_gguf.sh` MLX GGUF
 - `test_ane_prefill.sh`, `test_ane_engine.sh` Neural Engine · `test_mlx_staged_nax.sh` **H** NAX-enabled mlx stage
@@ -187,7 +189,7 @@ Marks: **H** no model needed; **E** env-gated on a pack (SKIP without); **R** ne
 - `test_ci_changes.sh` which CI jobs a PR runs (`scripts/ci-changes.sh`), and that every repo file a Swift test reads keeps the Swift job on
 - `test_dev_version.sh` a source build stamps the newest release tag behind HEAD (`scripts/dev-version.sh`)
 - `test_api_key_file.sh` **H** `--api-key-file` boots authenticated, refuses bad files and conflicts, key never logged
-- `test_model_card_frontmatter.sh` converter model cards · `test_website_pages.sh` · `website_benchmarks_logic.mjs`, `website_tier_list_logic.mjs`
+- `test_model_card_frontmatter.sh` converter model cards
 
 **Benchmarks and diagnostics** (measurements, not pass/fail; method in the `/bench` skill)
 - `bench.sh` THE bench · `bench_versions.sh` (+ `bench_csv.py`, `plot_version_ab.py`) two builds · `bench_chart.py` PR charts

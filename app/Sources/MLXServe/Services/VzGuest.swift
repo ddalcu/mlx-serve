@@ -515,10 +515,17 @@ final class VzGuest {
     /// Build a `VZMultipleDirectoryShare` from a slug→host-path map (the shared
     /// dictionary keys are the guest subdirectory names). Empty map = an empty
     /// share, which is valid and mounts as an empty `/projects`.
-    static func multiDirectoryShare(_ shares: [String: String]) -> VZMultipleDirectoryShare {
+    static func multiDirectoryShare(_ shares: [String: String],
+                                    keeping existing: [String: VZSharedDirectory] = [:]) -> VZMultipleDirectoryShare {
         var dict: [String: VZSharedDirectory] = [:]
         for (slug, host) in shares {
-            dict[slug] = VZSharedDirectory(url: URL(fileURLWithPath: host), readOnly: false)
+            // Replacing an unchanged directory can invalidate live virtiofs handles in earlier projects.
+            let url = URL(fileURLWithPath: host)
+            if let directory = existing[slug], directory.url == url {
+                dict[slug] = directory
+            } else {
+                dict[slug] = VZSharedDirectory(url: url, readOnly: false)
+            }
         }
         return VZMultipleDirectoryShare(directories: dict)
     }
@@ -528,7 +535,7 @@ final class VzGuest {
     /// `/projects` mount reflects the new set of subdirectories WITHOUT a reboot.
     /// Pass the FULL desired set each call (additive by replacement). Returns
     /// false when there is no live VM or the `projects` device is missing (a
-    /// legacy guest that predates it) — the caller then falls back to a remount.
+    /// legacy guest that predates it).
     @discardableResult
     func setProjectShares(_ shares: [String: String]) -> Bool {
         guard let vm else { return false }
@@ -536,7 +543,8 @@ final class VzGuest {
             guard let dev = vm.directorySharingDevices.first(where: {
                 ($0 as? VZVirtioFileSystemDevice)?.tag == Self.projectsTag
             }) as? VZVirtioFileSystemDevice else { return false }
-            dev.share = Self.multiDirectoryShare(shares)
+            let existing = (dev.share as? VZMultipleDirectoryShare)?.directories ?? [:]
+            dev.share = Self.multiDirectoryShare(shares, keeping: existing)
             return true
         }
     }

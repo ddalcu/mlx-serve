@@ -60,7 +60,7 @@ Applies to performance PRs and to changes touching a kernel, a quant path, a mod
 
 - A performance PR (`perf:` title, performance label, or speed or memory purpose) shows a chart or graph image, or a complete data table.
 - A complete table has main vs branch for every claimed cell, metric and unit, delta, hardware (chip and RAM), model or pack, flags, and method (runs per cell, how read). Loose prose numbers or a branch-only column do not count.
-- A UI PR (app/ views, src/html/, or user-visible website/) must include BEFORE and AFTER screenshots. No relaxation.
+- A UI PR (app/ views or src/html/) must include BEFORE and AFTER screenshots. No relaxation.
 - Missing evidence blocks approval even when the code is clean; state it as a blocking item.
 - Maintainer-authored PRs are exempt from the evidence and simplicity-decline rules, not from bug review.
 
