@@ -149,7 +149,7 @@ extension MediaBundle {
                 MediaComponent(
                     repo: repo,
                     selection: FileSelection(recursive: true),
-                    readyMarkers: ["config.json", "speech_tokenizer"]
+                    readyMarkers: ["config.json", "model.safetensors", "speech_tokenizer/model.safetensors"]
                 ),
             ],
             sizeEstimateGB: sizeGB
@@ -790,7 +790,24 @@ extension ImageModelPreset {
     }
 }
 
+extension MediaBundle {
+    /// The first root where every component of this bundle is complete.
+    nonisolated func readyModelDir(roots: [String]) -> String? {
+        guard let primary = components.first else { return nil }
+        for root in roots where components.allSatisfy({ DownloadManager.componentReady($0, modelsRoot: root) }) {
+            if let dir = DownloadManager.existingModelDir(rootDir: root, repoId: primary.repo) { return dir }
+        }
+        return nil
+    }
+}
+
 extension AudioModelPreset {
+    /// The usable folder for this preset: its complete copy when one exists,
+    /// else the server's repo resolution.
+    nonisolated func modelDir(roots: [String]) -> String? {
+        bundle.readyModelDir(roots: roots) ?? ServerManager.resolveModelDir(repo: repo, roots: roots)
+    }
+
     var bundle: MediaBundle {
         switch backend {
         case .phonon:

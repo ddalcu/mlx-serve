@@ -580,4 +580,56 @@ final class MediaErrorNoticeTests: XCTestCase {
         XCTAssertTrue(localNotice.canUnloadAndRetry)
         XCTAssertEqual(localNotice.otherModelIds, ["chat-a"])
     }
+
+    /// A config-only copy of a speech pack in the first root shadows only the
+    /// repo resolver: the complete copy in a later root is what the voice check
+    /// and the load request must both use.
+    @MainActor
+    func testSpeechLoadRequestUsesTheCompleteRootNotTheConfigOnlyShadow() async throws {
+        let fm = FileManager.default
+        let base = fm.temporaryDirectory.appendingPathComponent("speech-roots-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: base) }
+        let shadowRoot = base.appendingPathComponent("shadow")
+        let fullRoot = base.appendingPathComponent("full")
+        let preset = AudioModelPreset.qwen3TTS06B8bit
+        let shadowDir = shadowRoot.appendingPathComponent(preset.repo)
+        let fullDir = fullRoot.appendingPathComponent(preset.repo)
+        try fm.createDirectory(at: shadowDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: fullDir.appendingPathComponent("speech_tokenizer"),
+                               withIntermediateDirectories: true)
+        let config = Data(#"{"model_type":"qwen3_tts","tts_model_type":"custom_voice"}"#.utf8)
+        let fullConfig = Data(#"{"model_type":"qwen3_tts"}"#.utf8)
+        try config.write(to: shadowDir.appendingPathComponent("config.json"))
+        try fullConfig.write(to: fullDir.appendingPathComponent("config.json"))
+        try Data("weights".utf8).write(to: fullDir.appendingPathComponent("model.safetensors"))
+        try Data("weights".utf8).write(to: fullDir.appendingPathComponent("speech_tokenizer/model.safetensors"))
+
+        let roots = [shadowRoot.path, fullRoot.path]
+        XCTAssertEqual(ServerManager.resolveModelDir(repo: preset.repo, roots: roots), shadowDir.path)
+        XCTAssertEqual(VideoGenView.resolveSpeechPreset(roots: roots), preset)
+        let request = AudioGenRequest(model: preset, text: "hello")
+        let modelDir = AudioGenService.modelDir(for: request, roots: roots)
+        XCTAssertEqual(modelDir, fullDir.path)
+
+        let lock = NSLock()
+        var loadBodies: [[String: Any]] = []
+        let stub = try StubHTTPServer { req in
+            switch req.path {
+            case "/v1/load-model":
+                lock.withLock { if let body = req.jsonBody { loadBodies.append(body) } }
+                return .json(["model": ["id": fullDir.path, "loaded": true,
+                                          "meta": ["architecture": "qwen3_tts"]]])
+            case "/v1/models":
+                return .json(["data": []])
+            default:
+                return .json([:])
+            }
+        }
+        defer { stub.stop() }
+        let server = ServerManager(resolveModelDir: { _ in shadowDir.path })
+        server.status = .running
+        server.port = stub.port
+        _ = try await server.prepareGenModel(lanModelId: nil, repo: preset.repo, modelDir: modelDir)
+        XCTAssertEqual(loadBodies.first?["model"] as? String, fullDir.path)
+    }
 }

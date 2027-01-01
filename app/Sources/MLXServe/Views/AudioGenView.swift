@@ -130,6 +130,13 @@ enum VoiceGenInputs {
                         bundleReady: Bool, serverModels: [ModelInfo]) -> Bool {
         lanModel != nil || bundleReady || ServerManager.hasLocalModel(model.id, in: serverModels)
     }
+
+    /// The folder the Phonon picker lists: the complete copy generation prepares
+    /// the voice in, not the first root that merely holds the repo.
+    static func phononVoiceDir(model: AudioModelPreset,
+                               roots: [String] = ModelRoots.readRoots()) -> String? {
+        model.backend == .phonon ? model.modelDir(roots: roots) : nil
+    }
 }
 
 /// Voice tab — neural TTS with zero-shot voice cloning, run natively by the
@@ -234,7 +241,7 @@ struct VoiceGenView: View {
         .task(id: model.repo) {
             phononGroups = []
             phononError = nil
-            guard let path = ServerManager.resolveModelDir(repo: model.repo) else { return }
+            guard let path = VoiceGenInputs.phononVoiceDir(model: model) else { return }
             do {
                 let groups = try await PhononVoiceCatalog.groups(in: URL(fileURLWithPath: path))
                 if !Task.isCancelled { phononGroups = groups }

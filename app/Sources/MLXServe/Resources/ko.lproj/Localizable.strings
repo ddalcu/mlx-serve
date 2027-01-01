@@ -1813,7 +1813,7 @@
 "Best all-rounder for everyday chat, writing, and quick questions." = "일상 채팅, 글쓰기, 간단한 질문에 가장 좋은 만능 모델.";
 "Follow @ddalcu on X" = "X에서 @ddalcu 팔로우";
 "Show Window" = "윈도우 보기";
-"Download a voice first — open the Audio window and grab Qwen3-TTS, then come back." = "먼저 음성을 다운로드하세요 — 오디오 윈도우를 열고 Qwen3-TTS를 받은 후 다시 돌아오세요.";
+"Download a speech model in Models > Media, then come back." = "모델 > 미디어에서 음성 모델을 다운로드한 후 다시 돌아오세요.";
 "Recreate speech" = "음성 재현";
 "Wake phrase" = "호출 문구";
 "Same seed + same settings reproduces the clip. Paste one to rerun someone else's." = "같은 시드 + 같은 설정으로 클립을 재현합니다. 다른 사람의 시드를 붙여넣어 다시 실행할 수 있습니다.";

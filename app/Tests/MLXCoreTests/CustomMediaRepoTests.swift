@@ -115,6 +115,17 @@ final class CustomMediaRepoTests: XCTestCase {
         }
     }
 
+    func testQwenTtsSplitWeightsPassDiscoverWithAnIndexedShard() {
+        let markers = AudioModelPreset.qwen3TTS06B8bit.bundle.components[0].readyMarkers
+        let files: [HFSearchService.TreeFileEntry] = [
+            "config.json", "model.safetensors.index.json", "model-00001-of-00002.safetensors",
+            "speech_tokenizer/model.safetensors",
+        ].map { .init(path: $0, size: 9) }
+        XCTAssertTrue(HFSearchService.mediaStructureSatisfied(markers: markers, files: files))
+        XCTAssertFalse(HFSearchService.mediaStructureSatisfied(
+            markers: markers, files: files.filter { !$0.path.hasPrefix("model-") }))
+    }
+
     func testStructureCheckIsTheFamilyBundlesOwnMarkers() {
         let markers = CustomMediaModels.bundle(
             arch: "minimax_h3", repoId: "antocorr/x")!.components[0].readyMarkers

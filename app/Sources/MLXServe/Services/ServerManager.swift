@@ -870,12 +870,13 @@ class ServerManager: ObservableObject {
     /// A local preset repo resolves to its downloaded dir and hot-loads.
     /// Returns the id for the request body plus the id to unload afterward
     /// (nil for LAN models).
-    func prepareGenModel(lanModelId: String?, repo: String) async throws -> (port: UInt16, modelId: String, unloadId: String?) {
+    func prepareGenModel(lanModelId: String?, repo: String,
+                         modelDir: String? = nil) async throws -> (port: UInt16, modelId: String, unloadId: String?) {
         if let lan = lanModelId {
             let port = try await ensureRunning(forGenModelDir: "")
             return (port, lan, nil)
         }
-        if let dir = resolveModelDir(repo) {
+        if let dir = modelDir ?? resolveModelDir(repo) {
             let port = try await ensureRunning(forGenModelDir: dir)
             let info = try await loadModel(id: dir)  // registry id = dir basename
             return (port, info.name, info.name)

@@ -132,6 +132,11 @@ struct VideoGenView: View {
     @State private var refsDroppedOnHydrate: Bool = false
     /// See `resolveSpeechPreset`.
     @State private var speechPreset: AudioModelPreset? = nil
+    /// The Voice pane's voice picks.
+    @AppStorage("audioGenKokoroVoice") private var kokoroVoice = "af_heart"
+    @AppStorage("audioGenPhononVoice") private var phononVoice = ""
+    /// The Phonon voices `speechPreset` offers, and how their fetch went.
+    @State private var phononVoices: PhononVoices = .loading
 
     var body: some View {
         // No window-sized floor — see ImageGenView: pages shrink their
@@ -152,6 +157,11 @@ struct VideoGenView: View {
             // Freshen the network-model list so LAN entries are current in
             // the picker (discovery lands seconds after the server boots).
             if server.status == .running { Task { await server.refreshModels() } }
+        }
+        .onChange(of: server.allModels.map(\.name)) { _, _ in
+            // A stopped server lists nothing, which says nothing about what is on disk.
+            guard !tts.isRunning, !server.allModels.isEmpty else { return }
+            speechPreset = Self.resolveSpeechPreset(models: server.allModels)
         }
         // ONE observation of the whole blob (the Music pane's mechanism):
         // anything in `stickySnapshot` is sticky by construction.
@@ -1813,15 +1823,61 @@ struct VideoGenView: View {
         }
     }
 
-    /// The first Qwen3-TTS on disk, in the catalogue's order — the smallest.
+    /// The Phonon voice table the speech composer draws from: a table still
+    /// loading or that failed to fetch is not a pack that offers no saved voice.
+    enum PhononVoices {
+        case loading
+        case loaded([PhononVoiceCatalog.Group])
+        case failed(String)
+    }
+
+    /// The first speech model on disk: cloning ones first, then the built-in voices, then other packs.
     /// Not the Voice pane's pick: this is a line of dialogue for a video, and
-    /// the fast voice is the right default for it. Resolved on appear and
-    /// after a download, not in `body`: it walks the model roots.
-    private static func resolveSpeechPreset(models: [ModelInfo] = []) -> AudioModelPreset? {
-        (AudioModelPreset.all + CustomMediaModels.audioPresets(from: models)).first { preset in
-            ServerManager.resolveModelDir(repo: preset.repo) != nil
-                || ServerManager.hasLocalModel(preset.id, in: models)
+    /// the fast voice is the right default for it. Resolved when the page opens,
+    /// the server list changes, or a download finishes.
+    static func resolveSpeechPreset(models: [ModelInfo] = [],
+                                    roots: [String] = ModelRoots.readRoots()) -> AudioModelPreset? {
+        speechPreset(models: models) { preset in
+            // CustomVoice and VoiceDesign packs need a voice this page does not ask for.
+            if let dir = preset.bundle.readyModelDir(roots: roots) {
+                return preset.backend != .qwen3 || VoicePack.read(inDir: dir)?.canClone != false
+            }
+            if preset.backend == .qwen3, VoicePack.read(preset.repo, roots: roots)?.canClone == false { return false }
+            // The server lists an unfinished pack too, so it only speaks for a folder we cannot see.
+            return ServerManager.resolveModelDir(repo: preset.repo, roots: roots) == nil
+                && ServerManager.hasLocalModel(preset.id, in: models)
         }
+    }
+
+    static func speechPreset(models: [ModelInfo], isOnDisk: (AudioModelPreset) -> Bool) -> AudioModelPreset? {
+        let customs = CustomMediaModels.audioPresets(from: models)
+        return (AudioModelPreset.all + customs.filter(\.supportsCloning)
+                + [.kokoro82M, .phonon31M] + customs.filter { !$0.supportsCloning }).first(where: isOnDisk)
+    }
+
+    /// The picked built-in voice; nil leaves the model's default. A Phonon pick
+    /// waits for its catalog, keeps the saved choice if the fetch failed, and
+    /// falls back only when the loaded pack does not offer it.
+    static func speechVoice(for preset: AudioModelPreset, kokoro: String, phonon: String,
+                            phononVoices: PhononVoices) -> String? {
+        switch preset.backend {
+        case .kokoro: return kokoro
+        case .phonon:
+            switch phononVoices {
+            case .loading: return nil
+            case .failed: return phonon.isEmpty ? nil : phonon
+            case .loaded(let groups):
+                return groups.contains { $0.voices.contains { $0.id == phonon } } ? phonon : nil
+            }
+        default: return nil
+        }
+    }
+
+    /// False while a Phonon pack's voice table is loading: the saved pick cannot
+    /// be validated yet, so Create speech must not send the default in its place.
+    static func speechVoiceReady(for preset: AudioModelPreset, phononVoices: PhononVoices) -> Bool {
+        if preset.backend == .phonon, case .loading = phononVoices { return false }
+        return true
     }
 
     @ViewBuilder
@@ -1888,21 +1944,29 @@ struct VideoGenView: View {
                         .buttonStyle(.bordered)
                     } else {
                         Button {
-                            tts.generate(AudioGenRequest(model: preset, text: speechText), server: server)
+                            tts.generate(AudioGenRequest(
+                                model: preset, text: speechText,
+                                voice: Self.speechVoice(for: preset, kokoro: kokoroVoice, phonon: phononVoice,
+                                                        phononVoices: phononVoices)),
+                                         server: server)
                         } label: {
                             Label(L10n.text(audioURL == nil ? "Create speech" : "Recreate speech"), systemImage: "waveform")
                                 .font(.app(.caption))
                                 .frame(width: Self.speechButtonWidth)
                         }
                         .buttonStyle(.bordered)
-                        .disabled(speechText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .disabled(speechText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                  || !Self.speechVoiceReady(for: preset, phononVoices: phononVoices))
                     }
                 }
             }
             if speechPreset == nil {
-                Text("Download a voice first — open the Audio window and grab Qwen3-TTS, then come back.")
+                Text("Download a speech model in Models > Media, then come back.")
                     .font(.app(.caption2))
                     .foregroundStyle(.orange)
+            }
+            if case .failed(let message) = phononVoices, !message.isEmpty {
+                Text(message).font(.app(.caption2)).foregroundStyle(.secondary)
             }
             if case .failed(let msg) = tts.phase {
                 Text(msg).font(.app(.caption2)).foregroundStyle(.orange)
@@ -1921,6 +1985,20 @@ struct VideoGenView: View {
                 // Removing the clip keeps the composer: the line is still
                 // there to be spoken again.
                 attachedClipRow(leadWithDuration: true) { clearAudio() }
+            }
+        }
+        .task(id: speechPreset?.repo) {
+            phononVoices = .loading
+            guard let preset = speechPreset, preset.backend == .phonon else { return }
+            guard let path = preset.modelDir(roots: ModelRoots.readRoots()) else {
+                phononVoices = .failed("")
+                return
+            }
+            do {
+                let groups = try await PhononVoiceCatalog.groups(in: URL(fileURLWithPath: path))
+                if !Task.isCancelled { phononVoices = .loaded(groups) }
+            } catch {
+                if !Task.isCancelled { phononVoices = .failed(error.localizedDescription) }
             }
         }
     }

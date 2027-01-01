@@ -1549,7 +1549,18 @@ class DownloadManager: ObservableObject {
     /// Multi-root form: ready in ANY owned root — a pack downloaded before the
     /// destination moved must not read as absent and get offered again.
     nonisolated static func componentReady(_ comp: MediaComponent, roots: [String]) -> Bool {
-        roots.contains { componentReady(comp, modelsRoot: $0) }
+        readyModelDir(comp, roots: roots) != nil
+    }
+
+    /// The first root holding a complete copy of `comp` — the folder readiness
+    /// and the load request must agree on rather than the first root that
+    /// merely holds the repo.
+    nonisolated static func readyModelDir(_ comp: MediaComponent, roots: [String]) -> String? {
+        for root in roots {
+            if let dir = existingModelDir(rootDir: root, repoId: comp.repo),
+               componentReady(comp, inDir: dir) { return dir }
+        }
+        return nil
     }
 
     /// A component is ready when its model dir resolves, ALL `readyMarkers`
@@ -1558,9 +1569,17 @@ class DownloadManager: ObservableObject {
     /// static so it's unit-testable against a temp dir.
     nonisolated static func componentReady(_ comp: MediaComponent, modelsRoot: String) -> Bool {
         guard let dir = existingModelDir(rootDir: modelsRoot, repoId: comp.repo) else { return false }
+        return componentReady(comp, inDir: dir)
+    }
+
+    private nonisolated static func componentReady(_ comp: MediaComponent, inDir dir: String) -> Bool {
         let fm = FileManager.default
         for marker in comp.readyMarkers {
             if fm.fileExists(atPath: (dir as NSString).appendingPathComponent(marker)) { continue }
+            // Qwen3-TTS can publish its weights as indexed shards instead of one file.
+            if marker == "model.safetensors",
+               comp.readyMarkers.contains("speech_tokenizer/model.safetensors"),
+               missingIndexedShards(inDir: dir) == false { continue }
             // Phonon packs with a speaker table store their voices in the model itself.
             guard marker == "default-voice.safetensors",
                   let config = try? PhononVoiceCatalog.Config.read(URL(fileURLWithPath: dir)),
