@@ -38,6 +38,34 @@ final class LocalModelPickerTests: XCTestCase {
         XCTAssertFalse(model("gemma4_assistant", kind: .drafter).isChatPickable)
     }
 
+    func testLMStudioDFlashSidecarsWithChatTypesStayOutOfChatPickers() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: root) }
+        func pack(_ name: String, _ json: String) throws {
+            let dir = root.appendingPathComponent("acme/\(name)")
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            try Data(json.utf8).write(to: dir.appendingPathComponent("config.json"))
+            try Data(count: Int(DownloadManager.minimumWeightBytes)).write(to: dir.appendingPathComponent("model.safetensors"))
+        }
+        try pack("root", #"{"model_type":"muse_glimmer","block_size":16,"mask_token_id":7,"target_layer_ids":[1,13]}"#)
+        try pack("nested", #"{"model_type":"qwen3","dflash_config":{"block_size":8,"mask_token_id":7,"target_layer_ids":[5,19]}}"#)
+        try pack("split", #"{"model_type":"qwen3","block_size":8,"dflash_config":{"mask_token_id":7,"target_layer_ids":[5,19]}}"#)
+        try pack("chat-assistant", #"{"model_type":"muse_glimmer","block_size":16,"dflash_config":{"mask_token_id":7}}"#)
+        try fm.createSymbolicLink(at: root.appendingPathComponent("acme/chat-assistant/drafter"),
+                                  withDestinationURL: root.appendingPathComponent("acme/root"))
+
+        let models = DownloadManager.discoverLocalModels(.init(
+            ownedRoots: [], lmStudioRoot: root.path, huggingFaceRoot: nil, customRoot: nil, toolRoots: [], inFlightDirs: []))
+        XCTAssertEqual(models.count, 4)
+        XCTAssertEqual(models.filter(\.isChatPickable).map(\.name), ["acme/chat-assistant"])
+        for model in models where model.name != "acme/chat-assistant" {
+            XCTAssertEqual(model.kind, .drafter, model.name)
+            XCTAssertTrue(model.isUsable, model.name)
+            XCTAssertNil(ModelRowActions.useKind(for: model, rows: []), model.name)
+        }
+    }
+
     func testUnparseableConfigIsNotChatPickable() {
         // parseConfigMetadata defaults modelType to "unknown" when config.json
         // is missing/garbled — such a dir can't load, so don't offer it.

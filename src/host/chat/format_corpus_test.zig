@@ -118,7 +118,9 @@ test "format corpus: Nemotron SSM bounds reject nonnumeric sentinel values" {
 test "format corpus: late system notes never vanish or rewrite supported history" {
     const templates = [_]struct { source: []const u8, in_place: bool }{
         .{ .source = @embedFile("../../fixtures/qwen38_27b_chat_template.jinja"), .in_place = true },
+        .{ .source = @embedFile("../../fixtures/qwen38_27b_chat_template_generation_tags.jinja"), .in_place = true },
         .{ .source = @embedFile("../../fixtures/qwen38_chat_template.jinja"), .in_place = true },
+        .{ .source = @embedFile("../../fixtures/qwen38_chat_template_generation_tags.jinja"), .in_place = true },
         .{ .source = @embedFile("../../fixtures/inkling_chat_template.jinja"), .in_place = true },
         .{ .source = @embedFile("../../fixtures/inkling2_chat_template.jinja"), .in_place = true },
         .{ .source = @embedFile("../../fixtures/muse_chat_template.jinja"), .in_place = true },

@@ -35,6 +35,7 @@ enum InterfacePrefKey {
     static let audioPlayerStyle = "audioPlayerStyle"
     /// Show the 3D Model row under Create in the sidebar (off by default).
     static let sidebarShow3D = "sidebarShow3D"
+    static let sidebarCreateCollapsed = "sidebarCreateCollapsed"
 }
 
 /// The look of the player and the history in the Voice, Music and Sound tabs.

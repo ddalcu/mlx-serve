@@ -19,7 +19,6 @@ Classify the branch (committed + staged + unstaged + untracked) before choosing 
 | `app/` (Swift) only | `bash app/test.sh --filter <Suite>` | `bash app/test.sh`, `FAST_DEV=1 bash app/build.sh` | Zig builds/tests, `app-web/` |
 | `src/plugins/<name>/` | `zig build check`, `zig build test -Dtest-filter="<name>"` | `zig build lint -Dlint-strict`, `zig build -Doptimize=ReleaseFast -Dunits=true`, `zig build test -Dtest-filter="<name>"` on a real Mac, full `zig build test` (+ `bash app/test.sh` if `swift=true`) | `app-web/` |
 | `src/{host,engines,sdk,kernels}/` | `zig build check`, `zig build test -Dtest-filter="<area>"` | `zig build lint -Dlint-strict`, `zig build -Doptimize=ReleaseFast -Dunits=true`, matching `tests/test_*.sh`, full `zig build test` (+ `-Dslow-tests` if `slow=true`; + `bash app/test.sh` if `swift=true`) | `app-web/` |
-| `website/` only | `bash tests/test_website_pages.sh` | `bash tests/test_website_pages.sh`, `node tests/website_tier_list_logic.mjs` | Zig, Swift, `app-web/` |
 | Docs / `.md` only | — | Check links and `git diff --stat` | All builds/tests |
 
 ### Build rules

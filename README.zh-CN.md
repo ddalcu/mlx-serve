@@ -1,4 +1,4 @@
-![MLX-Serve：面向 Apple Silicon 的本地 LLM 与媒体服务器](website/assets/mlx-serve-header.jpg)
+![MLX-Serve：面向 Apple Silicon 的本地 LLM 与媒体服务器](media/mlx-serve-header.jpg)
 
 # mlx-serve
 
@@ -13,7 +13,7 @@
 
 *本文件译自 [README.md](README.md)，如与英文原文有出入，以英文原文为准。*
 
-![在一台 Mac 上与本地模型聊天、生成图片、用 Claude Code 写代码](website/assets/demo.gif)
+![在一台 Mac 上与本地模型聊天、生成图片、用 Claude Code 写代码](media/demo.gif)
 
 ## 安装
 

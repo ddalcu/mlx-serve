@@ -144,7 +144,7 @@ pub fn streamShouldBufferForTools(buf: []const u8) bool {
     // Muse-Glimmer ATEM: everything from the wrapper on is call payload.
     if (std.mem.indexOf(u8, buf, "<atem:") != null) return true;
     // Muse segment-header hold: between <|start|> and <|message|> only the
-    // role+recipient text flows, and a non-self/user recipient names a TOOL.
+    // role+recipient text flows. Keep holding a resolved tool recipient for ATEM.
     if (museHeaderHoldsForTools(buf)) return true;
     // gpt_oss/harmony segment-header hold: same shape, `<|channel|>`-keyed.
     if (harmonyHeaderHoldsForTools(buf)) return true;

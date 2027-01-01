@@ -323,9 +323,12 @@ final class TelegramBridge: ObservableObject {
             defer { try? FileManager.default.removeItem(at: decoded.fileURL) }
 
             if transcribe {
-                // Model can't hear — transcribe on this Mac (Qwen3-ASR) and send the words.
+                // Transcribe on this Mac with the selected speech model.
                 guard VoiceASR.ready else {
-                    await send(token: token, chatId: chatId, text: "🎙️ Voice notes need Qwen3-ASR on the Mac: download it from MLX-Serve's Models.")
+                    let message = VoiceASR.selectedEngine == .nemotron
+                        ? VoicePreflight.detail(for: .nemotronMissing)
+                        : "Voice notes need Qwen3-ASR on the Mac: download it from MLX-Serve's Models."
+                    await send(token: token, chatId: chatId, text: "🎙️ \(message)")
                     return
                 }
                 let samples = decoded.pcm.withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }

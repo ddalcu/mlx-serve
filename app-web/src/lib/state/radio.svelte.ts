@@ -88,7 +88,7 @@ function stationDraft(model: Model | undefined, d: Draft): Draft {
 }
 
 /** What the radio plays: a saved track, or the blob when saving failed. */
-export type RadioTrack = { id?: string; prompt?: string; blob: Blob };
+export type RadioTrack = NonNullable<AudioController["result"]>;
 type Host = {
   readonly model: Model | undefined;
   readonly d: Draft;
@@ -152,7 +152,7 @@ class AIRadio {
     this.#run?.abort();
     this.#run = null;
     this.#queue = new RadioQueue();
-    if (this.#host.c.run) this.#host.c.cancel();
+    this.#host.c.cancel();
   }
 
   /** Next: jump to the buffered track now. Also what a track ending on its own does. */
@@ -191,12 +191,12 @@ class AIRadio {
         c.phase = "failed";
         c.message = e instanceof Error ? e.message : t("Music generation failed.");
       }
-      this.#composing = false;
       if (!live()) return;
+      this.#composing = false;
       if (c.phase === "completed" && c.result) {
         failures = 0;
         index++;
-        this.#queue.push(prompt, { id: c.result.id, prompt, blob: c.result.blob });
+        this.#queue.push(prompt, c.result);
         if (!this.#host.isPlaying()) this.skip();
         this.status = t("Next track ready");
         this.#ready = true;

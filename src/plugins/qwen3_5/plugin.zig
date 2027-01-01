@@ -685,7 +685,7 @@ fn headLoad(mp: *anyopaque, ctx: *const abi.LoadCtx) callconv(.c) Verdict {
         .none => return Verdict.refuse(.failed, "qwen3_5: not loaded"),
         inline .dense, .moe, .prism => |*d| &d.base.weights.embed.table,
     };
-    m.head = mtp.load(config.of(ctx.parsed), embed, .{ .freqs = m.rope_freqs, .mscale = m.rope_mscale }, ctx.model_dir.slice(), .{ .ctx = ctx.stream.ctx }) catch |e| return ld.failed(e);
+    m.head = mtp.load(config.of(ctx.parsed), embed, .{ .freqs = m.rope_freqs, .mscale = m.rope_mscale }, ctx) catch |e| return ld.failed(e);
     return .ok;
 }
 

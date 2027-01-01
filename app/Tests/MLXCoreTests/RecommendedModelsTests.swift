@@ -189,7 +189,8 @@ final class RecommendedModelsTests: XCTestCase {
         let estimated = Set(allRecommended.filter(\.intelligenceIsEstimated).map(\.id))
         XCTAssertEqual(estimated, ["bonsai2-27b", "mimo-9b", "lfm3-1.7b", "lfm3-omni-2b", "muse-glimmer-int4",
                                    "inkling-2-mini-8bit", "qwen4-35b-a3b-stq", "qwen4-35b-a3b-8bit",
-                                   "nemochonk-nano-stq", "nemochonk-nano-mxfp4", "deepseek-v41-flash-stq",
+                                   "nemochonk-nano-stq", "nemochonk-nano-mxfp4", "hy41-flash-stq-2.25",
+                                   "hy41-flash-stq-4", "deepseek-v41-flash-stq",
                                    "deepseek-v41-flash", "deepseek-v41-flash-lossless"])
     }
 
@@ -399,10 +400,28 @@ final class RecommendedModelsTests: XCTestCase {
     }
 
     /// The "Largest models" section holds the biggest picks, ordered smallest-first like every other catalog.
-    func testLargestSectionHoldsNanoThenDeepseek() {
+    func testLargestSectionHoldsNanoThenHY41ThenDeepseek() {
         XCTAssertEqual(RecommendedModelPick.largestCatalog.map(\.id),
-                       ["nemochonk-nano-stq", "nemochonk-nano-mxfp4", "deepseek-v41-flash-stq",
+                       ["nemochonk-nano-stq", "nemochonk-nano-mxfp4", "hy41-flash-stq-2.25",
+                        "hy41-flash-stq-4", "deepseek-v41-flash-stq",
                         "deepseek-v41-flash", "deepseek-v41-flash-lossless"])
+    }
+
+    func testHY41FlashSushiPacksExcludeStreamedTablesFromRAM() {
+        let small = RecommendedModelPick.hy41FlashStq225
+        let large = RecommendedModelPick.hy41FlashStq4
+        XCTAssertEqual(small.repoId, "beamster/Hy4.1-Flash-Sushi-STQ-2.25bpw")
+        XCTAssertEqual(large.repoId, "beamster/Hy4.1-Flash-Sushi-STQ")
+        XCTAssertEqual(small.quantLabel, "Sushi-STQ 2.25 bpw")
+        XCTAssertEqual(large.quantLabel, "Sushi-STQ 4 bpw")
+        XCTAssertEqual(small.sizeGB, 112.6)
+        XCTAssertEqual(large.sizeGB, 146.0)
+        XCTAssertFalse(small.meetsSystemRequirements(memory: mac(48)))
+        XCTAssertTrue(small.meetsSystemRequirements(memory: mac(64)))
+        XCTAssertFalse(large.meetsSystemRequirements(memory: mac(64)))
+        XCTAssertFalse(large.meetsSystemRequirements(memory: mac(96, usable: 76)))
+        XCTAssertTrue(large.meetsSystemRequirements(memory: mac(96, usable: 96 * 0.84)))
+        XCTAssertFalse(large.meetsSystemRequirements(memory: mac(96, usable: 72)))
     }
 
     /// DeepSeek-V4.1-Flash is our December (1214) iQ-MLX 3.0 pack, gated on its
