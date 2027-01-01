@@ -189,7 +189,7 @@ Without the draft the model runs on MLX. When Splash would fit this Mac's memory
 - `GET /v1/responses/{id}`, `DELETE /v1/responses/{id}` — fetch / delete stored responses
 - `POST /v1/cache/export`, `POST /v1/cache/import`, `GET /v1/cache/rdma/info`, `POST /v1/cache/rdma/{offer,accept,pull,quiesce}`, `DELETE /v1/cache/rdma/offer/{id}` — opt-in peer KV-cache transfer ([below](#kv-cache-transfer))
 
-Every media endpoint takes `"stream": true` for SSE progress ending in a base64 `complete` payload. Image and video streams also accept `"preview": true` for a cheap JPEG on each denoise step (off by default; cached-velocity H3 video steps stay preview-less, and Mage-Flow image packs carry no Latent2RGB table). Media LoRAs use one grammar everywhere: `lora_paths` + `lora_scales`, up to 8, stacked. The paths are files on the server's disk, so only a client on the server's own machine may send them; from anyone else (LAN sharing, `--api-key`) a request carrying them is a 403.
+Every media endpoint can answer 429 with `Retry-After` when its model has a [request limit](reference.md#limit-requests-for-a-model). Every media endpoint takes `"stream": true` for SSE progress ending in a base64 `complete` payload. Image and video streams also accept `"preview": true` for a cheap JPEG on each denoise step (off by default; cached-velocity H3 video steps stay preview-less, and Mage-Flow image packs carry no Latent2RGB table). Media LoRAs use one grammar everywhere: `lora_paths` + `lora_scales`, up to 8, stacked. The paths are files on the server's disk, so only a client on the server's own machine may send them; from anyone else (LAN sharing, `--api-key`) a request carrying them is a 403.
 
 ### Qwen3-TTS voice cloning
 

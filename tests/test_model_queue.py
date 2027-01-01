@@ -8,6 +8,7 @@
 
 With Nemotron, use speech past 185 s so timing requires multiple pieces.
 Without a WAV, hold a large tokenize reply open on a small text model.
+With an image model, hold a long image job open instead.
 Enable a GLP vector on that model to test its +glp variant too.
 """
 import concurrent.futures
@@ -32,6 +33,7 @@ def main(base, clip=None):
               and not m["id"].endswith("+glp")]
     name = model["id"]
     glp = name + "+glp"
+    image = "image" in model["capabilities"]
     assert model["meta"]["max_concurrent"] == 1
 
     def counts():
@@ -58,8 +60,17 @@ def main(base, clip=None):
         with urllib.request.urlopen(req, timeout=600) as response:
             return json.load(response)
 
+    def draw(conn, steps):
+        conn.request("POST", "/v1/images/generations",
+                     json.dumps({"model": name, "prompt": "a red apple", "size": "512x512",
+                                 "steps": steps, "stream": True}),
+                     {"Content-Type": "application/json"})
+
     def submit(target=model.get("alias", name)):
-        conn = http.client.HTTPConnection(urllib.parse.urlsplit(base).netloc, timeout=10)
+        conn = http.client.HTTPConnection(urllib.parse.urlsplit(base).netloc, timeout=60)
+        if image:
+            draw(conn, 1)
+            return conn
         conn.request("POST", "/v1/chat/completions",
                      json.dumps({"model": target, "max_tokens": 1, "messages": [{"role": "user", "content": "Hi"}]}),
                      {"Content-Type": "application/json"})
@@ -79,6 +90,8 @@ def main(base, clip=None):
     with closing(held), concurrent.futures.ThreadPoolExecutor(1) as pool:
         if clip:
             speech = pool.submit(transcribe)
+        elif image:
+            draw(held, 100)
         else:
             held.connect()
             held.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
@@ -98,6 +111,18 @@ def main(base, clip=None):
         if clip:
             result = speech.result()
             assert result["text"] and result["words"][-1]["end"] > 185
+        elif image:
+            # A cold job can take longer than the queue timeout to send its first event.
+            reply = held.getresponse()
+            assert reply.status == 200
+            with closing(submit()) as queued:
+                wait_for((1, 1, 2))
+                reply.close()
+                held.close()
+                with queued.getresponse() as response:
+                    assert response.status == 200, response.read()
+                    assert b'"type":"complete"' in response.read()
+            print("PASS queued image completed once the running job's client left")
         elif any(m["id"] == glp for m in models):
             with closing(submit(glp)) as queued:
                 wait_for((1, 1, 2))

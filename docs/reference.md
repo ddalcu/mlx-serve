@@ -311,6 +311,8 @@ Settings that follow the MODEL instead of the process. The server reads the file
 
 ### Limit requests for a model
 
+Limits apply to chat, embeddings, transcription and every media route: images, speech, music, sound, video, 3D, decisions and motion.
+
 In `~/.mlx-serve/model-settings.json`, set a positive integer `max_concurrent` under the model's absolute path. If you use `--model-dir`, pass an absolute path there too. Discovery keeps relative paths as given, so they miss absolute settings keys. Aliases and LoRA adapters share the base model's slots. Models without a cap remain unlimited.
 
 ```json
@@ -324,6 +326,12 @@ The default queue holds four times the active limit. Set `queue` to a nonnegativ
 The settings cache checks for edits at most once a second during requests and waits. Running requests finish. Raising the cap lets more waiters start in arrival order. Lowering it pauses new starts until there is room. Existing waiters keep their places and deadlines when the queue shrinks or the timeout changes. Removing the cap releases the waiters. If you restore it, requests still holding a slot count again. Requests that started while unlimited never count against a later cap.
 
 A slot covers a whole HTTP response, including streamed events and every transcription piece, or one WebSocket `response.create` turn. Idle sockets, status and model management use none. Full queues and expired waits return HTTP 429 with `Retry-After: 1`. OpenAI and Anthropic report `queue_full` or `queue_timeout`, Ollama returns an error string and WebSockets receive an error frame.
+
+For media models:
+
+- A cap of 1 suits image, video and 3D models, whose jobs run one at a time. It also stops speech and decision requests from sharing a batch, so give those models a higher cap.
+- A queued request receives no bytes, even with `"stream": true`: a refusal is a plain 429, never an SSE event. Set the client's header timeout above `queue_timeout_s`.
+- `queue_timeout_s` covers the wait for a slot, not the wait behind another model's media job after that.
 
 Check `meta.max_concurrent` in `GET /v1/models` before or after loading. With `--metrics`, each capped model has `mlx_serve:model_requests_in_flight`, `mlx_serve:model_requests_queued` and `mlx_serve:model_requests_rejected_total` series labeled by canonical model ID.
 
