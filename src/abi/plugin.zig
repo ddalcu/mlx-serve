@@ -1262,6 +1262,7 @@ pub const AuxHooks = extern struct {
     /// Whether this loaded instance supports auxiliary caching, including its runtime configuration.
     enabled: *const fn (m: *anyopaque) callconv(.c) bool,
     /// Describes the snapshot's own boundary and identity; `ids` remains borrowed until its `free`.
+    /// A worker of a tensor group gets media rows with its steps only, so the identity is of the rows the state ran.
     describe: *const fn (m: *anyopaque, snap: Handle, out: *AuxSnapshotInfo) callconv(.c) Verdict,
     /// Computes identity for `ids` and only the media rows belonging to that prefix.
     prefix_key: *const fn (m: *anyopaque, ids: Span(u32), media_rows: Array, out: *u64) callconv(.c) Verdict,

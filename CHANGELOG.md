@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Chats with pictures are kept on several Macs**, so each turn reads only what is new. Another picture under the same text is always read again, and goes on from the text in front of it.
+
 ## v27.1.1 — Bigger models. Faster answers.
 
 ![MLX-Serve v27.1.1 — Panda holding sushi and a wave. Qwen4 35B on a 24 GB Mac, HY4.1 Flash on a 96 GB Mac. Sushi is back. Meet Splash.](https://raw.githubusercontent.com/ddalcu/mlx-serve/main/media/v27.1.1/banner.png)

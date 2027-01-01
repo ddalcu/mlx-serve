@@ -324,10 +324,11 @@ pub const ModuleMatch = struct {
     cut: usize = 0,
 };
 
-/// The start `ids` shares with another prompt; nothing where the other holds all of it, which its own boundary serves.
-pub fn sharedStart(other: []const u32, ids: []const u32) usize {
+/// The start `ids` shares with another prompt, whose pictures differ from `bound` on; nothing where the other holds all of
+/// it, which its own boundary serves.
+pub fn sharedStart(other: []const u32, ids: []const u32, bound: usize) usize {
     // The other prompt needs a token past the start to run.
-    const n = @min(token_scan.commonPrefixLen(u32, other, ids), other.len -| 1);
+    const n = @min(token_scan.commonPrefixLen(u32, other, ids), other.len -| 1, bound);
     return if (n + 1 >= ids.len) 0 else n;
 }
 
@@ -1713,14 +1714,14 @@ pub const HotPrefixCache = struct {
         return self.moduleMatch(.{ .binding = binding, .media_rows = media_rows, .cuts = false }, prompt_ids, has_tools, media, quant_config);
     }
 
-    /// The longest start the text prompt `ids` shares with an entry, whether or not anything restores there.
-    pub fn sharedModuleStart(self: *const HotPrefixCache, binding: ModuleBinding, ids: []const u32, has_tools: bool, quant_config: kv_quant.KVQuantConfig) usize {
+    /// The longest start the prompt `ids` shares with an entry, whether or not anything restores there.
+    pub fn sharedModuleStart(self: *const HotPrefixCache, binding: ModuleBinding, ids: []const u32, media: []const MediaSpan, has_tools: bool, quant_config: kv_quant.KVQuantConfig) usize {
         var best: usize = 0;
         for (self.entries.items) |*e| {
             const m = e.module orelse continue;
-            if (e.checked_out_by != null or e.has_tools != has_tools or e.media.len > 0) continue;
+            if (e.checked_out_by != null or e.has_tools != has_tools) continue;
             if (!std.meta.eql(e.quant_config, quant_config) or !ModuleBinding.same(m.binding, binding)) continue;
-            best = @max(best, sharedStart(e.tokens, ids));
+            best = @max(best, sharedStart(e.tokens, ids, mediaSharedBound(e.media, media)));
         }
         return best;
     }
@@ -1728,7 +1729,7 @@ pub const HotPrefixCache = struct {
     fn moduleMatch(self: *HotPrefixCache, request: ModuleRequest, prompt_ids: []const u32, has_tools: bool, media: []const MediaSpan, quant_config: kv_quant.KVQuantConfig) ?ModuleMatch {
         const binding = request.binding;
         const media_rows = request.media_rows;
-        if (binding.peer != null and (media_rows != null or media.len != 0 or binding.variant != 0)) return null;
+        if (binding.peer != null and ((media_rows == null) != (media.len == 0) or binding.variant != 0)) return null;
         var best: ?ModuleMatch = null;
         if (self.findBestRestorableMatchWithModule(prompt_ids, has_tools, media, quant_config, false, null, request)) |m| {
             const e = &self.entries.items[m.idx];
@@ -3034,9 +3035,11 @@ pub const HotPrefixCache = struct {
         var aux_bytes = plugin_driver.auxBytes(binding.xfm, snapshot);
         var mirror_id: u64 = 0;
         if (binding.peer) |p| {
-            if (tail_from != 0 or media.len != 0 or binding.variant != 0 or self.disk != null or info.size < @sizeOf(plugin_abi.AuxSnapshotInfo)) return .declined;
-            var key: u64 = 0;
-            if (!plugin_driver.auxPrefixKey(binding.xfm, ids, null, &key).isOk() or key != prefix_key or mlx.errorPending()) return .declined;
+            if (tail_from != 0 or binding.variant != 0 or self.disk != null or info.size < @sizeOf(plugin_abi.AuxSnapshotInfo)) return .declined;
+            // The key of a state with pictures is compared where it is looked up, with that request's rows.
+            var key = prefix_key;
+            if (spansBelow(media, ids.len).len == 0 and !plugin_driver.auxPrefixKey(binding.xfm, ids, null, &key).isOk()) return .declined;
+            if (key != prefix_key or mlx.errorPending()) return .declined;
             mirror_id = try tensor_prefix.store(p, binding.slot, ids.len, key, &aux_bytes) orelse {
                 self.logModuleDecline(ids.len, aux_bytes, "a worker kept no copy; if it had no room, its log says so");
                 return .declined;
