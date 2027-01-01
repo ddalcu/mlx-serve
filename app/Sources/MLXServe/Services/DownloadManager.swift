@@ -870,7 +870,6 @@ class DownloadManager: ObservableObject {
         // destination instead creates a fragment dir that reads as a (broken)
         // model to every resolver (live 2026-08-08).
         let destDir = destDirOverride ?? newLayoutDir(for: destRepoId ?? repoId)
-        defer { requested[repoId] = nil }
 
         downloads[repoId] = DownloadState(status: .downloading, statusText: "Fetching file list...", destDir: destDir)
 
@@ -1047,24 +1046,23 @@ class DownloadManager: ObservableObject {
             .sorted()
     }
 
-    /// Who a repo's running transfer is for and when it was asked for, so a failure can say so.
-    private var requested: [String: (name: String, since: Date)] = [:]
+    /// The downloads the user asked for and has not heard back about, by the repo each is reported under.
+    private var asked: [String: (name: String, since: Date)] = [:]
 
-    /// Says a transfer someone may have walked away from has ended. Paused and cancelled ones say nothing.
-    func announceDownload(_ name: String, since start: Date, failure: String? = nil) {
-        guard !Task.isCancelled,
-              LoadProgress.notifiesReady(after: Date().timeIntervalSince(start), appActive: NSApp?.isActive ?? true)
-        else { return }
-        TaskNotifier.shared.post(.download(name: name, failure: failure))
+    private func begin(_ repo: String, _ name: String) { asked[repo] = (name, Date()) }
+
+    /// Says how that download ended, once. A paused or cancelled one says nothing.
+    private func end(_ repo: String, succeeded: Bool? = nil, failure: String? = nil) {
+        guard let download = asked.removeValue(forKey: repo), !Task.isCancelled,
+              failure != nil || succeeded ?? (downloads[repo]?.status == .completed) else { return }
+        announceDownload(repo, download.name, since: download.since, failure: failure)
     }
 
-    /// `download` for a fetch that is awaited directly, announced like the tracked ones.
-    func announcedDownload(repoId: String, selection: FileSelection = .chatDefault,
-                           destDirOverride: String? = nil) async {
-        let name = ModelDisplayName.pretty(repoId), started = Date()
-        requested[repoId] = (name, started)
-        await download(repoId: repoId, selection: selection, destDirOverride: destDirOverride)
-        if downloads[repoId]?.status == .completed { announceDownload(name, since: started) }
+    /// Only someone who may have walked away is told.
+    func announceDownload(_ repo: String, _ name: String, since start: Date, failure: String?) {
+        guard LoadProgress.notifiesReady(after: Date().timeIntervalSince(start), appActive: NSApp?.isActive ?? true)
+        else { return }
+        TaskNotifier.shared.post(.download(repo: repo, name: name, failure: failure))
     }
 
     /// Kick off `download(repoId:)` as a tracked, cancellable task. `onFinish`
@@ -1073,16 +1071,13 @@ class DownloadManager: ObservableObject {
     func start(repoId: String, onFinish: @escaping @MainActor () -> Void) {
         lastRequest[repoId] = .repo
         activeTasks[repoId]?.cancel()
-        let started = Date()
-        requested[repoId] = (ModelDisplayName.pretty(repoId), started)
+        begin(repoId, ModelDisplayName.pretty(repoId))
         let task = Task { @MainActor [weak self] in
             await self?.download(repoId: repoId)
             self?.finalizeIfCancelled(repoId: repoId)
             await self?.autoFillSocket(for: repoId)
             await self?.fetchCompanions(for: repoId)
-            if self?.downloads[repoId]?.status == .completed {
-                self?.announceDownload(ModelDisplayName.pretty(repoId), since: started)
-            }
+            self?.end(repoId)
             self?.activeTasks.removeValue(forKey: repoId)
             onFinish()
         }
@@ -1127,7 +1122,9 @@ class DownloadManager: ObservableObject {
         case .gguf(let quant): startGguf(repoId: repoId, quant: quant, onFinish: onFinish)
         case .mlxVariant(let variant): startMlxVariant(repoId: repoId, variant: variant, onFinish: onFinish)
         case .bundle(let bundle): startBundle(bundle, onFinish: onFinish)
-        case .update(let check): startUpdate(check, onFinish: onFinish)
+        case .update(let check):
+            begin(repoId, ModelDisplayName.pretty(repoId))
+            startUpdate(check, onFinish: onFinish)
         case .resume(let model): resume(model, onFinish: onFinish)
         case .repo, nil: start(repoId: repoId, onFinish: onFinish)
         }
@@ -1185,13 +1182,10 @@ class DownloadManager: ObservableObject {
         let key = Self.gemKey(gem)
         guard activeTasks[key] == nil else { return }
         gemFetches.insert(key)
-        let started = Date()
-        requested[gem.repo] = (ModelDisplayName.pretty(gem.repo), started)
         let task = Task { @MainActor [weak self] in
             guard let self else { return }
             let ok = await self.fetchGem(gem, modelDir: modelDir, alertOnFailure: true)
             if Task.isCancelled { self.removeGemPartials(gem, modelDir: modelDir) }
-            if ok { self.announceDownload(ModelDisplayName.pretty(gem.repo), since: started) }
             self.gemFetches.remove(key)
             self.activeTasks.removeValue(forKey: key)
             onFinish(ok && !Task.isCancelled)
@@ -1333,9 +1327,10 @@ class DownloadManager: ObservableObject {
         packFileFetches.insert(repoId)
         let task = Task { @MainActor [weak self] in
             guard let self else { return }
-            await self.announcedDownload(repoId: repoId,
-                                         selection: FileSelection(keepSafetensors: [fileName]),
-                                         destDirOverride: packDir)
+            await self.download(repoId: repoId,
+                                selection: FileSelection(keepSafetensors: [fileName]),
+                                alertOnFailure: true,
+                                destDirOverride: packDir)
             self.finalizeCancelledPackFile(repoId: repoId, fileName: fileName, packDir: packDir)
             self.packFileFetches.remove(repoId)
             self.activeTasks.removeValue(forKey: repoId)
@@ -1355,6 +1350,7 @@ class DownloadManager: ObservableObject {
         downloads[repo] = DownloadState(status: .downloading, statusText: "Resuming…", destDir: base,
                                         files: m.quantFile.map { [$0] })
         lastRequest[repo] = .resume(m)
+        begin(repo, ModelDisplayName.pretty(repo))
         // A task from the start, so Pause and Cancel reach the listing too.
         activeTasks[repo] = Task { @MainActor [weak self] in
             guard let self else { return }
@@ -1363,6 +1359,7 @@ class DownloadManager: ObservableObject {
             self.activeTasks.removeValue(forKey: repo)
             if Task.isCancelled {
                 if !self.endPaused(repo, repos: [repo]) { self.downloads.removeValue(forKey: repo) }
+                self.end(repo)
                 return onFinish()
             }
             let why: String
@@ -1384,8 +1381,6 @@ class DownloadManager: ObservableObject {
         let repo = check.repo, dir = check.dir
         guard activeTasks[repo] == nil else { return }
         lastRequest[repo] = .update(check)
-        let started = Date()
-        requested[repo] = (ModelDisplayName.pretty(repo), started)
         let task = Task { @MainActor [weak self] in
             guard let self else { return }
             switch check.selection {
@@ -1408,9 +1403,7 @@ class DownloadManager: ObservableObject {
             if Task.isCancelled, !self.endPaused(repo, repos: [repo]) {
                 Self.removePartials(self.downloads.removeValue(forKey: repo)?.files, under: dir)
             }
-            if self.downloads[repo]?.status == .completed {
-                self.announceDownload(ModelDisplayName.pretty(repo), since: started)
-            }
+            self.end(repo)
             self.activeTasks.removeValue(forKey: repo)
             onFinish()
         }
@@ -1513,8 +1506,7 @@ class DownloadManager: ObservableObject {
             lastRequest[comp.repo] = .bundle(bundle)
         }
         activeTasks[bundle.id]?.cancel()
-        let started = Date()
-        for comp in bundle.components { requested[comp.repo] = (bundle.displayName, started) }
+        begin(bundle.primaryRepo, bundle.displayName)
         let task = Task { @MainActor [weak self] in
             guard let self else { return }
             for comp in bundle.components {
@@ -1530,7 +1522,7 @@ class DownloadManager: ObservableObject {
             if !self.endPaused(bundle.id, repos: bundle.components.map(\.repo)), Task.isCancelled {
                 self.discardUnfinished(bundle)
             }
-            if self.bundleReady(bundle) { self.announceDownload(bundle.displayName, since: started) }
+            self.end(bundle.primaryRepo, succeeded: self.bundleReady(bundle))
             self.activeTasks.removeValue(forKey: bundle.id)
             onFinish()
         }
@@ -1643,15 +1635,12 @@ class DownloadManager: ObservableObject {
     func startGguf(repoId: String, quant: GgufQuant, onFinish: @escaping @MainActor () -> Void) {
         lastRequest[repoId] = .gguf(quant)
         activeTasks[repoId]?.cancel()
-        let started = Date()
-        requested[repoId] = (ModelDisplayName.pretty(repoId), started)
+        begin(repoId, ModelDisplayName.pretty(repoId))
         let task = Task { @MainActor [weak self] in
             guard let self else { return }
             await self.downloadGguf(repoId: repoId, files: quant.allFiles)
             self.finalizeIfCancelledGguf(repoId: repoId, shards: quant.allFiles)
-            if self.downloads[repoId]?.status == .completed {
-                self.announceDownload(ModelDisplayName.pretty(repoId), since: started)
-            }
+            self.end(repoId)
             self.activeTasks.removeValue(forKey: repoId)
             onFinish()
         }
@@ -1672,15 +1661,12 @@ class DownloadManager: ObservableObject {
         lastRequest[repoId] = .mlxVariant(variant)
         activeTasks[repoId]?.cancel()
         let dest = MlxVariantScan.localRepoId(repoId: repoId, folder: variant.folder)
-        let started = Date()
-        requested[repoId] = (ModelDisplayName.pretty(dest), started)
+        begin(repoId, ModelDisplayName.pretty(dest))
         let task = Task { @MainActor [weak self] in
             guard let self else { return }
             await self.download(repoId: repoId, selection: .mlxVariant(variant.folder), destRepoId: dest)
             self.finalizeIfCancelledVariant(repoId: repoId, dest: dest)
-            if self.downloads[repoId]?.status == .completed {
-                self.announceDownload(ModelDisplayName.pretty(dest), since: started)
-            }
+            self.end(repoId)
             self.activeTasks.removeValue(forKey: repoId)
             onFinish()
         }
@@ -1903,7 +1889,6 @@ class DownloadManager: ObservableObject {
     /// `fileIndex/fileCount` and byte progress spans them all. A nested subfolder
     /// (`<quant>/<quant>-00001-of-…`) is created as needed, mirroring HF's layout.
     func downloadGguf(repoId: String, files shards: [String], destDirOverride: String? = nil) async {
-        defer { requested[repoId] = nil }
         let destDir = destDirOverride ?? newLayoutDir(for: repoId)
         let primaryName = ((shards.first ?? "") as NSString).lastPathComponent
         downloads[repoId] = DownloadState(status: .downloading, statusText: "Fetching \(primaryName)...",
@@ -2039,15 +2024,23 @@ class DownloadManager: ObservableObject {
         alert.informativeText = message
         alert.alertStyle = .warning
         alert.addButton(withTitle: L10n.text("OK"))
+        // A bundle's part is reported under the bundle, unless it is an add-on's own fetch of that repo.
+        var reported = repoId
+        if activeTasks[repoId] == nil, case .bundle(let bundle) = lastRequest[repoId] { reported = bundle.primaryRepo }
         // Said first: the alert brings the app forward, which would silence it.
-        if let asked = requested[repoId] { announceDownload(asked.name, since: asked.since, failure: message) }
+        end(reported, failure: message)
         showAlert(alert)
     }
 
     func showAlert(_ alert: NSAlert) {
-        // LSUIElement app — bring focus to make sure the alert is visible.
-        NSApp.activate(ignoringOtherApps: true)
-        alert.runModal()
+        // From the run loop, not this main-queue job: a modal run inside it holds up every other download.
+        RunLoop.main.perform {
+            MainActor.assumeIsolated {
+                // LSUIElement app — bring focus to make sure the alert is visible.
+                NSApp.activate(ignoringOtherApps: true)
+                _ = alert.runModal()
+            }
+        }
     }
 
     /// Fetch one file into its `.partial`, splitting it across

@@ -2713,3 +2713,5 @@
 "Tell me when a long download finishes" = "오래 걸린 다운로드가 끝나면 알려주기";
 "A notification when a video, image, song, sound, speech or 3D model that took a while is done or fails, and the app is in the background." = "앱이 백그라운드에 있을 때, 오래 걸린 동영상, 이미지, 노래, 효과음, 음성 또는 3D 모델 생성이 끝나거나 실패하면 알림을 보냅니다.";
 "A notification when a long model download is done or fails, and the app is in the background." = "앱이 백그라운드에 있을 때, 오래 걸린 모델 다운로드가 끝나거나 실패하면 알림을 보냅니다.";
+"%lld sec" = "%lld초";
+"%lld h" = "%lld시간";

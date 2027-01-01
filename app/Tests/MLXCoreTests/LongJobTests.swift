@@ -38,7 +38,7 @@ final class LongJobTests: XCTestCase {
         XCTAssertEqual(failed.route, .song)
 
         XCTAssertEqual(JobNotification.clipped("a lighthouse on a cliff, at dusk", to: 26), "a lighthouse on a cliff…")
-        XCTAssertEqual(JobNotification.generation(.model3d, prompt: "", seconds: 45, file: nil, failure: nil).body, "45 s")
+        XCTAssertEqual(JobNotification.generation(.model3d, prompt: "", seconds: 45, file: nil, failure: nil).body, "45 sec")
     }
 
     func testSpeechMadeForAnotherPageReturnsThere() {
@@ -51,13 +51,16 @@ final class LongJobTests: XCTestCase {
     }
 
     func testDownloadsOpenModelsAndFailedOnesOpenDownloads() {
-        let ready = JobNotification.download(name: "Kokoro", failure: nil)
+        let ready = JobNotification.download(repo: "acme/kokoro", name: "Kokoro", failure: nil)
         XCTAssertEqual(ready.title, "Kokoro is ready to use")
         XCTAssertEqual(ready.route, .models)
-        let failed = JobNotification.download(name: "Kokoro", failure: "The network connection was lost.")
+        let failed = JobNotification.download(repo: "acme/kokoro", name: "Kokoro",
+                                              failure: "The network connection was lost.")
         XCTAssertEqual(failed.title, "Kokoro didn't finish downloading")
         XCTAssertEqual(failed.route, .downloads)
-        XCTAssertNotEqual(ready.identifier, failed.identifier)
+        XCTAssertEqual(ready.identifier, failed.identifier, "a retry replaces the old failure")
+        XCTAssertNotEqual(ready.identifier,
+                          JobNotification.download(repo: "acme/other", name: "Other", failure: nil).identifier)
     }
 
     func testSilencingAKindLeavesTheOtherOnAndOldSettingsStartOn() throws {

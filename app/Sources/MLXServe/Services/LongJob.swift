@@ -23,7 +23,7 @@ enum NotificationRoute: String {
         case .song: audio(.music)
         case .sound: audio(.sound)
         case .model3d: appState.showCreate(.model3d)
-        case .models: appState.showModels()
+        case .models: appState.showModels(.myModels)
         case .downloads: appState.showModels(.downloads)
         }
     }
@@ -31,7 +31,7 @@ enum NotificationRoute: String {
 
 /// What a finished or failed job says.
 struct JobNotification: Equatable {
-    /// One per kind, so a newer one replaces the older instead of piling up.
+    /// A newer one with the same identifier replaces the older: one per kind of creation, one per download.
     let identifier: String
     let title: String
     let body: String
@@ -51,18 +51,18 @@ struct JobNotification: Equatable {
         case .model3d, .models, .downloads: words = (L10n.text("3D model ready"), L10n.text("Couldn't make the 3D model"))
         }
         let body = failure.map(firstLine)
-            ?? [clipped(prompt, to: 60), duration(seconds)].filter { !$0.isEmpty }.joined(separator: " · ")
+            ?? [clipped(prompt, to: 60), H3TimeEstimate.span(seconds)].filter { !$0.isEmpty }.joined(separator: " · ")
         return JobNotification(identifier: "job.\(route.rawValue)",
                                title: failure == nil ? words.ready : words.failed,
                                body: body, route: route, file: failure == nil ? file : nil)
     }
 
-    static func download(name: String, failure: String?) -> JobNotification {
+    static func download(repo: String, name: String, failure: String?) -> JobNotification {
         guard let failure else {
-            return JobNotification(identifier: "download.ready", title: L10n.format("%@ is ready to use", name),
+            return JobNotification(identifier: "download.\(repo)", title: L10n.format("%@ is ready to use", name),
                                    body: "", route: .models)
         }
-        return JobNotification(identifier: "download.failed",
+        return JobNotification(identifier: "download.\(repo)",
                                title: L10n.format("%@ didn't finish downloading", name),
                                body: firstLine(failure), route: .downloads)
     }
@@ -82,14 +82,6 @@ struct JobNotification: Equatable {
             cut = cut.dropLast()
         }
         return cut.trimmingCharacters(in: .punctuationCharacters.union(.whitespaces)) + "…"
-    }
-
-    static func duration(_ seconds: TimeInterval) -> String {
-        let total = Int(seconds.rounded())
-        if total < 60 { return L10n.format("%lld s", total) }
-        let minutes = (total + 30) / 60
-        if minutes < 60 { return L10n.format("%lld min", minutes) }
-        return L10n.format("%lld h %lld min", minutes / 60, minutes % 60)
     }
 
     /// A thumbnail for an image or video result. The system MOVES an attached file,
