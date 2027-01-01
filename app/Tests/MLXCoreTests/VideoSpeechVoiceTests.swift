@@ -30,6 +30,15 @@ final class VideoSpeechVoiceTests: XCTestCase {
     }
 
     @MainActor
+    func testSpeechPresetCanPickACommunityPackAfterTheServerListArrives() {
+        let installed = Set(["local/pack"])
+        XCTAssertNil(VideoGenView.speechPreset(models: []) { installed.contains($0.repo) })
+        XCTAssertEqual(VideoGenView.speechPreset(models: [info("local/pack", arch: "qwen3_tts")]) {
+            installed.contains($0.repo)
+        }?.repo, "local/pack")
+    }
+
+    @MainActor
     func testAHalfDownloadedBuiltInVoiceIsNotOffered() throws {
         let fm = FileManager.default
         let root = fm.temporaryDirectory.appendingPathComponent("VideoSpeech-\(UUID().uuidString)")

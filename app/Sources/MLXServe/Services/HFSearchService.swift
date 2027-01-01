@@ -466,8 +466,18 @@ class HFSearchService: ObservableObject {
     /// family bundle's own `readyMarkers` — the same contract a finished
     /// download is checked against, applied before any bytes move.
     nonisolated static func mediaStructureSatisfied(markers: [String], files: [TreeFileEntry]) -> Bool {
-        markers.allSatisfy { m in
-            files.contains { $0.path == m || $0.path.hasPrefix(m + "/") }
+        // The remote tree cannot read the index, so one named shard is enough here.
+        let qwenTTS = markers.contains("speech_tokenizer/model.safetensors")
+        return markers.allSatisfy { m in
+            if m == "model.safetensors", qwenTTS {
+                return files.contains { $0.path == m }
+                    || (files.contains { $0.path == "model.safetensors.index.json" }
+                        && files.contains {
+                            let name = ($0.path as NSString).lastPathComponent
+                            return name.hasPrefix("model-") && name.hasSuffix(".safetensors")
+                        })
+            }
+            return files.contains { $0.path == m || $0.path.hasPrefix(m + "/") }
         }
     }
 

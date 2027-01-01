@@ -126,6 +126,27 @@ final class MediaBundleTests: XCTestCase {
         XCTAssertTrue(DownloadManager.componentReady(comp, modelsRoot: root))
     }
 
+    func testQwenTtsSplitWeightsNeedEveryIndexedShard() throws {
+        let fm = FileManager.default
+        let root = NSTemporaryDirectory() + "qwenttstest-\(UUID().uuidString)"
+        let comp = AudioModelPreset.qwen3TTS06B8bit.bundle.components[0]
+        let modelDir = (root as NSString).appendingPathComponent(comp.repo)
+        try fm.createDirectory(atPath: modelDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(atPath: root) }
+
+        func file(_ name: String) -> String { (modelDir as NSString).appendingPathComponent(name) }
+        fm.createFile(atPath: file("config.json"), contents: Data("{}".utf8))
+        try fm.createDirectory(atPath: file("speech_tokenizer"), withIntermediateDirectories: true)
+        fm.createFile(atPath: file("speech_tokenizer/model.safetensors"), contents: Data([0, 1, 2]))
+        fm.createFile(atPath: file("model.safetensors.index.json"), contents: Data(#"{"weight_map":{"a":"model-00001-of-00002.safetensors","b":"model-00002-of-00002.safetensors"}}"#.utf8))
+        fm.createFile(atPath: file("model-00001-of-00002.safetensors"), contents: Data([0, 1, 2]))
+        fm.createFile(atPath: file("model-00002-of-00002.safetensors"), contents: Data([0, 1, 2]))
+        XCTAssertTrue(DownloadManager.componentReady(comp, modelsRoot: root))
+
+        try fm.removeItem(atPath: file("model-00002-of-00002.safetensors"))
+        XCTAssertFalse(DownloadManager.componentReady(comp, modelsRoot: root))
+    }
+
     /// Regression: Mage-Flow ships the diffusers layout — weight SUBDIRS and a
     /// `model_index.json` root, NO top-level `config.json`. `existingModelDir`
     /// only counted a dir as holding a model on `config.json` OR a `.gguf`, so a

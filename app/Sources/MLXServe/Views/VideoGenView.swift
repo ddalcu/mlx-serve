@@ -158,6 +158,10 @@ struct VideoGenView: View {
             // the picker (discovery lands seconds after the server boots).
             if server.status == .running { Task { await server.refreshModels() } }
         }
+        .onChange(of: server.allModels.map(\.name)) { _, _ in
+            guard !tts.isRunning else { return }
+            speechPreset = Self.resolveSpeechPreset(models: server.allModels)
+        }
         // ONE observation of the whole blob (the Music pane's mechanism):
         // anything in `stickySnapshot` is sticky by construction.
         .onChange(of: stickySnapshot) { _, _ in guard !hydrating else { return }; persist() }
@@ -1820,8 +1824,8 @@ struct VideoGenView: View {
 
     /// The first speech model on disk: cloning ones first, then the built-in voices, then other packs.
     /// Not the Voice pane's pick: this is a line of dialogue for a video, and
-    /// the fast voice is the right default for it. Resolved on appear and
-    /// after a download, not in `body`: it walks the model roots.
+    /// the fast voice is the right default for it. Resolved when the page opens,
+    /// the server list changes, or a download finishes.
     static func resolveSpeechPreset(models: [ModelInfo] = [],
                                     roots: [String] = ModelRoots.readRoots()) -> AudioModelPreset? {
         speechPreset(models: models) { preset in

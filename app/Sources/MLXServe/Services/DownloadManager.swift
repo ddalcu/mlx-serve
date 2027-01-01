@@ -1561,6 +1561,10 @@ class DownloadManager: ObservableObject {
         let fm = FileManager.default
         for marker in comp.readyMarkers {
             if fm.fileExists(atPath: (dir as NSString).appendingPathComponent(marker)) { continue }
+            // Qwen3-TTS can publish its weights as indexed shards instead of one file.
+            if marker == "model.safetensors",
+               comp.readyMarkers.contains("speech_tokenizer/model.safetensors"),
+               missingIndexedShards(inDir: dir) == false { continue }
             // Phonon packs with a speaker table store their voices in the model itself.
             guard marker == "default-voice.safetensors",
                   let config = try? PhononVoiceCatalog.Config.read(URL(fileURLWithPath: dir)),
