@@ -554,15 +554,14 @@ final class TaskScheduler: ObservableObject {
         // The approved tool runs here, before the loop (which would normally start
         // MCP) takes over — so start MCP servers first if this is an MCP task.
         if approved, task.useMCP {
-            appState.mcpManager.defaultCwd = dir
-            await appState.mcpManager.startEnabled()
+            await appState.mcpManager.startEnabled(in: .init(directory: dir))
         }
         if approved {
             var wd: String? = dir
             let repetition = AgentEngine.RepetitionTracker()
             let result = await AgentEngine.executeToolCall(
                 tc, workingDirectory: &wd, repetition: repetition, iteration: 0,
-                agentMemory: appState.agentMemory, mcpRouter: appState.mcpManager,
+                agentMemory: appState.agentMemory, mcpRouter: appState.mcpManager.router(for: dir),
                 mcpEnabled: task.useMCP,
                 allowedTools: ChatTurnEngine.TurnConfig.from(resolved).dispatchTools)
             appendToolResult(sessionId: sessionId, id: result.id, name: result.name,

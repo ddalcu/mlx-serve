@@ -323,13 +323,13 @@ final class AgentSandbox: ObservableObject, @unchecked Sendable {
         return ("/workspace", false)
     }
 
-    /// Host paths in server args (the Filesystem root) don't exist in the guest: the mounted share and
-    /// folders inside it become `/workspace/...`; any other path passes through unchanged.
-    static func guestArgs(_ args: [String], sharedRoot: String) -> [String] {
+    /// Translate only paths already shared with the guest.
+    static func guestArgs(_ args: [String], sharedRoot: String, mounted: [String: String] = [:]) -> [String] {
         args.map { arg in
             guard arg.hasPrefix("/") || arg.hasPrefix("~/") else { return arg }
-            let mapped = guestPath(hostPath: NSString(string: arg).expandingTildeInPath, sharedRoot: sharedRoot)
-            return mapped.mapped ? mapped.path : arg
+            let mapped = resolveGuestCwd(hostPath: NSString(string: arg).expandingTildeInPath,
+                                         defaultRoot: sharedRoot, mounted: mounted)
+            return mapped.mountSlug == nil ? mapped.path : arg
         }
     }
 
@@ -400,13 +400,9 @@ final class AgentSandbox: ObservableObject, @unchecked Sendable {
                         mountSlug: slug, mountHost: host, mapped: true)
     }
 
-    /// Wrap a command so it runs in the mapped guest dir. `cd` failure is ignored
-    /// (2>/dev/null) so `$?` reflects the command, not the cd. The cwd is
-    /// shell-quoted: an unescaped apostrophe in a folder name would unbalance
-    /// the quoting and desync the ShellSentinel framing (every command then
-    /// times out).
+    /// Guard the whole script, including commands after a semicolon or newline.
     static func wrap(command: String, guestCwd: String) -> String {
-        "cd \(VzGuest.shellQuote(guestCwd)) 2>/dev/null; \(command)"
+        "cd \(VzGuest.shellQuote(guestCwd)) && (\n\(command)\n)"
     }
 
     // MARK: Sandbox Terminal cwd (pure)
@@ -862,10 +858,8 @@ final class AgentSandbox: ObservableObject, @unchecked Sendable {
                     let (g, root) = try self.ensureBooted(image: image, workingDirectory: workingDirectory)
                     // Map the chat's folder to /workspace (the default) or hot-mount
                     // it at /projects/<slug> on first use — no VM reboot.
-                    let gp = self.resolveAndMountProject(guest: g,
-                                                         hostPath: workingDirectory ?? hostCwd,
-                                                         defaultRoot: root)
-                    let wrapped = Self.wrap(command: command, guestCwd: gp.path)
+                    let cwd = try self.resolveAndMountProject(guest: g, hostPath: hostCwd, defaultRoot: root)
+                    let wrapped = Self.wrap(command: command, guestCwd: cwd)
                     // Booting can take long enough for the turn to be stopped first.
                     if hook.isCancelled { throw CancellationError() }
                     let r = try g.exec(wrapped, timeout: timeout, cancel: hook)
@@ -875,16 +869,12 @@ final class AgentSandbox: ObservableObject, @unchecked Sendable {
                     self.record(Entry(source: .agent, command: command, output: cleaned,
                                       exitCode: r.timedOut ? nil : r.exitCode,
                                       timedOut: r.timedOut, at: Date()))
-                    var body = cleaned
-                    if !gp.mapped {
-                        body = "[sandbox: cwd not under the shared folder; ran in /workspace]\n" + body
-                    }
                     if r.timedOut {
                         cont.resume(returning: ShellMessages.timedOutKilled(
-                            cwd: hostCwd, seconds: Int(timeout), body: body))
+                            cwd: hostCwd, seconds: Int(timeout), body: cleaned))
                     } else {
                         cont.resume(returning: ShellMessages.completed(
-                            cwd: hostCwd, body: body, exitCode: r.exitCode))
+                            cwd: hostCwd, body: cleaned, exitCode: r.exitCode))
                     }
                 } catch {
                     cont.resume(throwing: error)
@@ -900,22 +890,19 @@ final class AgentSandbox: ObservableObject, @unchecked Sendable {
     /// `/projects/<slug>` on FIRST use if it isn't the Settings default (or an
     /// already-mounted project). Runs on the exec thread (never the main
     /// thread); `bootLock` is taken only to read/update `mountedProjects`, never
-    /// held across a guest `exec`. Returns `mapped: false` only when the folder
-    /// can't be mounted (not a real dir, or the hot-swap failed) — the command
-    /// then runs in `/workspace` with the existing warning.
-    private func resolveAndMountProject(guest g: VzGuest, hostPath: String?,
-                                        defaultRoot: String) -> GuestCwd {
+    /// held across a guest `exec`. A failed mount must stop the caller before execution.
+    private func resolveAndMountProject(guest g: VzGuest, hostPath: String,
+                                        defaultRoot: String) throws -> String {
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: hostPath, isDirectory: &isDir), isDir.boolValue else {
+            throw SandboxError(message: "Workspace folder unavailable: \(hostPath)")
+        }
         let snapshot: [String: String] = {
             bootLock.lock(); defer { bootLock.unlock() }; return mountedProjects
         }()
         let r = Self.resolveGuestCwd(hostPath: hostPath, defaultRoot: defaultRoot, mounted: snapshot)
-        guard let slug = r.mountSlug, let host = r.mountHost else { return r }
-
-        // Only mount a folder that actually exists as a directory on the host.
-        var isDir: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: host, isDirectory: &isDir), isDir.boolValue else {
-            return GuestCwd(path: "/workspace", mountSlug: nil, mountHost: nil, mapped: false)
-        }
+        guard let slug = r.mountSlug, let host = r.mountHost else { return r.path }
+        let mountError = SandboxError(message: "Could not mount workspace in the sandbox: \(host)")
 
         // Serialize the actual mount so a concurrent first-use of a different
         // folder can't clobber this slug (each rebuilds the FULL share map).
@@ -924,13 +911,12 @@ final class AgentSandbox: ObservableObject, @unchecked Sendable {
             bootLock.lock(); defer { bootLock.unlock() }; return mountedProjects
         }()
         if current[slug] == host {
-            return GuestCwd(path: r.path, mountSlug: nil, mountHost: nil, mapped: true)
+            return r.path
         }
         var next = current
         next[slug] = host
         guard g.setProjectShares(next) else {
-            // Legacy guest without the projects device — fall back to /workspace.
-            return GuestCwd(path: "/workspace", mountSlug: nil, mountHost: nil, mapped: false)
+            throw mountError
         }
         // The runtime `.share` swap usually surfaces the new subdir live; if the
         // guest hasn't picked it up, an in-guest remount of the projects tag does
@@ -939,13 +925,13 @@ final class AgentSandbox: ObservableObject, @unchecked Sendable {
             _ = try? g.exec("mount -t virtiofs \(VzGuest.projectsTag) \(VzGuest.guestProjectsPath) 2>/dev/null; true",
                             timeout: 10)
             if !Self.guestHasProjectDir(g, slug: slug) {
-                return GuestCwd(path: "/workspace", mountSlug: nil, mountHost: nil, mapped: false)
+                throw mountError
             }
         }
         bootLock.lock(); mountedProjects[slug] = host; bootLock.unlock()
         record(Entry(source: .system, command: "",
                      output: "mounted \(host) at \(VzGuest.guestProjectsPath)/\(slug)", exitCode: 0, at: Date()))
-        return GuestCwd(path: r.path, mountSlug: nil, mountHost: nil, mapped: true)
+        return r.path
     }
 
     /// Ensure a chat's folder is hot-mounted at `/projects/<slug>` when a LIVE
@@ -965,7 +951,7 @@ final class AgentSandbox: ObservableObject, @unchecked Sendable {
                 return (g, root)
             }()
             guard let live else { return }        // no guest booted → mounts on first shell
-            _ = self.resolveAndMountProject(guest: live.g, hostPath: wd, defaultRoot: live.root)
+            _ = try? self.resolveAndMountProject(guest: live.g, hostPath: wd, defaultRoot: live.root)
         }
     }
 
@@ -1067,16 +1053,15 @@ final class AgentSandbox: ObservableObject, @unchecked Sendable {
                         throw SandboxError(message: L10n.format(
                             "MCP servers need the vsock guest transport: %@", why))
                     }
-                    // Only the shared folder exists in the guest; anything else
-                    // maps to /workspace rather than silently landing elsewhere.
-                    let guestCwd = Self.guestPath(hostPath: hostCwd, sharedRoot: root).path
-                    // Args map against the same mounted root as the cwd: the share follows the chat's folder.
+                    let guestCwd = try self.resolveAndMountProject(guest: g, hostPath: hostCwd, defaultRoot: root)
+                    let mounted = self.bootLock.withLock { self.mountedProjects }
                     let line = MCPCommandLine.shellEscape(command: command,
-                                                          args: Self.guestArgs(args, sharedRoot: root))
+                                                          args: Self.guestArgs(args, sharedRoot: root, mounted: mounted))
 
                     let stream = try g.openStream()
+                    // The guest agent ignores chdir errors. Check again before exec.
                     let request = GuestProtocol.Request(
-                        command: line,
+                        command: "cd \(VzGuest.shellQuote(guestCwd)) && \(line)",
                         cwd: guestCwd,
                         env: env.sorted { $0.key < $1.key }.map { (key: $0.key, value: $0.value) })
                     try stream.write(GuestProtocol.frame(.request, request.encode()))
@@ -1123,8 +1108,8 @@ final class AgentSandbox: ObservableObject, @unchecked Sendable {
             DispatchQueue.global(qos: .userInitiated).async {
                 do {
                     let (g, root) = try self.ensureBooted(image: image, workingDirectory: nil)
-                    let cwd = self.resolveAndMountProject(guest: g, hostPath: workingDirectory,
-                                                          defaultRoot: root).path
+                    let cwd = try self.resolveAndMountProject(guest: g, hostPath: workingDirectory ?? root,
+                                                              defaultRoot: root)
                     let (port, rootfs): (UInt16?, String?) = {
                         self.bootLock.lock(); defer { self.bootLock.unlock() }
                         return (self.currentSshPort, self.rootfsPath)
@@ -1152,7 +1137,7 @@ final class AgentSandbox: ObservableObject, @unchecked Sendable {
                         remoteCommand = "sh \(bootstrap)"
                     } else {
                         // The image's shell is bash (agent-shell-mlxserve Dockerfile).
-                        remoteCommand = "cd \(VzGuest.shellQuote(cwd)) 2>/dev/null; exec bash -l"
+                        remoteCommand = "cd \(VzGuest.shellQuote(cwd)) && exec bash -l"
                     }
 
                     // The mirror listens once the first net snapshot delivers

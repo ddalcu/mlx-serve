@@ -14,8 +14,8 @@ struct ModelPaletteRow: Identifiable, Equatable {
     let author: String
     /// The line under it: quant, size, engine, or the Mac it lives on.
     let detail: String
-    /// Group heading — a `LocalModelSource` title, or `networkSection`.
-    let section: String
+    var section: String
+    var isLoaded: Bool { section == ModelPalette.loadedSection }
     /// Everything a query is matched against, lowercased once at build time.
     /// Deliberately NOT the filesystem path (see `ModelPalette.filtered`).
     let searchText: String
@@ -44,11 +44,12 @@ struct ModelPaletteSection: Identifiable, Equatable {
 /// typing, chosen with the arrow keys.
 ///
 /// It offers exactly what the composer's pill offers — same `isChatPickable`
-/// filter, same `lanModels(capability: "chat")` question, same group order —
+/// filter, same `lanModels(capability: "chat")` question —
 /// because two pickers a keystroke apart that list different models is the
 /// worse half of having two.
 enum ModelPalette {
 
+    static let loadedSection = "Currently Loaded"
     /// Heading for models shared by other Macs, spelled as the pill spells it.
     static let networkSection = "On Your Network"
     /// Heading for configured upstream providers (Settings ▸ Providers).
@@ -60,27 +61,42 @@ enum ModelPalette {
 
     // MARK: - Rows
 
-    static func rows(local: [LocalModel], lan: [ModelInfo], served: [ModelInfo] = []) -> [ModelPaletteRow] {
+    static func rows(local: [LocalModel], lan: [ModelInfo], served: [ModelInfo] = [],
+                     selectedPath: String = "", serverStatus: ServerStatus = .running) -> [ModelPaletteRow] {
         let pickable = local.filter(\.isChatPickable)
         // The pill's own duplicate rule: two rows reading identically make the
         // list a coin flip, so a shared label earns its engine in the detail.
         let dupNames = LocalModel.duplicateNames(in: pickable)
-        var out: [ModelPaletteRow] = []
+        let registry = serverStatus == .running ? served.filter { $0.lanPeer == nil && $0.provider == nil } : []
+        let ggufPaths = ModelUseState.ggufPaths(local: pickable, selectedPath: selectedPath, in: registry)
+        var loaded: [ModelPaletteRow] = []
+        var other: [ModelPaletteRow] = []
+
+        func append(_ row: ModelPaletteRow, resident: Bool) {
+            guard resident else { other.append(row); return }
+            var row = row
+            row.section = loadedSection
+            loaded.append(row)
+        }
 
         for source in LocalModelSource.allCases {
             for model in pickable where model.source == source {
                 let needsEngine = dupNames.contains(model.displayLabel)
-                out.append(row(for: model, section: source.sectionTitle, needsEngine: needsEngine))
-                if let variant = model.glpVariant(in: served) {
-                    out.append(row(for: model, section: source.sectionTitle,
-                                   needsEngine: needsEngine, variant: variant))
+                let info = ModelUseState.localRow(for: model.path, name: model.name, in: registry)
+                let owner = info.flatMap { ggufPaths[$0.name] }
+                let matches = owner == nil || owner == model.path
+                let resident = matches && info?.loaded == true && info?.servesChat == true
+                append(row(for: model, section: source.sectionTitle, needsEngine: needsEngine), resident: resident)
+                if matches, let id = info?.glpID {
+                    append(row(for: model, section: source.sectionTitle, needsEngine: needsEngine,
+                               variant: GLPVariant(path: model.path, id: id)), resident: resident)
                 }
             }
         }
-        for peer in lan where peer.lanAdvertises("chat") {
-            out.append(row(forLan: peer))
+        for peer in lan where serverStatus == .running && peer.lanAdvertises("chat") {
+            append(row(forLan: peer), resident: peer.loaded && peer.provider == nil)
         }
-        return out
+        return loaded + other
     }
 
     private static func row(for model: LocalModel, section: String,

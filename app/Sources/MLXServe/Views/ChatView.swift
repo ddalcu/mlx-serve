@@ -946,18 +946,7 @@ struct SidebarClearBandBottomKey: PreferenceKey {
 
 struct ChatSidebar: View {
     @AppStorage(InterfacePrefKey.sidebarShow3D) private var sidebarShow3D = false
-
-    private enum GroupSheet: Identifiable {
-        case create(Set<UUID>)
-        case rename(UUID, String)
-
-        var id: String {
-            switch self {
-            case .create: return "create"
-            case .rename(let id, _): return id.uuidString
-            }
-        }
-    }
+    @AppStorage(InterfacePrefKey.sidebarCreateCollapsed) private var createCollapsed = false
 
     /// The one coordinate space the three band measurements share.
     ///
@@ -988,8 +977,7 @@ struct ChatSidebar: View {
     @State private var draggingRowId: UUID?
     /// The rename dialog's text.
     @State private var renameDraft = ""
-    /// The group name sheet, nil when closed.
-    @State private var groupSheet: GroupSheet?
+    @State private var renamingProject: SidebarGroups.Group?
     /// Where a shift-click ranges FROM. Moved by every plain / cmd click, left
     /// alone by shift itself so dragging a range up and down keeps re-ranging
     /// from the same origin instead of walking away from it.
@@ -1247,16 +1235,9 @@ struct ChatSidebar: View {
         // they cost no layout.
         .background(quickSwitchShortcuts)
         .background(renameDialog)
-        .sheet(item: $groupSheet) { sheet in
-            switch sheet {
-            case .create(let ids):
-                SidebarGroupSheet(title: "New Group", action: "Create", name: "") {
-                    appState.createSidebarGroup(named: $0, with: ids)
-                }
-            case .rename(let id, let name):
-                SidebarGroupSheet(title: "Rename Group", action: "Rename", name: name) {
-                    appState.sidebarGroups.rename(id, to: $0)
-                }
+        .sheet(item: $renamingProject) { project in
+            SidebarGroupSheet(name: project.name) {
+                appState.sidebarGroups.rename(project.id, to: $0)
             }
         }
         // The platform's own soft scroll edge at both ends. Not a hand-drawn
@@ -1272,15 +1253,6 @@ struct ChatSidebar: View {
     }
 
     private var destinations: some View {
-        // No Agents entry here: "Manage Agents…" lives in the composer's agent
-        // chip, next to the control it configures, and a second route to the
-        // same window only competed with the conversation list. Models is a
-        // different animal — it is not a window any more but a MODE of this
-        // one, so this row is the mode switch, not a duplicate route.
-        // Destinations above the conversation list, in one column: what the
-        // window can BE, then what you've said. Selecting any of them changes
-        // only the content area — the sidebar never rearranges itself, so the
-        // list of places stays where the eye learned it.
         VStack(spacing: 2) {
             // Starting something new (a chat, a coding CLI) is the +
             // beside the Sessions heading — one place, next to the list
@@ -1295,33 +1267,32 @@ struct ChatSidebar: View {
                 appState.chatWorkspace.isSettings ? appState.showConversation() : appState.showSettings()
             }
 
-            // The Create pages, from the SAME catalogue the discovery chips
-            // and the Tools menu iterate (`sidebarCreateItems` — a filter on
-            // `mediaItems`, so the three surfaces cannot drift). Each row is
-            // the mode switch for its generator page, exactly like Models.
-            sectionHeader("Create")
-            ForEach(ChatEmptyState.sidebarCreateItems(include3D: sidebarShow3D)) { item in
-                if case .create(let experiment) = item.action {
-                    destinationRow(item.title, icon: item.systemImage,
-                                   selected: appState.chatWorkspace.experiment == experiment) {
-                        if appState.chatWorkspace.experiment == experiment {
-                            appState.showConversation()
-                        } else {
-                            appState.showCreate(experiment)
+            Button {
+                withAnimation { createCollapsed.toggle() }
+            } label: {
+                sectionHeader("Create") {
+                    Image(systemName: createCollapsed ? "chevron.right" : "chevron.down")
+                        .font(.app(.caption).weight(.semibold))
+                        .foregroundStyle(.secondary)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityValue(createCollapsed ? Text("Collapsed") : Text("Expanded"))
+            if !createCollapsed {
+                ForEach(ChatEmptyState.sidebarCreateItems(include3D: sidebarShow3D)) { item in
+                    if case .create(let experiment) = item.action {
+                        let selected = appState.chatWorkspace.experiment == experiment
+                        destinationRow(item.title, icon: item.systemImage, selected: selected) {
+                            selected ? appState.showConversation() : appState.showCreate(experiment)
                         }
                     }
                 }
-            }
-
-            // The agent/automation cluster, below Create. A GAP on its
-            // first row instead of a heading: nothing here is a Create
-            // item, and proximity is what would say otherwise.
-            agentsRow
-                .padding(.top, 10)
-            destinationRow("Tasks", icon: "clock.badge.checkmark",
-                           selected: appState.chatWorkspace.isTasks,
-                           badge: scheduler.waitingTaskCount) {
-                appState.chatWorkspace.isTasks ? appState.showConversation() : appState.showTasks()
+                agentsRow
+                destinationRow("Tasks", icon: "clock.badge.checkmark", selected: appState.chatWorkspace.isTasks,
+                               badge: scheduler.waitingTaskCount) {
+                    appState.chatWorkspace.isTasks ? appState.showConversation() : appState.showTasks()
+                }
             }
             // No "Chats" heading here: the list carries its own section
             // headers ("Agents", "Sessions"), and one of them appears only
@@ -1524,18 +1495,15 @@ struct ChatSidebar: View {
         }
     }
 
-    /// A user group's heading: the label folds it, the + adds a chat or
-    /// terminal straight into it, a row dropped on it joins it, right-click
-    /// renames or deletes it (its rows go back to their sections).
+    /// The folder and name fold the project. The + remains reachable when folded.
     private func groupHeader(_ group: SidebarGroups.Group) -> some View {
         HStack(spacing: 4) {
             Button {
                 withAnimation { appState.sidebarGroups.toggleCollapsed(group.id) }
             } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: group.collapsed ? "chevron.right" : "chevron.down")
-                        .frame(width: 10)
-                    Image(systemName: "folder")
+                HStack(spacing: ChatMetrics.projectIconSpacing) {
+                    Image(systemName: group.collapsed ? "folder.fill" : "folder")
+                        .frame(width: ChatMetrics.projectIconWidth)
                     Text(verbatim: group.name)
                         .lineLimit(1)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -1545,17 +1513,32 @@ struct ChatSidebar: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            newSessionMenu(group: group.id)
+            .accessibilityValue(group.collapsed ? Text("Collapsed") : Text("Expanded"))
+            .help(Text(verbatim: group.root ?? L10n.text("Set Project Folder…")))
+            sidebarMenu("ellipsis", help: "More options") { projectActions(group) }
+            newSessionMenu(project: group)
         }
         .padding(.horizontal, ChatMetrics.sidebarRowInset)
         .padding(.top, 10)
         .padding(.bottom, 2)
         .onDrop(of: [.text], delegate: groupDrop(group.id))
-        .contextMenu {
-            Button { groupSheet = .rename(group.id, group.name) } label: { Text("Rename Group…")
-                .font(.app(.body)) }
-            Button(role: .destructive) { appState.deleteSidebarGroup(group.id) } label: { Text("Delete Group")
-                .font(.app(.body)) }
+        .contextMenu { projectActions(group) }
+    }
+
+    @ViewBuilder
+    private func projectActions(_ project: SidebarGroups.Group) -> some View {
+        Button { renamingProject = project } label: {
+            Label("Rename Project…", systemImage: "pencil").font(.app(.body))
+        }
+        Button {
+            DispatchQueue.main.async { _ = pickProjectFolder(for: project) }
+        } label: {
+            Label(L10n.text(project.root == nil ? "Set Project Folder…" : "Change Project Folder…"),
+                  systemImage: "folder").font(.app(.body))
+        }
+        Divider()
+        Button(role: .destructive) { appState.deleteSidebarGroup(project.id) } label: {
+            Label("Delete Project", systemImage: "trash").font(.app(.body))
         }
     }
 
@@ -1563,21 +1546,20 @@ struct ChatSidebar: View {
         SidebarGroupDrop(dragging: $draggingRowId) { appState.moveToSidebarGroup([$0], group: group) }
     }
 
-    /// "Move to Group" for a row, or for the multi-selection it sits in.
+    /// "Move to Project" for a row, or for the multi-selection it sits in.
     @ViewBuilder
     private func groupMenu(for ids: Set<UUID>, current: UUID?) -> some View {
-        Menu("Move to Group") {
+        Menu("Move to Project") {
             ForEach(appState.sidebarGroups.ordered) { group in
-                Button { appState.moveToSidebarGroup(ids, group: group.id) } label: { Text(group.name)
+                Button { appState.moveToSidebarGroup(ids, group: group.id) } label: { Text(verbatim: group.name)
                     .font(.app(.body)) }
                     .disabled(ids.count == 1 && group.id == current)
             }
             if !appState.sidebarGroups.groups.isEmpty { Divider() }
-            Button { groupSheet = .create(ids) } label: { Text("New Group…")
-                .font(.app(.body)) }
+            newProjectButton(moving: ids)
         }
         if current != nil {
-            Button { appState.moveToSidebarGroup(ids, group: nil) } label: { Text("Remove from Group")
+            Button { appState.moveToSidebarGroup(ids, group: nil) } label: { Text("Remove from Project")
                 .font(.app(.body)) }
         }
         Divider()
@@ -1592,7 +1574,7 @@ struct ChatSidebar: View {
     private func sectionHeader<T: View>(_ title: String,
                                         @ViewBuilder trailing: () -> T) -> some View {
         HStack(spacing: 4) {
-        Text(L10n.text(title))
+            Text(L10n.text(title))
                 .font(.app(.caption).weight(.semibold))
                 .foregroundStyle(.secondary)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -1605,28 +1587,65 @@ struct ChatSidebar: View {
         .padding(.bottom, 2)
     }
 
-    /// The + beside Sessions and each group: a new chat first, then the coding
-    /// CLIs (the tray's own list, shared, so the two cannot drift; DMG-only —
-    /// the App Store build can't detect or launch other apps' CLIs). A group's
-    /// + files the new row under it.
-    private func newSessionMenu(group: UUID? = nil) -> some View {
-        Menu {
+    private func newProjectButton(moving ids: Set<UUID> = []) -> some View {
+        Button {
+            DispatchQueue.main.async {
+                guard let folder = WorkspacePicker.pickFolder(prompt: L10n.text("Create Project"),
+                                                              message: L10n.text("Choose a folder for the project.")) else { return }
+                appState.createProject(at: folder, moving: ids)
+            }
+        } label: {
+            Label("New Project…", systemImage: "folder.badge.plus").font(.app(.body))
+        }
+    }
+
+    private func pickProjectFolder(for project: SidebarGroups.Group) -> Bool {
+        guard let folder = WorkspacePicker.pickFolder(prompt: L10n.text("Set Project Folder"),
+                                                      directory: project.root) else { return false }
+        appState.setProjectFolder(folder, for: project.id)
+        return true
+    }
+
+    /// Only a group from an older version needs a first folder pick. Wait for the menu to close.
+    private func startSession(in project: SidebarGroups.Group?, _ start: @escaping (UUID?) -> Void) {
+        guard let project else { start(nil); return }
+        DispatchQueue.main.async {
+            guard project.root != nil || pickProjectFolder(for: project) else { return }
+            if project.collapsed { appState.sidebarGroups.toggleCollapsed(project.id) }
+            start(project.id)
+        }
+    }
+
+    private func newSessionMenu(project: SidebarGroups.Group? = nil) -> some View {
+        sidebarMenu("plus", help: project == nil ? "New session or project" : "New session in project") {
             Button {
-                appState.showConversation()
-                appState.newChatSession(group: group)
+                startSession(in: project) { group in
+                    appState.showConversation()
+                    appState.newChatSession(group: group)
+                }
             } label: {
                 Label("New Chat", systemImage: "square.and.pencil").font(.app(.body))
             }
+            if project == nil { newProjectButton() }
             if BuildFeatures.current.cliLauncher {
                 Divider()
                 CLILauncherMenuItems(
                     detector: cliDetector,
                     serverRunning: appState.server.status == .running,
-                    openSandboxAgent: { appState.startTerminal(agentId: $0, group: group) },
-                    openHostCLI: { appState.startTerminal(hostCLI: $0, group: group) })
+                    openSandboxAgent: { agent in
+                        startSession(in: project) { appState.startTerminal(agentId: agent, group: $0) }
+                    },
+                    openHostCLI: { cli in
+                        startSession(in: project) { appState.startTerminal(hostCLI: cli, group: $0) }
+                    })
             }
-        } label: {
-            Image(systemName: "plus")
+        }
+    }
+
+    private func sidebarMenu<Items: View>(_ symbol: String, help: String,
+                                          @ViewBuilder items: () -> Items) -> some View {
+        Menu(content: items) {
+            Image(systemName: symbol)
                 .font(.app(.headline, weight: .semibold))
                 .foregroundStyle(.secondary)
                 .frame(width: 22, height: 22)
@@ -1636,7 +1655,8 @@ struct ChatSidebar: View {
         .buttonStyle(.plain)
         .menuIndicator(.hidden)
         .fixedSize()
-        .help("New chat, or a coding agent in a terminal")
+        .accessibilityLabel(L10n.text(help))
+        .help(L10n.text(help))
     }
 
     /// One conversation row, shared by both sections. `ordered` is the panel's
@@ -1678,7 +1698,7 @@ struct ChatSidebar: View {
             // Room kept for the delete button at ALL times, not only while
             // hovering: reserving it on hover reflows the title under the
             // pointer, right as you are aiming at it.
-            .padding(.leading, ChatMetrics.sidebarRowInset)
+            .padding(.leading, ChatMetrics.sidebarLabelInset(in: session.groupId))
             .padding(.trailing, ChatMetrics.sidebarRowInset + 18)
             .padding(.vertical, 5)
             // A row is as tall as what is IN it: one line matches a
@@ -1784,7 +1804,7 @@ struct ChatSidebar: View {
                         .foregroundStyle(.secondary)
                 }
             }
-            .padding(.leading, ChatMetrics.sidebarRowInset)
+            .padding(.leading, ChatMetrics.sidebarLabelInset(in: t.groupId))
             .padding(.trailing, ChatMetrics.sidebarRowInset + (t.canSuspend ? 44 : 18))
             .padding(.vertical, 5)
             .frame(maxWidth: .infinity, minHeight: ChatMetrics.sidebarButtonHeight,
@@ -2040,8 +2060,6 @@ struct ChatSidebar: View {
         .contentShape(Rectangle())
     }
 
-    /// The Agents row. A MENU, because "Agents" is two things: the agents you
-    /// can start a conversation as, and the editor for them.
     private var agentsRow: some View {
         destinationRow("Agents", icon: "person.2",
                        selected: appState.chatWorkspace.isAgents) {
@@ -2543,13 +2561,13 @@ struct ChatDetailView: View {
         }
 
         Divider()
-        Button {
-            if let picked = WorkspacePicker.pickDirectory() {
-                workingDirectoryBinding.wrappedValue = picked
-            }
-        } label: { Text("Workspace…")
-            .font(.app(.body)) }
-        .disabled(isExternalBridgeSession)
+        if session?.canPickWorkspace == true {
+            Button("Workspace…", action: pickWorkspace)
+                .font(.app(.body))
+        } else {
+            Label("Workspace", systemImage: "lock.fill")
+                .font(.app(.body))
+        }
         Text(L10n.text(session?.workingDirectory ?? "No workspace set")).font(.app(.body))
     }
 
@@ -3922,31 +3940,15 @@ struct ChatDetailView: View {
         contextUsage != nil || composerState == .generatingHere || lastOverflowNotice != nil
     }
 
-    private var workingDirectoryBinding: Binding<String?> {
-        Binding(
-            get: { appState.chatSessions.first { $0.id == sessionId }?.workingDirectory },
-            set: { newValue in
-                if let idx = appState.chatSessions.firstIndex(where: { $0.id == sessionId }) {
-                    appState.chatSessions[idx].workingDirectory = newValue
-                    // Persist the panel's grant: without a security-scoped
-                    // bookmark, a folder outside the container is unreachable
-                    // after relaunch under the App Sandbox. Resolved at the
-                    // agent-turn seam (ChatTurnEngine.runAgentTurn).
-                    let slot = SecurityScopedBookmark.workingFolderName(sessionId)
-                    if let dir = newValue {
-                        appState.agentMemory.recordDirectory(dir)
-                        SecurityScopedBookmark.store(URL(fileURLWithPath: dir), name: slot)
-                    } else {
-                        SecurityScopedBookmark.clear(name: slot)
-                    }
-                    // No eager remount: /workspace stays the Settings default
-                    // (pi/hermes live there). This chat's folder is hot-mounted
-                    // at /projects/<slug> the first time a tool runs — no VM
-                    // reboot, so live CLI sessions are never torn down. Only a
-                    // Settings default change remounts /workspace.
-                }
-            }
-        )
+    private func pickWorkspace() {
+        let id = sessionId
+        guard session?.canPickWorkspace == true,
+              let folder = WorkspacePicker.pickFolder(prompt: L10n.text("Select Working Directory")),
+              let index = appState.chatSessions.firstIndex(where: { $0.id == id && $0.canPickWorkspace }) else { return }
+        appState.chatSessions[index].workingDirectory = folder.path
+        appState.agentMemory.recordDirectory(folder.path)
+        let slot = SecurityScopedBookmark.workingFolderName(id)
+        if !SecurityScopedBookmark.store(folder, name: slot) { SecurityScopedBookmark.clear(name: slot) }
     }
 
     // MARK: - Voice Mode
