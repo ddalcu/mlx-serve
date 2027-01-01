@@ -418,6 +418,12 @@ final class MCPGuestBridgeInteropTests: XCTestCase {
 }
 
 final class GuestMCPArgTranslationTests: XCTestCase {
+    func testHotMountedProjectArgsUseTheGuestProjectDirectory() {
+        let project = "/Users/me/code/proj"
+        let paths = AgentSandbox.guestArgs([project, project + "/src", project + "2"],
+                                           sharedRoot: "/Users/me/ws", mounted: ["proj-1": project])
+        XCTAssertEqual(paths, ["/projects/proj-1", "/projects/proj-1/src", project + "2"])
+    }
 
     func testWorkspacePathsMapIntoTheGuestAndOthersPassThrough() {
         let root = "/Users/me/.mlx-serve/workspace"

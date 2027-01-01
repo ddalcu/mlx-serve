@@ -5,11 +5,12 @@
 # Qwen3-TTS, ACE-Step, and a textured res-320 Hunyuan3D job when the pack + paint/ exist.
 # [1] every model loads eviction-free, the drafter binds; [2] solo references (a dflash-engaged agent turn, a seeded
 # image); [3] all media queued at once beside both agents: valid PNG/WAV/GLB, the image byte-identical to solo, >=
-# MIX_MIN_CHATS clean turns from both agents, slowest first token < MIX_MAX_TTFT (30 s), `[gen-yield] engaged`;
+# MIX_MIN_CHATS clean turns from both agents, first token and subsequent stream gaps below MIX_MAX_TTFT and
+# MIX_MAX_GAP respectively (both default to 30 s), `[gen-yield] engaged`;
 # [4] streamed music and speech cancelled mid-generation each free the server; [5] alive, no `[mlx]` error.
 #
 #   ./tests/test_gen_chat_mix.sh [port]   # MIX_CHAT_MODEL, MIX_IMAGE_MODEL, MIX_TTS_MODEL, MIX_MUSIC_MODEL,
-#                                         # MIX_MESH_MODEL ("" skips), MIX_MAX_TTFT, MIX_MIN_CHATS
+#                                         # MIX_MESH_MODEL ("" skips), MIX_MAX_TTFT, MIX_MAX_GAP, MIX_MIN_CHATS
 #
 # SKIPs when a pack is missing or the set exceeds the box's budget (~45 GB).
 
@@ -27,6 +28,7 @@ TTS="${MIX_TTS_MODEL:-$(find_model mlx-community/Qwen3-TTS-12Hz-1.7B-Base-8bit m
 MUSIC="${MIX_MUSIC_MODEL:-$(find_model ddalcu/ACE-Step-1.5-XL-Turbo-MLX-Serve-8bit)}"
 MESH="${MIX_MESH_MODEL-$(find_model ddalcu/Hunyuan3D-2.1-MLX-Serve-8bit)}"
 MAX_TTFT="${MIX_MAX_TTFT:-30}"
+MAX_GAP="${MIX_MAX_GAP:-$MAX_TTFT}"
 MIN_CHATS="${MIX_MIN_CHATS:-3}"
 for m in "$CHAT" "$IMAGE" "$TTS" "$MUSIC"; do
   [ -n "$m" ] && [ -d "$m" ] || { echo "SKIP: a pack is missing (chat=$CHAT image=$IMAGE tts=$TTS music=$MUSIC)"; exit 0; }
@@ -57,7 +59,7 @@ api() { curl -s -m 1800 "$URL$1" "${@:2}"; }
 now() { python3 -c 'import time; print(time.time())'; }
 fail() { echo "FAIL: $*"; echo "   log: $LOG"; exit 1; }
 
-# One chat turn; prints a JSON line {ok, ttft, total, kind, tool_calls, err}.
+# One chat turn. A keepalive or an empty delta does not advance the answer.
 cat >"$TMP/turn.py" <<'PY'
 import json, sys, time, urllib.request
 url, model, kind = sys.argv[1], sys.argv[2], sys.argv[3]
@@ -73,18 +75,27 @@ else:
     body = {"model": model, "stream": True, "max_tokens": 64, "temperature": 0, "enable_thinking": False,
             "messages": [{"role": "user", "content": "Name three primary colors, comma separated."}]}
 req = urllib.request.Request(url + "/v1/chat/completions", json.dumps(body).encode(), {"Content-Type": "application/json"})
-t0 = time.time(); ttft = None; content = ""; reasoning = ""; calls = {}; finish = None; done = False; err = None
+t0 = time.monotonic()
+ttft = last = None
+max_gap = 0.0
+content = ""; reasoning = ""; calls = {}; finish = None; done = False; err = None
 try:
     with urllib.request.urlopen(req, timeout=900) as r:
         for raw in r:
             line = raw.decode("utf-8", "replace").strip()
             if not line.startswith("data: "): continue
-            if line == "data: [DONE]": done = True; break
+            if line == "data: [DONE]":
+                if last is not None: max_gap = max(max_gap, time.monotonic() - last)
+                done = True
+                break
             ch = json.loads(line[6:])["choices"]
             if not ch: continue
             d = ch[0].get("delta", {})
-            if ttft is None and (d.get("content") or d.get("reasoning_content") or d.get("tool_calls")):
-                ttft = time.time() - t0
+            if d.get("content") or d.get("reasoning_content") or d.get("tool_calls"):
+                now = time.monotonic()
+                if last is None: ttft = now - t0
+                else: max_gap = max(max_gap, now - last)
+                last = now
             content += d.get("content") or ""
             reasoning += d.get("reasoning_content") or ""
             for tc in d.get("tool_calls") or []:
@@ -102,7 +113,8 @@ if err is None:
         for c in calls.values():
             try: json.loads(c["args"] or "{}")
             except ValueError: err = "tool args not JSON: " + c["args"][:200]
-print(json.dumps({"ok": err is None, "ttft": ttft, "total": time.time() - t0, "kind": kind, "agent": sys.argv[5] if len(sys.argv) > 5 else "",
+print(json.dumps({"ok": err is None, "ttft": ttft, "max_gap": max_gap, "total": time.monotonic() - t0,
+                  "kind": kind, "agent": sys.argv[5] if len(sys.argv) > 5 else "",
                   "tool_calls": len(calls), "err": err}))
 PY
 
@@ -193,9 +205,15 @@ agent() { # name alternate-plain task
   while pending; do
     kind=agent
     [ "$2" = 1 ] && [ $((n % 2)) -eq 1 ] && kind=plain
-    python3 "$TMP/turn.py" "$URL" "$CHAT" "$kind" "$3" "$1" >"$TMP/turn_$1.json"
-    pending || break # finished after the last media job: not a mid-mix sample
-    cat "$TMP/turn_$1.json" >>"$TMP/turns_$1.jsonl"; n=$((n + 1))
+    python3 "$TMP/turn.py" "$URL" "$CHAT" "$kind" "$3" "$1" >"$TMP/turn_$1.json" || return 1
+    # A stalled turn may outlast the final job. Check its errors and timings,
+    # but count only turns that finished during the mix toward the minimum.
+    if ! pending; then
+      mv "$TMP/turn_$1.json" "$TMP/tail_$1.json"
+      return
+    fi
+    cat "$TMP/turn_$1.json" >>"$TMP/turns_$1.jsonl" || return 1
+    n=$((n + 1))
   done
 }
 : >"$TMP/turns_a.jsonl"; : >"$TMP/turns_b.jsonl"
@@ -203,7 +221,9 @@ agent a 1 "Open src/game.js and tell me what the main loop does." &
 AG_A=$!
 agent b 0 "Read package.json and list the build scripts it defines." &
 AG_B=$!
-wait "${MEDIA_PIDS[@]}" $AG_A $AG_B
+wait "${MEDIA_PIDS[@]}"
+wait "$AG_A" || fail "[3] agent a exited without a turn record"
+wait "$AG_B" || fail "[3] agent b exited without a turn record"
 cat "$TMP/turns_a.jsonl" "$TMP/turns_b.jsonl" >"$TMP/turns.jsonl"
 MIX_SECS=$(python3 -c "print(round($(now) - $MIX_START))")
 
@@ -218,21 +238,25 @@ import json
 a = json.load(open('$TMP/solo_image.json'))['data'][0]['b64_json']
 b = json.load(open('$TMP/mix_image.out'))['data'][0]['b64_json']
 raise SystemExit(0 if a == b else 1)" || fail "[3] the image changed under chat interleaving"
-python3 - "$TMP/turns.jsonl" "$MAX_TTFT" "$MIN_CHATS" <<'PY' || fail "[3] chat during the mix (turns: $TMP/turns.jsonl)"
+python3 - "$TMP/turns.jsonl" "$MAX_TTFT" "$MIN_CHATS" "$MAX_GAP" <<'PY' || fail "[3] chat during the mix (turns: $TMP/turns.jsonl)"
 import json, sys
-turns = [json.loads(l) for l in open(sys.argv[1])]
+from pathlib import Path
+during = [json.loads(l) for l in open(sys.argv[1])]
+turns = during + [json.loads(p.read_text()) for p in Path(sys.argv[1]).parent.glob("tail_?.json")]
 bad = [t for t in turns if not t["ok"]]
 for t in bad: print("   bad turn:", t)
 ttfts = [t["ttft"] for t in turns if t["ttft"] is not None]
 slow = max(ttfts, default=0.0)
-print(f"   {len(turns)} turns during the mix (agent a {sum(t['agent'] == 'a' for t in turns)}, agent b {sum(t['agent'] == 'b' for t in turns)}; "
+gap = max((t["max_gap"] for t in turns), default=0.0)
+print(f"   {len(turns)} turns started, {len(during)} completed during the mix (agent a {sum(t['agent'] == 'a' for t in during)}, agent b {sum(t['agent'] == 'b' for t in during)}; "
       f"{sum(t['kind'] == 'agent' for t in turns)} agent-shaped, "
       f"{sum(t['tool_calls'] > 0 for t in turns)} with tool calls), slowest first token {slow:.1f}s, "
-      f"slowest turn {max((t['total'] for t in turns), default=0):.1f}s")
+      f"longest stream gap {gap:.1f}s, slowest turn {max((t['total'] for t in turns), default=0):.1f}s")
 assert not bad, "a turn failed"
-assert len(turns) >= int(sys.argv[3]), f"only {len(turns)} turns landed while media ran"
-assert all(any(t["agent"] == a for t in turns) for a in "ab"), "an agent landed no turn while media ran"
+assert len(during) >= int(sys.argv[3]), f"only {len(during)} turns landed while media ran"
+assert all(any(t["agent"] == a for t in during) for a in "ab"), "an agent landed no turn while media ran"
 assert slow < float(sys.argv[2]), f"slowest first token {slow:.1f}s >= {sys.argv[2]}s"
+assert gap < float(sys.argv[4]), f"longest stream gap {gap:.1f}s >= {sys.argv[4]}s"
 PY
 tail -c +"$((MARK + 1))" "$LOG" >"$TMP/mix.log"
 grep -q "\[gen-yield\] engaged" "$TMP/mix.log" || fail "[3] no [gen-yield] engaged during the mix"

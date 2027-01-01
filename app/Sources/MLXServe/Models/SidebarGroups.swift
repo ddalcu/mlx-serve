@@ -1,9 +1,6 @@
 import Foundation
 
-/// User-made sidebar groups: named, collapsible folders over chats, agent
-/// threads and terminals. A group sits in a parent group (nil = the root) at a
-/// position among its siblings; each row names its own group. Stored in
-/// `sidebar_groups` (`SidebarStore`).
+/// Sidebar projects keep the original group IDs and row placements in `sidebar_groups`.
 struct SidebarGroups: Equatable {
 
     struct Group: Identifiable, Equatable {
@@ -12,6 +9,8 @@ struct SidebarGroups: Equatable {
         var parentId: UUID? = nil
         var position: Int
         var collapsed = false
+        /// Groups created before projects have no folder until the user assigns one.
+        var root: String?
     }
 
     private(set) var groups: [Group]
@@ -49,13 +48,47 @@ struct SidebarGroups: Equatable {
 
     /// Last among its siblings; nil when the name is blank.
     @discardableResult
-    mutating func create(_ name: String, in parent: UUID? = nil) -> UUID? {
+    mutating func create(_ name: String, in parent: UUID? = nil, root: String? = nil) -> UUID? {
         let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty else { return nil }
         let position = (children(of: parent).map(\.position).max() ?? -1) + 1
-        let group = Group(id: UUID(), name: name, parentId: parent, position: position)
+        let group = Group(id: UUID(), name: name, parentId: parent, position: position, root: root)
         groups.append(group)
         return group.id
+    }
+
+    mutating func createProject(at folder: URL) -> UUID? {
+        create(folder.lastPathComponent, root: folder.path)
+    }
+
+    func root(of id: UUID?) -> String? {
+        guard let id else { return nil }
+        return groups.first { $0.id == id }?.root
+    }
+
+    mutating func setRoot(_ id: UUID, to path: String) {
+        guard let i = groups.firstIndex(where: { $0.id == id }) else { return }
+        groups[i].root = path
+    }
+
+    /// Apply after the ordinary chat defaults. Moving an existing row never runs this.
+    func configureNewChat(_ chat: inout ChatSession, in id: UUID) {
+        chat.groupId = id
+        chat.mode = .agent
+        syncWorkspace(of: &chat)
+    }
+
+    @discardableResult
+    func syncWorkspace(of chat: inout ChatSession) -> Bool {
+        guard let root = root(of: chat.groupId), chat.workingDirectory != root else { return false }
+        chat.workingDirectory = root
+        return true
+    }
+
+    func terminalWorkspace(in id: UUID?, askingFor name: String?, pick: (String) -> String?) -> String? {
+        if let root = root(of: id) { return root }
+        guard let name else { return ChatSession.defaultWorkingDirectory }
+        return pick(name)
     }
 
     mutating func rename(_ id: UUID, to name: String) {
