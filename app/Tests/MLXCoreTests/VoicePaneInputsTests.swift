@@ -1,3 +1,4 @@
+import SwiftUI
 import XCTest
 @testable import MLXCore
 
@@ -53,5 +54,59 @@ final class VoicePaneInputsTests: XCTestCase {
         XCTAssertTrue(VoiceGenInputs.isReady(model: custom, lanModel: nil, bundleReady: false, serverModels: [row]))
         XCTAssertTrue(VoiceGenInputs.isReady(model: custom, lanModel: nil, bundleReady: true, serverModels: []))
         XCTAssertTrue(VoiceGenInputs.isReady(model: custom, lanModel: "ext/my-tts@peer", bundleReady: false, serverModels: []))
+    }
+}
+
+@MainActor
+final class VoicePaneModelPickTests: XCTestCase {
+
+    func testGeneratingWithTheModelThePaneOpenedOnKeepsIt() async throws {
+        _ = NSApplication.shared
+        let defaults = UserDefaults.standard
+        let saved = defaults.data(forKey: "audioGenSettings")
+        defer { defaults.set(saved, forKey: "audioGenSettings") }
+        var settings = AudioGenSettings()
+        settings.text = "hello"
+        settings.save()
+        let root = NSTemporaryDirectory() + "voice-pick-\(UUID().uuidString)"
+        defer { try? FileManager.default.removeItem(atPath: root) }
+
+        // Too big for any Mac, so Generate stops at the RAM warning and starts no server.
+        let id = "local/pick-\(UUID().uuidString)"
+        let server = ServerManager()
+        server.allModels = [ModelInfo(name: id, quantBits: 8, layers: 0, hiddenSize: 0, vocabSize: 0,
+                                      contextLength: 0, modelMaxTokens: 0, architecture: "some_tts",
+                                      capabilities: ["audio"], bytesOnDisk: 100_000_000_000_000,
+                                      modality: "speech")]
+        let view = VoiceGenView()
+            .environmentObject(AudioGenService())
+            .environmentObject(server)
+            .environmentObject(DownloadManager(modelsRoot: root))
+            .environmentObject(AppState(startServerAtLaunch: false))
+        let window = NSWindow(contentViewController: NSHostingController(rootView: view))
+        window.isReleasedWhenClosed = false
+        window.setContentSize(NSSize(width: 900, height: 700))
+        window.makeKeyAndOrderFront(nil)
+        defer {
+            window.attachedSheet.map { window.endSheet($0) }
+            window.close()
+        }
+        try await Task.sleep(nanoseconds: 700_000_000)
+        XCTAssertEqual(AudioGenSettings.load().modelId, "", "opening the page picks nothing")
+
+        let commandReturn = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: .command,
+            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
+            characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36))
+        var handled = false
+        for _ in 0..<50 where !handled {
+            handled = window.performKeyEquivalent(with: commandReturn)
+            try await Task.sleep(nanoseconds: 200_000_000)
+        }
+
+        XCTAssertTrue(handled, "Generate never took the key")
+        XCTAssertEqual(AudioGenSettings.load().modelId, id)
+        XCTAssertEqual(AudioGenSettings.load().resolvedModel(models: server.allModels) { _ in true }.id, id,
+                       "a pack downloaded later does not take over")
     }
 }

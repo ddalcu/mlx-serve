@@ -153,7 +153,7 @@ struct VoiceGenView: View {
     @State private var phononError: String?
     /// Selected network model's routing id (`<model>@<peer>`); nil = local.
     @State private var lanModel: String? = nil
-    /// Only a pick from the chooser is saved as the model.
+    /// Only a model picked in the chooser or generated with is saved.
     @State private var modelPicked = false
     @State private var refAudioURL: URL? = nil
 
@@ -731,6 +731,7 @@ struct VoiceGenView: View {
             keepResident: keepResident,
             lanModelId: lanModel
         )
+        modelPicked = true
         persist()
         let total = RAMChecker.totalGB
         let needed = model.approxRAMGB
