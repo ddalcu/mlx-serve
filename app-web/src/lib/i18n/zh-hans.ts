@@ -521,6 +521,8 @@ const ZH: Record<string, string> = {
   Frames: "帧数",
   "Each model loading now: phase, done of total and seconds left":
     "正在加载的每个模型：阶段、已完成/总数与剩余秒数",
+  "Drafted tokens the model kept, of those put before it": "交给模型验证的草稿 token 中被保留的比例",
+  "Drafts kept, %": "草稿保留率 %",
   "Free a model's memory now": "立即释放某个模型占用的内存",
   French: "法语",
   "From a depth map": "从深度图生成",
@@ -528,6 +530,7 @@ const ZH: Record<string, string> = {
   "From a pose skeleton": "从姿态骨架生成",
   "From an attached first frame": "从附加的首帧生成",
   "From an edge map": "从边缘图生成",
+  "From drafts": "来自草稿",
   "Futuristic laser blast, sharp energy pulse, stereo movement, arcade style":
     "未来感激光爆破，尖锐的能量脉冲，立体声移动，街机风格",
   "GPU utilization": "GPU 利用率",
@@ -738,6 +741,7 @@ const ZH: Record<string, string> = {
   "Missing base64 media.": "缺少 base64 媒体。",
   Mode: "模式",
   Model: "模型",
+  "Model's own": "模型自身",
   "Model default": "模型默认值",
   "Model details, template and parameters": "模型详情、模板与参数",
   "Model loaded · Server online": "模型已加载 · 服务器在线",
@@ -1163,6 +1167,8 @@ const ZH: Record<string, string> = {
     "按钮、链接和选中消息气泡的着色。",
   "Toggle sidebar": "切换侧边栏",
   "Tokenize a string": "对字符串分词",
+  "Tokens a request gets from one decode step: one of the model's own and the drafts it kept": "一个请求每个解码步得到的 token 数：模型自身的一个，加上被保留的草稿",
+  "Tokens a round": "每轮 token 数",
   "Tool %@ is not available in this web client.": "此网页客户端不支持工具 %@。",
   "Tool arguments must be an object.": "工具参数必须为对象。",
   "Tool call is too large.": "工具调用过大。",

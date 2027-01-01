@@ -12,6 +12,7 @@ const scheduler_mod = @import("server_root").mlx_scheduler;
 const finishSlot = scheduler_mod.finish.finishSlot;
 const Scheduler = @import("../../../host/gpu_thread/scheduler.zig").Scheduler;
 const Slot = @import("../slot.zig").Slot;
+const Drafts = @import("../../../host/metrics/metrics.zig").Drafts;
 const Planner = scheduler_mod.Planner;
 
 /// What `runPrefill` arms in a slot's Generator init options.
@@ -177,11 +178,12 @@ pub fn publishFirstToken(slot: *Slot) void {
     if (gen.done or gen.completion_tokens != 0 or slot.logprobs_n > 0 or gen.sampling.constraint != null) return;
     const t1 = gen.next_token_id;
     if (t1 == 0 or generate_mod.isEosId(t1, slot.eos_token_ids)) return;
-    slot.pushTokenWithLogprob(t1, null);
+    slot.push(t1, null);
     slot.early_first = t1;
 }
 
-pub fn publishSpeculativeBlock(sch: *Scheduler, slot: *Slot, gen: *Generator, tokens: []const u32) void {
+/// Publishes one decode step's `tokens`: the model's own, then what it kept of `drafts`.
+pub fn publishSpeculativeBlock(sch: *Scheduler, slot: *Slot, gen: *Generator, tokens: []const u32, drafts: Drafts) void {
     if (gen.mtp != null and tokens.len > 0) {
         plannerOutputClock(slot, gen);
     }
@@ -189,24 +191,22 @@ pub fn publishSpeculativeBlock(sch: *Scheduler, slot: *Slot, gen: *Generator, to
     // it incrementally so streaming, cancellation, EOS and usage all observe
     // the same per-token boundary. The generator-side cap guarantees max_tokens
     // cannot land before the returned block ends.
-    for (tokens, 0..) |t, i| {
+    var sent: usize = 0;
+    const ends: ?[]const u8 = for (tokens) |t| {
         if (slot.cancelled.load(.acquire)) {
-            if (gen.mtp != null) log.debug("[mtp-publish] cancelled after round: discarded={d}\n", .{tokens.len - i});
-            return;
+            if (gen.mtp != null) log.debug("[mtp-publish] cancelled after round: discarded={d}\n", .{tokens.len - sent});
+            break null;
         }
-        if (generate_mod.isEosId(t, slot.eos_token_ids)) {
-            finishSlot(sch, slot, "stop");
-            return;
-        }
-        slot.pushToken(t);
+        if (generate_mod.isEosId(t, slot.eos_token_ids)) break "stop";
+        slot.push(t, null);
+        sent += 1;
         slot.completion_tokens += 1;
         if (t != 0) slot.was_pad_only = false;
-        if (slot.completion_tokens >= slot.max_tokens) {
-            finishSlot(sch, slot, "length");
-            return;
-        }
-    }
-    std.debug.assert(slot.completion_tokens == gen.completion_tokens);
+        if (slot.completion_tokens >= slot.max_tokens) break "length";
+    } else null;
+    slot.countStep(drafts, sent);
+    if (ends) |reason| return finishSlot(sch, slot, reason);
+    std.debug.assert(sent < tokens.len or slot.completion_tokens == gen.completion_tokens);
 }
 
 // ── tests ──

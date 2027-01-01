@@ -3,7 +3,7 @@
   import DataTable, { type Cell } from "../components/DataTable.svelte";
   import Meter from "../components/Meter.svelte";
   import type { App } from "../lib/app.svelte";
-  import { number, modelTotals, rangeRows, rateSeries, windowTotals, type Numbers } from "../lib/core/monitor-history";
+  import { draftSeries, number, modelTotals, rangeRows, rateSeries, windowTotals, type DraftFigures, type Numbers } from "../lib/core/monitor-history";
   import { bytes, fmt, level } from "../lib/format";
   import { displayName, N, t } from "../lib/i18n/i18n";
   import { RANGES } from "../lib/state/monitor-workspace.svelte";
@@ -66,11 +66,22 @@
   const samples = $derived(ws.doc.samples);
   const live = $derived(ws.range === 60000);
   const series = (key: string) => rateSeries(samples, key, from, now, 60);
-  const liveSeries = (key: "decode" | "prefill") => Array.from({ length: 60 }, (_, i) => ws.liveChart.find((s) => s.t === from + (i + 1) * 1000)?.[key] ?? null);
+  const liveSeconds = $derived(Array.from({ length: 60 }, (_, i) => ws.liveChart.find((s) => s.t === from + (i + 1) * 1000)));
+  const liveSeries = (key: "decode" | "prefill") => liveSeconds.map((s) => s?.[key] ?? null);
+  const decode = $derived(live ? liveSeries("decode") : series("generation_tokens_total"));
+  const figures = $derived(live ? liveSeconds.map((s) => s?.drafts) : draftSeries(samples, from, now, 60));
+  const drafts = (key: keyof DraftFigures) => figures.map((f) => f?.[key] ?? null);
+  const accepted = $derived(drafts("accepted"));
+  const drafted = $derived(accepted.some((v) => v !== null));
+  const own = $derived.by(() => {
+    if (!drafted) return undefined;
+    const share = drafts("share");
+    return decode.map((v, i) => (!v ? v : share[i] == null ? null : v * (1 - share[i])));
+  });
   const failed = $derived(["requests_failed_total", "requests_rejected_total", "requests_cancelled_total"].map(series));
   const errors = $derived(failed[0]!.map((_, i) => (failed.some((s) => s[i] === null) ? null : failed.reduce((a, s) => a + (s[i] as number), 0) * 60)));
-  const hint = (id: string) =>
-    t("%@ · point at a chart or use ← / → to inspect", [ws.range === 60000 && (id === "decode" || id === "prefill") ? t("Live phase rates, one-second samples") : t("Completed-counter rates over wall time, 60 buckets")]);
+  const inspect = (what: string) => t("%@ · point at a chart or use ← / → to inspect", [what]);
+  const hint = (id: string) => inspect(ws.range === 60000 && (id === "decode" || id === "prefill") ? t("Live phase rates, one-second samples") : t("Completed-counter rates over wall time, 60 buckets"));
   const summary = (totals: Numbers) => t("%@ ok · %@ failed · %@ rejected · %@ cancelled", [fmt(totals.requests_success_total), fmt(totals.requests_failed_total), fmt(totals.requests_rejected_total), fmt(totals.requests_cancelled_total)]);
   const sessionRows = $derived(
     (ws.feed?.sessions ?? [])
@@ -146,7 +157,11 @@
     </div>
     <p id="monitor-chart-note" class="section-description">{new Date(from).toLocaleTimeString()} – {new Date(now).toLocaleTimeString()}</p>
     <div class="monitor-charts">
-      <ChartCard id="decode" label={live ? t("Decode tok/s") : t("Generated tok/s")} values={live ? liveSeries("decode") : series("generation_tokens_total")} {from} to={now} description={hint("decode")} />
+      <ChartCard id="decode" label={live ? t("Decode tok/s") : t("Generated tok/s")} values={decode} {own} {from} to={now} description={hint("decode")} />
+      {#if drafted}
+        <ChartCard id="round" label={t("Tokens a round")} values={drafts("round")} {from} to={now} description={inspect(t("Tokens a request gets from one decode step: one of the model's own and the drafts it kept"))} />
+        <ChartCard id="accepted" label={t("Drafts kept, %")} values={accepted} {from} to={now} description={inspect(t("Drafted tokens the model kept, of those put before it"))} />
+      {/if}
       <ChartCard id="prefill" label={t("Prefill tok/s")} values={live ? liveSeries("prefill") : series("prefill_tokens_total")} {from} to={now} description={hint("prefill")} />
       <ChartCard id="requests" label={t("Successful requests / min")} values={series("requests_success_total").map((n) => (n === null ? null : n * 60))} {from} to={now} description={hint("requests")} />
       <ChartCard id="errors" label={t("Failed + rejected + cancelled / min")} values={errors} {from} to={now} description={hint("errors")} />

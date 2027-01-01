@@ -59,7 +59,7 @@ async function fetchMonitorFeed(client: Client, signal?: AbortSignal): Promise<F
     );
   }
   const counters = Object.fromEntries(
-      HISTORY_KEYS.map((k) => [k, number(record(raw.counters)[k])]),
+      HISTORY_KEYS.filter((k) => !k.startsWith("draft_tokens_")).map((k) => [k, number(record(raw.counters)[k])]),
     ),
     gauges = Object.fromEntries(
       GAUGES.map((k) => [k, number(record(raw.gauges)[k])]),
@@ -130,6 +130,9 @@ async function fetchMonitorFeed(client: Client, signal?: AbortSignal): Promise<F
         ];
       })
     : null;
+  // Told by where a draft came from; a server that tells nothing has none we know of.
+  for (const k of ["draft_tokens_kept", "draft_tokens_offered"])
+    counters[k + "_total"] = Object.values(record(raw[k])).reduce<number>((sum, v) => sum + (number(v) ?? 0), 0);
   return { counters, gauges, histograms, sessions };
 }
 

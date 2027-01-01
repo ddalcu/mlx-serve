@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **See what drafts bring**: Monitoring stacks its speed chart into the model's own tokens and those from drafts, and charts tokens a round and the share of drafts kept. `/metrics` counts the same live (`mlx_serve:decode_steps_total`, `mlx_serve:draft_tokens_offered_total`, `mlx_serve:draft_tokens_kept_total`).
+
 ## v27.1.1 — Bigger models. Faster answers.
 
 ![MLX-Serve v27.1.1 — Panda holding sushi and a wave. Qwen4 35B on a 24 GB Mac, HY4.1 Flash on a 96 GB Mac. Sushi is back. Meet Splash.](https://raw.githubusercontent.com/ddalcu/mlx-serve/main/media/v27.1.1/banner.png)

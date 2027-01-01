@@ -5,10 +5,11 @@
 //!
 //!   * OFF  — metrics checks per request, never per token.
 //!            No allocation, no atomics, no work. Unmeasurable.
-//!   * ON   — relaxed atomic adds at request end and once per accepted token
-//!            event at the stream sink. The inference thread never blocks on the
-//!            metrics subsystem. Gauges are sampled on a separate thread;
-//!            `/metrics` renders on the scrape connection thread.
+//!   * ON   — relaxed atomic adds at request end, once per accepted token
+//!            event at the stream sink and once per decode step. The
+//!            inference thread never blocks on the metrics subsystem.
+//!            Gauges are sampled on a separate thread; `/metrics` renders
+//!            on the scrape connection thread.
 //!
 //! Thread-safety: every write is `std.atomic.Value(u64)` with `.monotonic`
 //! (relaxed) ordering. Writers are N connection threads + the inference
@@ -100,6 +101,21 @@ pub const ModelUsage = struct {
 // ---------------------------------------------------------------------------
 // Metrics — the single global struct allocated when --metrics is on
 // ---------------------------------------------------------------------------
+
+/// The drafts one decode step puts before the model; none = a plain step.
+pub const Drafts = struct {
+    offered: u32 = 0,
+    source: Source = .drafter,
+
+    /// `copy`: a continuation found in the context or the recall record, no drafter's work.
+    pub const Source = enum { drafter, copy };
+};
+
+/// Every decode step says one word of the model's own: a `round` checks drafts beside it, a `plain` step has none.
+pub const StepKind = enum { round, plain };
+
+/// Words by who wrote them: one a step the model's own, the rest drafts it kept.
+pub const Words = struct { rounds: u64 = 0, plain: u64 = 0, offered: u64 = 0, kept: u64 = 0 };
 
 /// All instrumented metrics for one mlx-serve instance.
 /// Zero-allocation after init; every field is a lock-free primitive.
@@ -214,6 +230,10 @@ pub const Metrics = struct {
     /// Brackets of `finish.moveSlotTokens`; `liveGenerationTokens` retakes a sample that overlaps one.
     token_moves_begun: std.atomic.Value(u64) = .init(0),
     token_moves_done: std.atomic.Value(u64) = .init(0),
+    /// `addWords`. Once a request has ended its steps and its kept drafts sum to its `generation_tokens_decoded_total`.
+    draft_tokens_offered_total: std.EnumArray(Drafts.Source, Counter) = .initFill(Counter.init()),
+    draft_tokens_kept_total: std.EnumArray(Drafts.Source, Counter) = .initFill(Counter.init()),
+    decode_steps_total: std.EnumArray(StepKind, Counter) = .initFill(Counter.init()),
 
     pub fn init() Metrics {
         return .{
@@ -412,6 +432,14 @@ pub const Metrics = struct {
         u.media_ns.add(ns);
     }
 
+    /// Counted while a request writes, once a decode step.
+    pub fn addWords(self: *Metrics, source: Drafts.Source, n: Words) void {
+        self.decode_steps_total.getPtr(.round).add(n.rounds);
+        self.decode_steps_total.getPtr(.plain).add(n.plain);
+        self.draft_tokens_offered_total.getPtr(source).add(n.offered);
+        self.draft_tokens_kept_total.getPtr(source).add(n.kept);
+    }
+
     pub fn beginTokenMove(self: *Metrics) void {
         _ = self.token_moves_begun.fetchAdd(1, .seq_cst);
     }
@@ -494,6 +522,9 @@ pub fn renderPrometheus(m: *const Metrics, w: *std.Io.Writer) !void {
         if (name.len == 0) continue;
         try w.print("mlx_serve:decode_serial_total{{reason=\"{s}\"}} {d}\n", .{ name, m.decode_serial_total[i].load() });
     }
+    try writeLabelled(w, Drafts.Source, "source", "mlx_serve:draft_tokens_offered_total", "Drafted tokens put before the model, by where the draft came from", &m.draft_tokens_offered_total);
+    try writeLabelled(w, Drafts.Source, "source", "mlx_serve:draft_tokens_kept_total", "Drafted tokens the model kept: the part of generation_tokens_decoded_total that drafts wrote, by where the draft came from", &m.draft_tokens_kept_total);
+    try writeLabelled(w, StepKind, "kind", "mlx_serve:decode_steps_total", "Decode steps of the requests, one token of the model's own each: rounds that verified drafts, and plain steps", &m.decode_steps_total);
 
     // --- Latency histograms (nanoseconds → seconds) ---
     try writeHistogram(w, "vllm:time_to_first_token_seconds", "Time to first token in seconds", &m.ttft_ns, ns_to_s);
@@ -696,7 +727,11 @@ pub fn renderJson(m: *const Metrics, sessions: []const Session, w: *std.Io.Write
         try w.print("{s}\"{s}\":{d}", .{ if (first) "" else ",", name, m.decode_serial_total[i].load() });
         first = false;
     }
-    try w.print("}},\"histograms\":{{", .{});
+    try w.print("}},", .{});
+    try writeLabelledJson(w, Drafts.Source, "draft_tokens_offered", &m.draft_tokens_offered_total);
+    try writeLabelledJson(w, Drafts.Source, "draft_tokens_kept", &m.draft_tokens_kept_total);
+    try writeLabelledJson(w, StepKind, "decode_steps", &m.decode_steps_total);
+    try w.print("\"histograms\":{{", .{});
 
     try writeHistogramJson(w, "time_to_first_token_seconds", &m.ttft_ns, ns_to_s);
     try w.print(",", .{});
@@ -758,6 +793,18 @@ fn writeCounter(w: *std.Io.Writer, name: []const u8, help: []const u8, value: u6
     try w.print("# HELP {s} {s}\n", .{ name, help });
     try w.print("# TYPE {s} counter\n", .{name});
     try w.print("{s} {d}\n\n", .{ name, value });
+}
+
+/// One series for each value of the label.
+fn writeLabelled(w: *std.Io.Writer, comptime Label: type, label: []const u8, name: []const u8, help: []const u8, counters: *const std.EnumArray(Label, Counter)) !void {
+    try w.print("# HELP {s} {s}\n# TYPE {s} counter\n", .{ name, help, name });
+    for (std.enums.values(Label)) |v| try w.print("{s}{{{s}=\"{s}\"}} {d}\n", .{ name, label, @tagName(v), counters.getPtrConst(v).load() });
+}
+
+fn writeLabelledJson(w: *std.Io.Writer, comptime Label: type, name: []const u8, counters: *const std.EnumArray(Label, Counter)) !void {
+    try w.print("\"{s}\":{{", .{name});
+    for (std.enums.values(Label), 0..) |v, i| try w.print("{s}\"{s}\":{d}", .{ if (i == 0) "" else ",", @tagName(v), counters.getPtrConst(v).load() });
+    try w.print("}},", .{});
 }
 
 fn writeGauge(w: *std.Io.Writer, name: []const u8, help: []const u8, value: u64) !void {
@@ -1276,6 +1323,30 @@ test "ngram_warm_bytes is a zero-when-off gauge on both surfaces" {
     var pw: std.Io.Writer = .fixed(&pbuf);
     try renderPrometheus(&m, &pw);
     try testing.expect(std.mem.indexOf(u8, pbuf[0..pw.end], "mlx_serve:ngram_warm_bytes 17179869184") != null);
+}
+
+test "the words drafts wrote and the model's own steps are labelled series on both surfaces, 0 without drafts" {
+    const testing = std.testing;
+    var m = Metrics.init();
+    m.addWords(.copy, .{ .rounds = 2, .offered = 9, .kept = 5 });
+    m.addWords(.drafter, .{ .plain = 3 });
+
+    var buf: [64 * 1024]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try renderPrometheus(&m, &w);
+    for ([_][]const u8{
+        "# TYPE mlx_serve:draft_tokens_kept_total counter\nmlx_serve:draft_tokens_kept_total{source=\"drafter\"} 0\nmlx_serve:draft_tokens_kept_total{source=\"copy\"} 5\n",
+        "# TYPE mlx_serve:draft_tokens_offered_total counter\nmlx_serve:draft_tokens_offered_total{source=\"drafter\"} 0\nmlx_serve:draft_tokens_offered_total{source=\"copy\"} 9\n",
+        "# TYPE mlx_serve:decode_steps_total counter\nmlx_serve:decode_steps_total{kind=\"round\"} 2\nmlx_serve:decode_steps_total{kind=\"plain\"} 3\n",
+    }) |lines| try testing.expect(std.mem.indexOf(u8, buf[0..w.end], lines) != null);
+
+    var jbuf: [64 * 1024]u8 = undefined;
+    var jw: std.Io.Writer = .fixed(&jbuf);
+    try renderJson(&m, &.{}, &jw);
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, jbuf[0..jw.end], .{});
+    defer parsed.deinit();
+    for ([_]struct { []const u8, []const u8, i64 }{ .{ "draft_tokens_offered", "copy", 9 }, .{ "draft_tokens_kept", "copy", 5 }, .{ "draft_tokens_kept", "drafter", 0 }, .{ "decode_steps", "round", 2 }, .{ "decode_steps", "plain", 3 } }) |c|
+        try testing.expectEqual(c[2], parsed.value.object.get(c[0]).?.object.get(c[1]).?.integer);
 }
 
 test "decode_serial_total carries one labelled series per serial reason, never ok" {

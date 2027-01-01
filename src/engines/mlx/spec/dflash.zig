@@ -1021,6 +1021,7 @@ pub fn dflashVerify(self: *Generator, allocator: std.mem.Allocator, r: VerifyIn)
     return DrafterStepResult{
         .tokens = tokens,
         .accepted_tokens = accepted,
+        .drafts = .{ .offered = m },
     };
 }
 
@@ -1080,7 +1081,7 @@ pub fn dflashCopyRound(self: *Generator, allocator: std.mem.Allocator, t1: u32, 
     defer _ = mlx.mlx_array_free(draft_ids);
     self.dflash_round_width = m;
     const suffix = f.suffix;
-    const res = try self.dflashVerify(allocator, .{
+    var res = try self.dflashVerify(allocator, .{
         .t1 = t1,
         .m = m,
         .m_draft = m,
@@ -1095,6 +1096,7 @@ pub fn dflashCopyRound(self: *Generator, allocator: std.mem.Allocator, t1: u32, 
         .sel_path = null,
         .draft_q = .{ .ctx = null },
     });
+    res.drafts.source = .copy;
     if (!from_record) pol.copy.observe(suffix, m, res.accepted_tokens);
     if (from_record) {
         if (self.recall) |*rd| rd.observe(@intCast(m), @intCast(res.accepted_tokens), self.recall_round);
@@ -1766,6 +1768,7 @@ test "dflash: nextDflash greedy equals serial decode, invariants exact each roun
             // would make the remaining equality checks compare serial decode
             // with itself and gut the default-on draft-quantization guard.
             try testing.expect(last or gen.dflash_attempted != attempts_before);
+            try testing.expect(last or res.drafts.offered >= res.tokens.len - 1);
             try testing.expectEqual(prompt.len + gen.generated_ids.items.len - gen.unforwarded_tail, gen.ctx.cache.step);
             try testing.expectEqual(gen.ctx.cache.step, gen.dflash_ctx.?.absLen());
         }

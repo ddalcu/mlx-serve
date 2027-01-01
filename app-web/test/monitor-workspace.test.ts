@@ -87,12 +87,29 @@ describe("MonitorWorkspace", () => {
       expect(asked()).toBe(before);
     });
 
+    it("reads an answer without any metric as none, not as a server without drafts", async () => {
+      const api = mockApi();
+      api.state.metrics = {};
+      ui = await mountApp({ api });
+      await vi.waitFor(() => expect(home().status).toMatch(/^Metrics are disabled/));
+      expect(home().feed).toBe(null);
+    });
+
     it("keeps asking a server that is not the page's own", async () => {
       ui = await mountApp();
       home().server = { ...home().server!, url: "http://elsewhere:9" };
       home().failed(failure(503, "unsupported"));
       expect(home().status).toBe("Metrics are disabled or unavailable on this server.");
     });
+  });
+
+  it("adds up a draft's sources, and reads a server that tells of none as without drafts", async () => {
+    const api = mockApi();
+    api.state.metrics = { counters: { generation_tokens_decoded_total: 9 }, draft_tokens_offered: { drafter: 7, copy: 4 }, draft_tokens_kept: { drafter: 3, copy: 2 } };
+    ui = await mountApp({ api });
+    await vi.waitFor(() => expect(home().feed?.counters).toMatchObject({ generation_tokens_decoded_total: 9, draft_tokens_offered_total: 11, draft_tokens_kept_total: 5 }));
+    api.state.metrics = { counters: { requests_success_total: 3 } };
+    await vi.waitFor(() => expect(home().feed?.counters).toMatchObject({ requests_success_total: 3, draft_tokens_offered_total: 0, draft_tokens_kept_total: 0 }), { timeout: 3000 });
   });
 
   it("polls a server that has metrics and shows its models", async () => {

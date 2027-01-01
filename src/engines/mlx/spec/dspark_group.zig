@@ -112,7 +112,7 @@ fn runGroupTickInner(sch: *Scheduler, group: []*Slot) !void {
                 allocs[n] = slot.allocator;
                 n += 1;
             },
-            .emitted => |tok| publishSpeculativeBlock(sch, slot, gen, &.{tok}),
+            .emitted => |tok| publishSpeculativeBlock(sch, slot, gen, &.{tok}, .{}),
             .done => finishSlot(sch, slot, gen.finish_reason),
         }
     }
@@ -122,7 +122,7 @@ fn runGroupTickInner(sch: *Scheduler, group: []*Slot) !void {
     try modules.call("dspark_group_round", .{ gens[0..n], allocs[0..n], results[0..n] });
     for (live[0..n], gens[0..n], results[0..n]) |slot, gen, r| {
         defer slot.allocator.free(r.tokens);
-        publishSpeculativeBlock(sch, slot, gen, r.tokens);
+        publishSpeculativeBlock(sch, slot, gen, r.tokens, r.drafts);
     }
 }
 
@@ -268,7 +268,7 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
     for (gens, states[0..n], drafts[0..n], kinds[0..n], 0..) |gen, st, d, kind, k| {
         if (drafted) try dsv41_mod.finishVerify(mdl, gpa, st, accepted[k] + 1);
         const tokens = try allocs[k].dupe(u32, d.ids[0 .. accepted[k] + 1]);
-        out[k] = (try gen.commitDsparkRound(allocs[k], .{ .tokens = tokens, .accepted = accepted[k], .next_token = next[k] }, st.n)).?;
+        out[k] = (try gen.commitDsparkRound(allocs[k], .{ .tokens = tokens, .accepted = accepted[k], .next_token = next[k] }, st.n, .{ .offered = @intCast(d.len), .source = if (kind == .copy) .copy else .drafter })).?;
         done += 1;
         switch (kind) {
             .stage => {

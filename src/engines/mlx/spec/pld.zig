@@ -11,6 +11,7 @@ const ssmSnapshot = transformer_mod.ssmSnapshot;
 const ssmSnapshotDeinit = transformer_mod.ssmSnapshotDeinit;
 const ssmRestore = transformer_mod.ssmRestore;
 const Generator = @import("../generate/generator.zig").Generator;
+const Drafts = @import("../../../host/metrics/metrics.zig").Drafts;
 const RUNTIME_GATE_MIN_PER_DRAFT_RATE = @import("gates.zig").RUNTIME_GATE_MIN_PER_DRAFT_RATE;
 const SPEC_REENABLE_INTERVAL = @import("gates.zig").SPEC_REENABLE_INTERVAL;
 const YIELD_GATE_MIN_YIELD = @import("gates.zig").YIELD_GATE_MIN_YIELD;
@@ -107,6 +108,8 @@ pub const PldStepResult = struct {
     /// Whether n-gram lookup found a candidate this step. False means PLD
     /// degraded to a single regular forward (no speculative work done).
     used_lookup: bool,
+    /// As `DrafterStepResult.drafts`.
+    drafts: Drafts = .{},
 };
 
 pub fn nextPld(
@@ -612,6 +615,7 @@ pub fn nextPld(
         .tokens = tokens,
         .accepted_tokens = accepted,
         .used_lookup = true,
+        .drafts = .{ .offered = m, .source = .copy },
     };
 }
 

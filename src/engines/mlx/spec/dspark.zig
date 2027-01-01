@@ -17,6 +17,7 @@ const Tokenizer = tokenizer_mod.Tokenizer;
 const testing = std.testing;
 const Constraint = @import("../grammar/constraint.zig").Constraint;
 const DrafterStepResult = @import("drafter.zig").DrafterStepResult;
+const Drafts = @import("../../../host/metrics/metrics.zig").Drafts;
 const Generator = @import("../generate/generator.zig").Generator;
 const ForwardCtx = @import("../forward_ctx.zig").ForwardCtx;
 const modules = @import("../modules/call.zig");
@@ -276,6 +277,11 @@ fn noteNative(self: *Generator, plan: NativePlan, verified: u32, accepted: u32) 
     }
 }
 
+/// The drafts of a round of `rows` verify rows: `copy` where it was handed one, else the drafter's block.
+fn draftsOf(rows: u32, copy: []const u32) Drafts {
+    return .{ .offered = rows -| 1, .source = if (copy.len > 0) .copy else .drafter };
+}
+
 /// A sampled round of the served plugin's drafter: the plugin drafts from its own law (or verifies the copy, point
 /// masses), the engine accepts under the request's sampling, the plugin keeps what was accepted.
 fn nativeSampledRound(self: *Generator, allocator: std.mem.Allocator, plan: NativePlan, ask: plugin_driver.RoundAsk) !?DrafterStepResult {
@@ -299,7 +305,7 @@ fn nativeSampledRound(self: *Generator, allocator: std.mem.Allocator, plan: Nati
     const tokens = try allocator.dupe(u32, ids[0 .. 1 + verdict.accepted]);
     errdefer allocator.free(tokens);
     noteNative(self, plan, v.round.rows -| 1, drawn.accepted);
-    return self.commitDsparkRound(allocator, .{ .tokens = tokens, .accepted = verdict.accepted, .next_token = verdict.next_token }, @intCast(position));
+    return self.commitDsparkRound(allocator, .{ .tokens = tokens, .accepted = verdict.accepted, .next_token = verdict.next_token }, @intCast(position), draftsOf(v.round.rows, ask.copy));
 }
 
 /// Whether `self`'s next round can run in a group round of a served drafter: a request at the spec invariant that is no
@@ -379,7 +385,7 @@ pub fn nativeGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
                 errdefer alloc.free(tokens);
                 noteNative(gen, plans[k], r.rows -| 1, r.accepted);
                 gen.dspark_group_rounds += 1;
-                res.* = (try gen.commitDsparkRound(alloc, .{ .tokens = tokens, .accepted = r.accepted, .next_token = r.next_token }, @intCast(r.position))).?;
+                res.* = (try gen.commitDsparkRound(alloc, .{ .tokens = tokens, .accepted = r.accepted, .next_token = r.next_token }, @intCast(r.position), draftsOf(r.rows, step_asks[k].copy))).?;
             }
             return;
         }
@@ -495,7 +501,7 @@ pub fn nativeGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
         errdefer alloc.free(tokens);
         noteNative(gen, plans[k], v.round.rows -| 1, drawn[k].accepted);
         gen.dspark_group_rounds += 1;
-        res.* = (try gen.commitDsparkRound(alloc, .{ .tokens = tokens, .accepted = verdicts[k].accepted, .next_token = verdicts[k].next_token }, @intCast(ctxs[k].cache.step))).?;
+        res.* = (try gen.commitDsparkRound(alloc, .{ .tokens = tokens, .accepted = verdicts[k].accepted, .next_token = verdicts[k].next_token }, @intCast(ctxs[k].cache.step), draftsOf(v.round.rows, asks[k].copy))).?;
     }
 }
 
@@ -586,7 +592,7 @@ fn nativeRound(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepResu
             const tokens = try allocator.dupe(u32, r.tokens[0..r.n]);
             errdefer allocator.free(tokens);
             noteNative(self, plan, r.rows -| 1, r.accepted);
-            return self.commitDsparkRound(allocator, .{ .tokens = tokens, .accepted = r.accepted, .next_token = r.next_token }, @intCast(r.position));
+            return self.commitDsparkRound(allocator, .{ .tokens = tokens, .accepted = r.accepted, .next_token = r.next_token }, @intCast(r.position), draftsOf(r.rows, copy_slice));
         }
     }
     if (self.dspark_stochastic) return nativeSampledRound(self, allocator, plan, ask);
@@ -594,7 +600,7 @@ fn nativeRound(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepResu
     const tokens = try allocator.dupe(u32, r.tokens[0..r.n]);
     errdefer allocator.free(tokens);
     noteNative(self, plan, r.rows -| 1, r.accepted);
-    return self.commitDsparkRound(allocator, .{ .tokens = tokens, .accepted = r.accepted, .next_token = r.next_token }, @intCast(r.position));
+    return self.commitDsparkRound(allocator, .{ .tokens = tokens, .accepted = r.accepted, .next_token = r.next_token }, @intCast(r.position), draftsOf(r.rows, ask.copy));
 }
 
 /// One DSpark round on the DeepSeek-V4/V4.1 module itself (`modules.call`).
@@ -636,7 +642,7 @@ pub fn dsparkCopyStep(self: *Generator, allocator: std.mem.Allocator, mdl: *dsv4
         try dsv41_mod.dsparkRoundWith(mdl, allocator, st, t1, &copy, cap, self.dsparkStops());
     self.noteCopy(n, round.accepted);
     if (self.dspark_pol) |*pol| pol.copy.observe(found.?.suffix, @intCast(n), round.accepted);
-    return self.commitDsparkRound(allocator, round, st.n);
+    return self.commitDsparkRound(allocator, round, st.n, .{ .offered = @intCast(n), .source = .copy });
 }
 
 fn verifyCosts(flash: bool, plain_ms: f32) dflash_policy.Costs {
@@ -676,7 +682,7 @@ pub fn dsparkStep(self: *Generator, allocator: std.mem.Allocator, comptime mod: 
         try self.dsparkStochasticRound(allocator, mod, mdl, t1, accepted_cap, null, .model)
     else
         try mod.dsparkRound(mdl, allocator, &mdl.dec_state.?, t1, accepted_cap, self.dsparkStops());
-    return self.commitDsparkRound(allocator, round, mdl.dec_state.?.n);
+    return self.commitDsparkRound(allocator, round, mdl.dec_state.?.n, .{ .offered = @intCast(round.phases.submitted) });
 }
 
 /// A round the drafting backoff skipped: one tick of the serial pipeline. Consecutive ticks time the plain step.
@@ -746,7 +752,7 @@ pub fn dsparkPolicyStep(self: *Generator, allocator: std.mem.Allocator, mdl: *ds
     }
     self.dspark_stats.record(@intCast(d.len), round.accepted);
     pol.drafting.record(@as(f32, @floatFromInt(round.tokens.len)) * pol.plain.ms, msSince(&watch));
-    return self.commitDsparkRound(allocator, round, st.n);
+    return self.commitDsparkRound(allocator, round, st.n, .{ .offered = @intCast(d.len) });
 }
 
 pub fn sigmoid(x: f32) f32 {
@@ -770,8 +776,8 @@ pub fn dsparkVerifyDrafts(
     return dflash_policy.chooseRows(p[0..n], costs).rows - 1;
 }
 
-/// A draft round's bookkeeping; the module stands at `position`.
-pub fn commitDsparkRound(self: *Generator, allocator: std.mem.Allocator, round_in: dsv4_mod.DsparkRound, position: usize) !?DrafterStepResult {
+/// The bookkeeping of a round that verified `drafts`; the module stands at `position`.
+pub fn commitDsparkRound(self: *Generator, allocator: std.mem.Allocator, round_in: dsv4_mod.DsparkRound, position: usize, drafts: Drafts) !?DrafterStepResult {
     var round = round_in;
     errdefer round.deinit(allocator);
     // The round advanced the module state — mirror it on the shell
@@ -785,7 +791,7 @@ pub fn commitDsparkRound(self: *Generator, allocator: std.mem.Allocator, round_i
     self.advanceStep(@intCast(round.tokens.len));
     self.next_token_id = round.next_token;
     // tokens ownership transfers to the caller (scheduler frees).
-    return DrafterStepResult{ .tokens = round.tokens, .accepted_tokens = round.accepted };
+    return DrafterStepResult{ .tokens = round.tokens, .accepted_tokens = round.accepted, .drafts = drafts };
 }
 
 /// This request's sampling for one more draw: a seeded request keys each draw apart (`seedKey`).

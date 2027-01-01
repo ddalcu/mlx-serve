@@ -1,6 +1,6 @@
 import type { Model } from "../../src/lib/core/models";
 
-export type Metrics = { counters?: Record<string, number>; gauges?: Record<string, number>; histograms?: Record<string, { sum: number; count: number }>; sessions?: object[] };
+export type Metrics = { counters?: Record<string, number>; gauges?: Record<string, number>; histograms?: Record<string, { sum: number; count: number }>; sessions?: object[]; draft_tokens_kept?: Record<string, number>; draft_tokens_offered?: Record<string, number> };
 export type Reply = { reasoning?: string; content?: string; status?: number; error?: string; hold?: Promise<void> };
 export type Mock = ReturnType<typeof mockApi>;
 

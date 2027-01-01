@@ -2093,7 +2093,7 @@ Per request: at most one `prefilled`, then `tokens`*, then exactly one `finished
 | `tokens` | `Span(u32)` | `.{}` | tokens: committed ids in order, valid during the call |
 | `logprobs` | `Span(Logprob)` | `.{}` | tokens: one per id when asked for |
 | `reason` | `Reason` | `.stop` | finished |
-| `stats` | `?*const Stats` | `null` | finished |
+| `stats` | `?*const Stats` | `null` | finished; tokens: the request's totals so far, from an engine that keeps them |
 | `verdict` | `Verdict` | `.{}` | finished(failed): the named error |
 | `prompt_tokens` | `u32` | `0` | prefilled: the prompt as the engine counted it |
 | `prompt_logprobs` | `Span(Logprob)` | `.{}` | prefilled: the prompt's own logprobs when asked for |

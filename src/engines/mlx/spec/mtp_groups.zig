@@ -459,7 +459,7 @@ pub fn tryPlannerTick(sch: *Scheduler, active: []*Slot) anyerror!bool {
             gen.unforwarded_tail = 1;
             gen.done = true;
             gen.finish_reason = "length";
-            publishSpeculativeBlock(sch, slot, gen, &.{emit});
+            publishSpeculativeBlock(sch, slot, gen, &.{emit}, .{});
             continue;
         }
         live[count] = slot;
@@ -1163,7 +1163,7 @@ fn publishMtpResult(sch: *Scheduler, slot: *Slot, gen: *Generator, result: ?Gene
         return;
     };
     defer slot.allocator.free(r.tokens);
-    publishSpeculativeBlock(sch, slot, gen, r.tokens);
+    publishSpeculativeBlock(sch, slot, gen, r.tokens, r.drafts);
 }
 
 // ── tests ──

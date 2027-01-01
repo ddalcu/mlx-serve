@@ -165,6 +165,7 @@ pub fn mtpRun(xfm: *Transformer, head: MtpHeadRef, tokens: []u32, accepted: *std
         @memcpy(tokens[n..][0..res.tokens.len], res.tokens);
         n += res.tokens.len;
         try accepted.append(a, res.accepted_tokens);
+        try testing.expect(res.drafts.offered >= res.accepted_tokens);
     }
     try testing.expectEqual(tokens.len, n);
     try testing.expect(gen.mtp_attempted > 0);
