@@ -113,6 +113,10 @@ fn qwen4WholePromptGated(
 // The held-back suffix and the normal high-throughput chunk grid are unchanged.
 const QWEN4_CANONICAL_SHORT_CP_MAX = @import("prefill_chunk.zig").QWEN4_CANONICAL_SHORT_CP_MAX;
 
+fn groupedWarmOneSpan(want_state_cp: bool, prefix_len: usize, restored: usize, has_prefill_rows: bool) bool {
+    return has_prefill_rows and restored > 0 and want_state_cp and prefix_len <= SSM_ROWS_ONE_SPAN_MAX;
+}
+
 /// Absolute last position that must use one-token microsteps, or zero if there is no
 /// short checkpoint on this path. A deliberately tiny user stride may also file short
 /// grid checkpoints during a long prompt; canonicalize only that initial grid region.
@@ -127,7 +131,7 @@ fn canonicalQwen4ShortCheckpointEnd(
     if (!is_qwen4 or !want_state_cp or prompt_len <= 1) return 0;
     const prefix_len = prompt_len - 1;
     // Mirror the engine loop's short restored-tail no-checkpoint policy.
-    const backoff = if (has_prefill_rows and restored > 0 and prefix_len <= SSM_ROWS_ONE_SPAN_MAX)
+    const backoff = if (groupedWarmOneSpan(want_state_cp, prefix_len, restored, has_prefill_rows))
         prefix_len
     else
         ssmSnapshotBackoff(true, prefix_len, restored > 0);
@@ -471,6 +475,8 @@ pub fn initWithOptions(
         prompt_ids.len,
         PREFILL_CHUNK,
     );
+    const grouped_warm_one_span = groupedWarmOneSpan(want_state_cp, prompt_ids.len -| 1, ssm_cp_offset, options.prefill_rows != null);
+    const qwen4_grouped_one_span = xfm.qwen4Trunk() != null and grouped_warm_one_span;
     const canonical_short_end = canonicalQwen4ShortCheckpointEnd(
         xfm.qwen4Trunk() != null,
         want_state_cp,
@@ -479,9 +485,9 @@ pub fn initWithOptions(
         options.prefill_rows != null,
         ssm_cp_stride,
     );
-    // The layer-major path uses its own span planning; route only these tiny checkpoint
-    // prefixes through the canonical engine-loop partition instead.
-    var final_start: usize = if (xfm.prefillsWholePrompt() and !qwen4_whole_gated and canonical_short_end == 0) 0 else prompt_ids.len - 1;
+    // The layer-major path plans its own spans; route canonical short checkpoints
+    // and grouped one-span tails through the engine loop, including its reservation.
+    var final_start: usize = if (xfm.prefillsWholePrompt() and !qwen4_whole_gated and canonical_short_end == 0 and !qwen4_grouped_one_span) 0 else prompt_ids.len - 1;
     // A `Caps.folds_prompt_tail` model forwards the loop's last chunk with the final span, and files the backoff
     // checkpoint from inside that forward.
     const fold_tail = xfm.foldsPromptTail();
@@ -514,7 +520,7 @@ pub fn initWithOptions(
 
     if (final_start > 0) {
         const prefix_len = prompt_ids.len - 1;
-        const snapshot_backoff = if (options.prefill_rows != null and ssm_cp_offset > 0 and want_state_cp and prefix_len <= SSM_ROWS_ONE_SPAN_MAX)
+        const snapshot_backoff = if (grouped_warm_one_span)
             prefix_len
         else
             ssmSnapshotBackoff(want_state_cp, prefix_len, ssm_cp_offset > 0);
@@ -981,7 +987,9 @@ pub fn initWithOptions(
             ctx.ssm_cp_positions = fold_spans[0..1];
             ctx.cp_sink = &prompt_cp_sink;
         }
-    } else if (final_start == 0 and tail_len > 1) {
+    // A grouped warm Qwen4 tail is already reserved for one span, with no new
+    // checkpoint. Do not re-plan it if too few rows arrived to batch.
+    } else if (final_start == 0 and tail_len > 1 and !qwen4_grouped_one_span) {
         whole_plan = try wholePromptPlan(allocator, prompt_ids.len, PREFILL_CHUNK, want_ssm_cp, ssm_cp_stride, ssm_cp_offset, options.adaptive_chunk_width, dense_low_grid, .{
             .max = options.ssm_checkpoint_max,
             .thin = cp_thin,

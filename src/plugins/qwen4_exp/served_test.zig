@@ -2036,6 +2036,68 @@ test "Qwen4 Generator chained warm short prompts match cold-primed output" {
     warm.qsa_history_required = true;
     warm.require_short_checkpoint_provenance = true;
     _ = try H.run(p, &warm, &A, 0, true, 2);
+    // A grouped warm tail must not re-plan a checkpoint when its other rows skip arrival.
+    const Group = @import("../../engines/mlx/batched/prefill_rows.zig").Group;
+    const EmptyRest = struct {
+        fn run(_: *anyopaque) void {}
+    };
+    // Inspect the real plugin ABI too: a tiny pack may decline the layer-major path.
+    const Observe = struct {
+        var original: @FieldType(abi.ModelTable, "forward") = undefined;
+        var rows: usize = 0;
+        var spans: usize = 0;
+        var checkpoints: usize = 0;
+        fn forward(m: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
+            if (f.rows > 1) {
+                rows = f.rows;
+                spans = f.prompt_spans.len;
+                checkpoints = f.ssm_checkpoints.len;
+            }
+            return original(m, f, out);
+        }
+    };
+    const original_table = p.served.plugin.?.table;
+    var observed_table = original_table.*;
+    Observe.original = original_table.forward;
+    observed_table.forward = &Observe.forward;
+    for ([_]bool{ false, true }) |already_done| {
+        p.served.plugin.?.table = &observed_table;
+        defer p.served.plugin.?.table = original_table;
+        Observe.rows = 0;
+        Observe.spans = 0;
+        Observe.checkpoints = 0;
+        var slot: Slot = undefined;
+        try slot.init(p.scfg.num_hidden_layers);
+        defer slot.deinit(&p.served);
+        const hit = try warm.lookupAndRestore(&slot.kv, &slot.off, slot.ssm, mlx.gpuStream(), &B, false, &.{}, null, null);
+        try testing.expectEqual(@as(usize, 2), hit.matched);
+        var marker: u8 = 0;
+        var group: Group = .{ .members = &.{}, .rest = EmptyRest.run, .rest_ctx = &marker, .done = already_done };
+        defer group.deinit();
+        var tokenizer: Tokenizer = undefined;
+        const clock = test_clock.Frozen.init(testing.io);
+        var gen = try Generator.initWithOptions(clock.io(), a, &p.served, &tokenizer, B[hit.matched..], 6, .{ .temperature = 0.0 }, &.{}, .{
+            .ctx = slot.ctx,
+            .lookup_prompt = &B,
+            .ssm_checkpoint_stride = 256,
+            .ssm_checkpoint_pos_offset = hit.matched,
+            .prefill_rows = &group,
+            .skip_lazy_preforward = true,
+        });
+        defer gen.deinit(a);
+        try testing.expect(group.done);
+        try testing.expectEqual(@as(usize, if (already_done) 0 else 1), group.n);
+        try testing.expectEqual(@as(usize, B.len - 2), Observe.rows);
+        try testing.expectEqual(@as(usize, 0), Observe.spans);
+        try testing.expectEqual(@as(usize, 0), Observe.checkpoints);
+        const cps = gen.takeSsmCheckpoints();
+        defer {
+            for (cps) |*cp| cp.deinit(a);
+            a.free(cps);
+        }
+        try testing.expectEqual(@as(usize, 0), cps.len);
+        try testing.expect((try gen.next(a)) != null);
+    }
     _ = try H.run(p, &warm, &B, 2, true, 6);
     var cold = cp_mod.HotPrefixCache.initWithMem(a, 4, 0);
     defer cold.deinit();

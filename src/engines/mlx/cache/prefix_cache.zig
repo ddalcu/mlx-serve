@@ -4031,7 +4031,19 @@ pub const HotPrefixCache = struct {
                     if (!shortCheckpointInheritanceAllowed(cp.pos, short_limit)) break true;
                 } else false;
                 const retained = if (needs_filter)
-                    try cloneCheckpointsFilteredUpTo(self.allocator, old, std.math.maxInt(usize), null, short_limit)
+                    cloneCheckpointsFilteredUpTo(self.allocator, old, std.math.maxInt(usize), null, short_limit) catch |err| {
+                        // The old entry has not been detached; discard only the failed candidate.
+                        self.allocator.free(tokens_owned);
+                        self.allocator.free(media_owned);
+                        new_snap.deinit();
+                        if (new_dflash) |*d| d.deinit();
+                        if (new_mtp) |*m4| m4.deinit();
+                        if (eff_cps) |cps| {
+                            for (cps) |*cp| cp.deinit(self.allocator);
+                            self.allocator.free(cps);
+                        }
+                        return err;
+                    }
                 else
                     old;
                 if (needs_filter) {
@@ -4041,7 +4053,12 @@ pub const HotPrefixCache = struct {
                 e.ssm_checkpoints = null;
                 const kept = retained orelse break :blk eff_cps;
                 const new = eff_cps orelse break :blk kept;
-                break :blk try self.mergeCheckpointLists(kept, new, firstSpanStart(eff_media), new_snap.ringFloor(), if (new_tail) |*t| t else null);
+                // The merge consumes both lists even on error. Finish replacement without
+                // checkpoints, so ownership and byte accounting still match the resident entry.
+                break :blk self.mergeCheckpointLists(kept, new, firstSpanStart(eff_media), new_snap.ringFloor(), if (new_tail) |*t| t else null) catch |err| {
+                    log.warn("  [hot-cache] checkpoint merge failed: {s}\n", .{@errorName(err)});
+                    break :blk null;
+                };
             };
 
             // Free everything the old entry owned EXCEPT the (now-detached)
@@ -5037,7 +5054,8 @@ pub const HotPrefixCache = struct {
                 if (spent + cost > b) break;
             }
             spent += cost;
-            try out.append(allocator, try transformer_mod.shareSsmCheckpoint(allocator, cp));
+            try out.ensureUnusedCapacity(allocator, 1);
+            out.appendAssumeCapacity(try transformer_mod.shareSsmCheckpoint(allocator, cp));
         }
         if (out.items.len == 0) {
             out.deinit(allocator);
@@ -18458,4 +18476,86 @@ test "Qwen4 canonical short checkpoint: unproven incoming short state is strippe
             for (want, kept) |p, cp| try testing.expectEqual(p, cp.pos);
         }
     }
+}
+
+
+test "Qwen4 canonical short checkpoint: allocation failures release every cloned share" {
+    const a = testing.allocator;
+    const s = mlx.gpuStream();
+    var src = pcBuildHybrid(s, 100.0, 500.0);
+    defer pcFreeHybrid(&src);
+    var cps: [2]SSMCheckpoint = undefined;
+    cps[0] = try transformer_mod.captureSsmCheckpoint(a, &src, 8, s);
+    defer cps[0].deinit(a);
+    cps[1] = try transformer_mod.captureSsmCheckpoint(a, &src, 20, s);
+    defer cps[1].deinit(a);
+    const Run = struct {
+        fn run(alloc: std.mem.Allocator, input: []const SSMCheckpoint) !void {
+            const out = (try HotPrefixCache.cloneCheckpointsFilteredUpTo(alloc, input, 32, null, 8)).?;
+            defer {
+                for (out) |*cp| cp.deinit(alloc);
+                alloc.free(out);
+            }
+            try testing.expectEqual(@as(usize, 2), out.len);
+        }
+    };
+    try testing.checkAllAllocationFailures(a, Run.run, .{ @as([]const SSMCheckpoint, &cps) });
+}
+
+test "Qwen4 canonical short checkpoint: allocation failures preserve cache ownership on replace" {
+    const a = testing.allocator;
+    const s = mlx.gpuStream();
+    var src = pcBuildHybrid(s, 100.0, 500.0);
+    defer pcFreeHybrid(&src);
+    var ids: [24]u32 = undefined;
+    for (&ids, 0..) |*token, i| token.* = @intCast(i + 1);
+    var failures: usize = 0;
+    var reached_success = false;
+    for (0..32) |fail_index| {
+        var hc = HotPrefixCache.initWithMem(a, 4, 0);
+        defer hc.deinit();
+        hc.require_short_checkpoint_provenance = true;
+        hc.ssm_checkpoint_max = 8;
+        var old_cache = try KVCache.init(a, 3);
+        defer old_cache.deinit();
+        try testFillCache(&old_cache, s, 3, 22);
+        const old = try a.alloc(SSMCheckpoint, 2);
+        old[0] = try transformer_mod.captureSsmCheckpoint(a, &src, 8, s);
+        old[1] = try transformer_mod.captureSsmCheckpoint(a, &src, 20, s);
+        _ = try hc.commitWithMediaStateRestored(&old_cache, ids[0..22], false, &.{}, 0, old, null, null, 22, null, .{});
+        const prior_bytes = hc.current_kv_bytes;
+        var next_cache = try KVCache.init(a, 3);
+        defer next_cache.deinit();
+        try testFillCache(&next_cache, s, 3, 24);
+        const next = try a.alloc(SSMCheckpoint, 1);
+        next[0] = try transformer_mod.captureSsmCheckpoint(a, &src, 24, s);
+        var failing = testing.FailingAllocator.init(a, .{ .fail_index = fail_index, .resize_fail_index = 0 });
+        hc.allocator = failing.allocator();
+        const result = hc.commitWithMediaStateRestored(&next_cache, &ids, false, &.{}, 0, next, null, null, 24, null, .{});
+        hc.allocator = a;
+        try testing.expectEqual(@as(usize, 1), hc.entries.items.len);
+        const entry = &hc.entries.items[0];
+        if (result) |status| {
+            try testing.expectEqual(CommitStatus{ .ok = 24 }, status);
+            try testing.expectEqualSlices(u32, &ids, entry.tokens);
+            var cp_bytes: u64 = 0;
+            if (entry.ssm_checkpoints) |cps| for (cps) |*cp| {
+                try testing.expect(cp.pos > 16);
+                cp_bytes += ssmCheckpointBytes(cp);
+            };
+            try testing.expectEqual(cp_bytes, entry.ssm_bytes);
+            try testing.expectEqual(entry.kv_bytes, hc.current_kv_bytes);
+        } else |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+            try testing.expectEqualSlices(u32, ids[0..22], entry.tokens);
+            try testing.expectEqual(prior_bytes, hc.current_kv_bytes);
+            try testing.expectEqual(@as(usize, 2), entry.ssm_checkpoints.?.len);
+        }
+        if (!failing.has_induced_failure) {
+            reached_success = true;
+            break;
+        }
+        failures += 1;
+    }
+    try testing.expect(reached_success and failures >= 3);
 }
