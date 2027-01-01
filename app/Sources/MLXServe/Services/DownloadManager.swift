@@ -1491,11 +1491,11 @@ class DownloadManager: ObservableObject {
     /// disk). `onFinish` runs once after the last component settles. Stops the
     /// bundle if a component fails.
     func startBundle(_ bundle: MediaBundle, onFinish: @escaping @MainActor () -> Void) {
+        guard activeTasks[bundle.id] == nil else { return }
         for comp in bundle.components {
             mediaBundleRepos.insert(comp.repo)
             lastRequest[comp.repo] = .bundle(bundle)
         }
-        activeTasks[bundle.id]?.cancel()
         let task = Task { @MainActor [weak self] in
             guard let self else { return }
             for comp in bundle.components {

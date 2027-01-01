@@ -1,5 +1,6 @@
 import Combine
 import AppKit
+import Network
 import XCTest
 @testable import MLXCore
 
@@ -1146,8 +1147,142 @@ final class DownloadLandedNotificationTests: XCTestCase {
         XCTAssertEqual(HuggingFaceStubProtocol.requests.filter { $0.path.hasSuffix("/model.safetensors") }.count, 1)
     }
 
+    private func oneRepoBundle(_ repo: String) -> MediaBundle {
+        MediaBundle(id: "one:\(repo)", displayName: "One",
+                    components: [MediaComponent(repo: repo, selection: .chatDefault, readyMarkers: ["model.safetensors"])],
+                    sizeEstimateGB: 0)
+    }
+
+    private func serveSlowly(_ repo: String, transferring: XCTestExpectation) {
+        transferring.assertForOverFulfill = false
+        HuggingFaceStubProtocol.serve(repo: repo,
+                                      files: [("config.json", Data(#"{"model_type":"llama"}"#.utf8)),
+                                              ("model.safetensors", Data(count: 4 << 20))],
+                                      throttle: true, onFirstData: { transferring.fulfill() })
+    }
+
+    func testPressingABundleDownloadTwiceKeepsTheFirstTransferAndItsNotification() async {
+        let transferring = expectation(description: "the first transfer is under way")
+        serveSlowly("acme/one", transferring: transferring)
+        let manager = DownloadManager(modelsRoot: tempRoot)
+        var notified = 0
+        manager.onModelsLanded = { notified += 1 }
+        let bundle = oneRepoBundle("acme/one")
+        let finished = expectation(description: "the first press finishes")
+
+        manager.startBundle(bundle) { finished.fulfill() }
+        await fulfillment(of: [transferring], timeout: 30)
+        manager.startBundle(bundle) {}
+        await fulfillment(of: [finished], timeout: 30)
+
+        XCTAssertEqual(manager.downloads["acme/one"]?.status, .completed)
+        XCTAssertEqual(notified, 1)
+        XCTAssertEqual(HuggingFaceStubProtocol.requests.filter { $0.path.hasSuffix("/model.safetensors") }.count, 1)
+    }
+
+    func testABundleStartsAgainAfterAFailureAPauseAndACancel() async {
+        final class QuietDownloadManager: DownloadManager {
+            override func presentFailureAlert(repoId: String, message: String) {}
+        }
+        let manager = QuietDownloadManager(modelsRoot: tempRoot)
+        let bundle = oneRepoBundle("acme/slow")
+        var watch: AnyCancellable?
+        func reaching(_ status: DownloadManager.DownloadState.Status?) -> XCTestExpectation {
+            let reached = expectation(description: "the row reads \(String(describing: status))")
+            reached.assertForOverFulfill = false
+            watch = manager.$downloads.sink { if $0["acme/slow"]?.status == status { reached.fulfill() } }
+            return reached
+        }
+
+        var reached = reaching(.failed)
+        manager.startBundle(bundle) {}
+        await fulfillment(of: [reached], timeout: 30)
+
+        var transferring = expectation(description: "the retry transfers")
+        serveSlowly("acme/slow", transferring: transferring)
+        manager.retry(repoId: "acme/slow") {}
+        await fulfillment(of: [transferring], timeout: 30)
+
+        reached = reaching(.paused)
+        manager.pauseBundle(bundle)
+        await fulfillment(of: [reached], timeout: 30)
+
+        transferring = expectation(description: "the resume transfers")
+        serveSlowly("acme/slow", transferring: transferring)
+        manager.startBundle(bundle) {}
+        await fulfillment(of: [transferring], timeout: 30)
+
+        reached = reaching(nil)
+        manager.cancelBundle(bundle)
+        await fulfillment(of: [reached], timeout: 30)
+
+        serveSlowly("acme/slow", transferring: expectation(description: "the new download transfers"))
+        reached = reaching(.completed)
+        manager.startBundle(bundle) {}
+        await fulfillment(of: [reached], timeout: 30)
+        await waitForExpectations(timeout: 30)
+        watch?.cancel()
+    }
+
+    func testADownloadThatLandsWhileTheServerStartsIsScannedOnceItRuns() async throws {
+        let stub = try LoopbackRecorder()
+        defer { stub.cancel() }
+        _ = NSApplication.shared
+        let server = ServerManager()
+        server.port = try await stub.start()
+        server.status = .starting
+        defer { server.status = .stopped }
+
+        server.rescanModels()
+        try await Task.sleep(nanoseconds: 300_000_000)
+        XCTAssertFalse(stub.paths.contains("POST /v1/models/rescan"), "nothing to scan before it runs")
+        server.forceRunning()
+        for _ in 0..<100 where !stub.paths.contains("POST /v1/models/rescan") {
+            try await Task.sleep(nanoseconds: 100_000_000)
+        }
+
+        XCTAssertTrue(stub.paths.contains("POST /v1/models/rescan"), "asked for: \(stub.paths)")
+    }
+
     func testTheAppListensForLandedDownloads() {
         _ = NSApplication.shared  // AppState reads NSApp
         XCTAssertNotNil(AppState(startServerAtLaunch: false).downloads.onModelsLanded)
     }
+}
+
+/// A server on a free loopback port that answers `{}` and records each request line.
+private final class LoopbackRecorder: @unchecked Sendable {
+    private let listener: NWListener
+    private let lock = NSLock()
+    private var seen: [String] = []
+
+    var paths: [String] {
+        lock.lock(); defer { lock.unlock() }
+        return seen
+    }
+
+    init() throws { listener = try NWListener(using: .tcp, on: .any) }
+
+    func start() async throws -> UInt16 {
+        listener.newConnectionHandler = { [weak self] connection in
+            connection.start(queue: .global())
+            connection.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { data, _, _, _ in
+                guard let self, let data, let line = String(decoding: data, as: UTF8.self)
+                    .components(separatedBy: "\r\n").first else { return connection.cancel() }
+                self.lock.lock()
+                self.seen.append(line.components(separatedBy: " ").prefix(2).joined(separator: " "))
+                self.lock.unlock()
+                let reply = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+                connection.send(content: Data(reply.utf8), completion: .contentProcessed { _ in connection.cancel() })
+            }
+        }
+        listener.start(queue: .global())
+        for _ in 0..<100 {
+            if let port = listener.port?.rawValue, port != 0 { return port }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        throw URLError(.cannotConnectToHost)
+    }
+
+    func cancel() { listener.cancel() }
 }

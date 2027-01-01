@@ -66,7 +66,7 @@ A second copy of any of these is how it broke before.
 - **Another tool's model folder is added in two places**: `ModelRoots.scanRoots` (what the server scans) and `DownloadManager` (what the picker lists), with its own `LocalModelSource` case. Only a tool's canonical folder qualifies (`ToolModelRoots`).
 - **Deleting a model that another tool owns names its path**, and its trash is armed by a lock button first (`ModelRowActions`).
 - **An MLX repo can hold one model per quant subfolder** (`MlxVariantScan`): each downloads to its own `<org>/<repo>-<folder>`, never nested, because discovery walks exactly two levels.
-- **A community media pack gets a Download button only once its file tree shows the family's ready markers** (`mediaStructureVerified`). Cancel with `cancelBundle`; finish with `server.rescanModels()`. Guard: `CustomMediaRepoTests`.
+- **A community media pack gets a Download button only once its file tree shows the family's ready markers** (`mediaStructureVerified`). Cancel with `cancelBundle`; a landed download rescans the server by itself (`DownloadManager.onModelsLanded`). Guard: `CustomMediaRepoTests`.
 - **A file added to a pack later is never a ready marker** (it would offer the whole pack again): fetch it on demand INTO the pack's resolved folder (`TurboLoraFetch`, `CoverWeightsFetch`); anywhere else makes a fragment that reads as a broken model.
 - **"Is this voice here?" is its bundle's ready markers** (`VoiceCloneMenuModel.bundleOnDisk`), never `config.json`, which lands early in the download.
 - **HF's `safetensors.parameters` counts logical elements**: size a quantized repo by the bit width in its id (`HFModel.estimateWeightBytes`).

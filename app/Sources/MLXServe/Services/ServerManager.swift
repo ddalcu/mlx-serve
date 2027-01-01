@@ -665,6 +665,10 @@ class ServerManager: ObservableObject {
         // A `--model` launch gets here only once loaded; headless leaves the path empty.
         StartupModelChoice.recordLoaded(path: currentModelPath)
         Task { await self.refreshModels() }
+        if rescanWhenRunning {
+            rescanWhenRunning = false
+            rescanModels()
+        }
         // If the user has the menu open at the exact moment the server comes
         // up, start the live /props ticker now so the GPU-memory bar fills in
         // immediately. Otherwise it'll start the next time they open the menu.
@@ -769,8 +773,13 @@ class ServerManager: ObservableObject {
         return (try? await api.providerStatus(port: port)) ?? []
     }
 
+    private var rescanWhenRunning = false
+
     func rescanModels() {
-        guard status == .running else { return }
+        guard status == .running else {
+            rescanWhenRunning = status == .starting
+            return
+        }
         Task {
             try? await api.rescanModels(port: port)
             await refreshModels()
