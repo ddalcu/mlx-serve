@@ -768,13 +768,17 @@ struct SpeculationSocketRow: View {
         DrafterGems.fits(g, modelGB: modelGB, memory: .current())
     }
 
-    private func itemLabel(_ g: DrafterGem) -> String { Self.menuLabel(g, onDisk: onDisk(g), fits: fits(g)) }
+    private func itemLabel(_ g: DrafterGem) -> String {
+        Self.menuLabel(g, onDisk: onDisk(g), fits: fits(g), unfinished: downloads.gemUnfinished(g, modelDir: modelDir))
+    }
 
-    static func menuLabel(_ g: DrafterGem, onDisk: Bool, fits: Bool) -> String {
+    static func menuLabel(_ g: DrafterGem, onDisk: Bool, fits: Bool, unfinished: Bool = false) -> String {
         if onDisk { return g.label }
         let size = SystemMemoryInfo.preciseGB(g.sizeGB)
+        if !fits { return "\(g.label) (\(size), does not fit in memory)" }
         let terms = g.licenseNote.map { ", \($0)" } ?? ""
-        return fits ? "\(g.label) (download \(size)\(terms))" : "\(g.label) (\(size), does not fit in memory)"
+        if unfinished { return L10n.format("%@ (unfinished, resume download%@)", g.label, terms) }
+        return "\(g.label) (download \(size)\(terms))"
     }
 
     private func pick(_ g: DrafterGem) {
