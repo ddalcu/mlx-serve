@@ -63,6 +63,116 @@ final class TaskSchedulerHelpersTests: XCTestCase {
         XCTAssertNil(TaskScheduler.fullLastAssistantText([ChatMessage(role: .user, content: "hi")]))
     }
 
+    // MARK: - Run outcome
+
+    private let goal = ChatMessage(role: .user, content: "go")
+
+    private func toolResult(_ content: String) -> ChatMessage {
+        var message = ChatMessage(role: .system, content: content)
+        message.toolCallId = "call-1"
+        message.toolName = "readFile"
+        return message
+    }
+
+    func testRunEndingOnAnErrorFails() {
+        var failure = ChatMessage(role: .assistant, content: "")
+        failure.errorNotice = ChatErrorNotice(kind: .generic, message: "HTTP 500: boom")
+        let failed = TaskScheduler.outcome(of: [goal, failure])
+        XCTAssertEqual(failed.status, .failed)
+        XCTAssertEqual(failed.summary, "HTTP 500: boom")
+    }
+
+    func testRunThatRecoveredFromAFailedToolCompletes() {
+        let recovered = TaskScheduler.outcome(of: [
+            goal, toolResult("Error: no such file"), ChatMessage(role: .assistant, content: "done")])
+        XCTAssertEqual(recovered.status, .completed)
+        XCTAssertEqual(recovered.summary, "done")
+    }
+
+    func testAnAnswerQuotingAGiveUpMessageCompletes() {
+        for answer in ["The log says: couldn't generate a response. Restarting fixes it.",
+                       "It printed \"(Agent stopped after 150 tool call rounds)\" and quit."] {
+            let outcome = TaskScheduler.outcome(of: [goal, ChatMessage(role: .assistant, content: answer)])
+            XCTAssertEqual(outcome.status, .completed, answer)
+        }
+    }
+
+    /// A give-up row is a failure because the loop marked it, not because of
+    /// its words — the model can write those very words as its answer.
+    private static let giveUpRows: [(AgentGiveUp, String)] = [
+        (.noResponse, ChatTurnEngine.noResponseText),
+        (.stuck, ChatTurnEngine.stuckText),
+        (.roundLimit, ChatTurnEngine.roundLimitText),
+    ]
+
+    func testAnAnswerWithTheExactWordsOfAGiveUpMessageCompletes() {
+        for (_, text) in Self.giveUpRows {
+            let outcome = TaskScheduler.outcome(of: [goal, ChatMessage(role: .assistant, content: text)])
+            XCTAssertEqual(outcome.status, .completed, text)
+            XCTAssertEqual(outcome.summary, text)
+        }
+    }
+
+    func testRunTheEngineGaveUpOnFails() {
+        for (reason, text) in Self.giveUpRows {
+            var row = ChatMessage(role: .assistant, content: text)
+            row.agentGiveUp = reason
+            let outcome = TaskScheduler.outcome(of: [goal, row])
+            XCTAssertEqual(outcome.status, .failed, text)
+            XCTAssertEqual(outcome.summary, text)
+        }
+    }
+
+    func testRunCutByARepetitionLoopFails() {
+        var looped = ChatMessage(role: .assistant, content: "again again again")
+        looped.truncationNotice = TruncationNotice.Notice(cause: .repetitionLoop, maxTokens: 16)
+        let outcome = TaskScheduler.outcome(of: [goal, looped])
+        XCTAssertEqual(outcome.status, .failed)
+        XCTAssertEqual(outcome.summary, "Stopped because the model kept repeating itself.")
+
+        looped.truncationNotice = TruncationNotice.Notice(cause: .maxTokens, maxTokens: 16)
+        XCTAssertEqual(TaskScheduler.outcome(of: [goal, looped]).status, .completed)
+    }
+
+    func testRunEndingOnABlankReplyFails() {
+        for content in ["", "  \n", "<pad><pad>"] {
+            let outcome = TaskScheduler.outcome(of: [goal, ChatMessage(role: .assistant, content: content)])
+            XCTAssertEqual(outcome.status, .failed, content)
+            XCTAssertEqual(outcome.summary, "Run ended before the model answered.", content)
+        }
+    }
+
+    func testRunEndingOnGeneratedMediaCompletes() {
+        var picture = ChatMessage(role: .assistant, content: "")
+        picture.media = [ChatMediaRef(kind: .image, path: "/tmp/a.png", prompt: "a cat")]
+        XCTAssertEqual(TaskScheduler.outcome(of: [goal, toolResult("[image generated]"), picture]).status, .completed)
+    }
+
+    func testRunEndingOnAToolResultFails() {
+        let outcome = TaskScheduler.outcome(of: [goal, toolResult("file contents")])
+        XCTAssertEqual(outcome.status, .failed)
+        XCTAssertEqual(outcome.summary, "Run ended before the model answered.")
+    }
+
+    func testAFailedRunReportsWhyToTelegram() {
+        let outcome = TaskScheduler.outcome(of: [goal, toolResult("file contents")])
+        let text = TelegramBridge.taskResultText(title: "Digest", completed: outcome.status == .completed,
+                                                 body: outcome.summary)
+        XCTAssertEqual(text, "⚠️ Task “Digest” failed\n\nRun ended before the model answered.")
+    }
+
+    func testRunWithNoOutputAtAllFails() {
+        let empty = TaskScheduler.outcome(of: [])
+        XCTAssertEqual(empty.status, .failed)
+        XCTAssertEqual(empty.summary, "Run produced no output.")
+    }
+
+    func testRunWithOnlyTheUserGoalFails() {
+        let outcome = TaskScheduler.outcome(of: [goal])
+        XCTAssertEqual(outcome.status, .failed)
+        XCTAssertEqual(outcome.summary, "Run ended before the model answered.")
+    }
+
     // MARK: - Stale-run reconciliation (startup heal)
 
     func testReconcileStaleRunsFailsOrphanedRunningRuns() {

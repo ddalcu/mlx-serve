@@ -466,10 +466,32 @@ final class TaskScheduler: ObservableObject {
 
         saveTranscript(taskId: task.id, runId: run.id, messages: messages)
         appState.chatSessions.removeAll { $0.id == sessionId }
-        run.status = messages.isEmpty ? .failed : .completed
+        (run.status, run.summary) = Self.outcome(of: messages)
         run.finishedAt = Date()
-        run.summary = Self.lastAssistantText(messages) ?? (run.status == .failed ? "Run produced no output." : nil)
         finalize(run, taskId: task.id)
+    }
+
+    /// How a run that ran to its end went. A failure is judged by the last row only,
+    /// so a run that recovered from an earlier error still completed.
+    nonisolated static func outcome(of messages: [ChatMessage]) -> (status: RunStatus, summary: String?) {
+        guard let last = messages.last else { return (.failed, "Run produced no output.") }
+        if let message = last.errorNotice?.message ?? last.serverError {
+            return (.failed, String(message.prefix(280)))
+        }
+        if last.truncationNotice?.cause == .repetitionLoop {
+            return (.failed, L10n.text("Stopped because the model kept repeating itself."))
+        }
+        if last.toolCallId != nil { return (.failed, L10n.text("Run ended before the model answered.")) }
+        if last.agentGiveUp != nil {
+            return (.failed, String(last.content.prefix(280)))
+        }
+        if last.role != .assistant { return (.failed, L10n.text("Run ended before the model answered.")) }
+        if last.media?.isEmpty != false,
+           last.content.replacingOccurrences(of: "<pad>", with: "")
+               .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return (.failed, L10n.text("Run ended before the model answered."))
+        }
+        return (.completed, lastAssistantText(messages))
     }
 
     /// The headless approval gate: auto-decide per the task's autonomy, and on

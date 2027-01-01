@@ -16,6 +16,9 @@ enum SSEEvent {
     /// the server's sibling `finish_details` (a max_tokens cap and a
     /// degenerate-tail loop cut share the one OpenAI value).
     case truncated(TruncationNotice.Cause)
+    /// The reply broke off: a server error frame (its text also arrives as
+    /// `.content`) or a stream that stopped with no end signal.
+    case serverError(String)
     case done
 }
 
@@ -888,6 +891,9 @@ class APIClient {
         try await Self.consumeChatLines(bytes.sseLines, streamStart: streamStart, continuation: continuation)
     }
 
+    /// How a mid-stream server error reads inside the reply.
+    nonisolated static func serverErrorText(_ message: String) -> String { "[Server Error: \(message)]" }
+
     static func consumeChatLines<Lines: AsyncSequence>(
         _ lines: Lines,
         streamStart: Date = Date(),
@@ -899,6 +905,8 @@ class APIClient {
         var hasToolCalls = false
         var emittedToolCalls = false
         var loopCut = false
+        var sawEnd = false
+        var brokeOff = false
         // Accumulated assistant content — used as last-resort source for tool-call
         // recovery when the server streams <tool_call> blocks as plain content
         // (e.g. some Qwen MoE outputs an older binary failed to parse).
@@ -908,6 +916,7 @@ class APIClient {
             guard line.hasPrefix("data: ") else { continue }
             let payload = String(line.dropFirst(6))
             if payload == "[DONE]" {
+                sawEnd = true
                 continuation.yield(.done)
                 break
             }
@@ -920,7 +929,8 @@ class APIClient {
             // Check for server-side error events
             if let error = chunk["error"] as? [String: Any],
                let message = error["message"] as? String {
-                continuation.yield(.content("\n\n[Server Error: \(message)]"))
+                continuation.yield(.content("\n\n" + Self.serverErrorText(message)))
+                continuation.yield(.serverError(message))
                 continuation.yield(.done)
                 continuation.finish()
                 return
@@ -955,6 +965,11 @@ class APIClient {
             guard let choices = chunk["choices"] as? [[String: Any]] else { continue }
             // Explicit loop details identify an intentional cut even with
             // finish_reason "stop"; bare "length" identifies a max_tokens cap.
+            if let reason = choices.first?["finish_reason"] as? String {
+                sawEnd = true
+                // Our server says "abort" when it stops under a reply, then sends [DONE].
+                if reason == "abort" || reason == "error" { brokeOff = true }
+            }
             if let cause = Self.truncationCause(fromChoice: choices.first) {
                 loopCut = loopCut || TruncationNotice.endsTurn(cause: cause)
                 continuation.yield(.truncated(cause))
@@ -1025,7 +1040,7 @@ class APIClient {
         }
 
         // Fallback: emit tool calls if stream ended without finish_reason
-        if !loopCut && hasToolCalls && !pendingToolCalls.isEmpty && !emittedToolCalls {
+        if !loopCut && !brokeOff && hasToolCalls && !pendingToolCalls.isEmpty && !emittedToolCalls {
             Self.appendToolLog("FALLBACK_EMIT: no finish_reason, pending=\(pendingToolCalls.count)")
             var calls: [ToolCall] = []
             for (_, tc) in pendingToolCalls.sorted(by: { $0.key < $1.key }) {
@@ -1043,12 +1058,19 @@ class APIClient {
         // Last-resort: server emitted no tool_calls deltas at all but the
         // assistant content contains <tool_call>...</tool_call> blocks (older
         // server binary / unrecognized format). Recover them from content.
-        if !loopCut && !emittedToolCalls && contentAccumulator.contains("<tool_call>") {
+        if !loopCut && !brokeOff && !emittedToolCalls && contentAccumulator.contains("<tool_call>") {
             let recovered = Self.extractToolCallsFromContent(contentAccumulator)
             if !recovered.isEmpty {
                 Self.appendToolLog("CONTENT_SCAN_RECOVER: count=\(recovered.count)")
                 continuation.yield(.toolCalls(recovered))
+                emittedToolCalls = true
             }
+        }
+
+        // No end signal, or an aborted one: the server went away mid-reply.
+        // A cancelled read is not a failure.
+        if (!sawEnd || brokeOff) && !emittedToolCalls && !Task.isCancelled {
+            continuation.yield(.serverError(L10n.text("The connection closed before the reply finished.")))
         }
 
         continuation.finish()

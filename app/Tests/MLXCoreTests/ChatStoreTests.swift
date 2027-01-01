@@ -83,6 +83,7 @@ final class ChatStoreTests: XCTestCase {
         reply.media = [ChatMediaRef(kind: .image, path: "/tmp/generated.png", prompt: "a cat")]
         reply.processHandles = ["bg1"]
         reply.truncationNotice = TruncationNotice.Notice(cause: .repetitionLoop, maxTokens: 512)
+        reply.agentGiveUp = .stuck
         reply.revisions = [MessageRevision(content: "First"), MessageRevision(content: "Answer", reasoningContent: "Thinking")]
         reply.activeRevision = 1
         reply.isAgentSummary = true
