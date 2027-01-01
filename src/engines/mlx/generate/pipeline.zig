@@ -191,6 +191,8 @@ pub const ForcedCommit = struct {
 /// The bound drafter is kept in step with the span where it can be (`ForcedCommit.synced`).
 pub fn commitForcedTokens(self: *Generator, allocator: std.mem.Allocator, forced: []const u32) !ForcedCommit {
     std.debug.assert(forced.len > 0);
+    // The serial pipeline forwards the pending token alone, not in the span: the same rows, the same words.
+    if (self.heldPlain()) _ = try self.seedPendingLogits(allocator);
     // A pipelined step's token was forwarded without a hidden capture: `last_hidden` is behind it.
     const hidden_current = !self.has_pending_token;
     var emitted = std.ArrayList(u32).empty;

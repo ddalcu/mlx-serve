@@ -139,6 +139,11 @@ pub fn nextDspark(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepR
                 self.finish_reason = "stop";
                 return null;
             }
+            // The timing request is sampled; its last cells run as a greedy one's.
+            if (t.greedyPart()) {
+                self.dspark_stochastic = false;
+                self.sampling.temperature = 0;
+            }
         }
         if (try staysPlain(self, pol, allocator)) return try self.dsparkPlainPipelined(allocator);
         pol.plain_watch = null;
@@ -172,8 +177,15 @@ pub fn timeRounds(self: *Generator) void {
             t.rep = 0; // the cell a dead request left partway re-times with its own settle round
             t.ticks = 0;
             pol.timing = t.*;
-        } else pol.timing = .{ .block = nativeBlock(self) };
+        } else pol.timing = .{ .block = nativeBlock(self), .own_plain = plugin_driver.nativePlainRounds(self.xfm) };
     }
+}
+
+/// Says whether `self`'s next round is one that others of its model share (`Controller.shared`).
+pub fn shareRounds(self: *Generator, shared: bool) void {
+    if (self.dspark_pol) |*pol| if (pol.rounds) |*ctl| {
+        ctl.shared = shared;
+    };
 }
 
 /// The timing request has ended: the model's rounds are priced on what it measured. A sweep cut short keeps the
@@ -201,6 +213,7 @@ pub fn keepLadder(self: *Generator) void {
     self.xfm.plugin.?.ladder = l;
     var copies: [160]u8 = undefined;
     var drafts: [160]u8 = undefined;
+    if (l.plain_greedy) |ms| log.info("[rounds] a greedy request's own plain step {d:.1} ms\n", .{ms});
     log.info("[rounds] plain step {d:.1} ms; a round by its drafts: copied {s}; drafted {s}\n", .{ l.plain, joinMs(&copies, &l.copies), joinMs(&drafts, l.drafts[0 .. l.block + 1]) });
 }
 
@@ -522,8 +535,13 @@ fn stackRows(logits: []const mlx.mlx_array, vocab: usize, s: mlx.mlx_stream) !ml
 }
 
 fn drainDsparkPipeline(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepResult {
+    return try mtpSerialOneToken(allocator, (try drainBeforeRound(self, allocator)) orelse return null);
+}
+
+/// Publishes the token the serial pipeline has in flight, so that a round can start; null at a stop.
+pub fn drainBeforeRound(self: *Generator, allocator: std.mem.Allocator) !?u32 {
     switch (try self.drainPipelineForSpec(allocator)) {
-        .drained => |tok| return try mtpSerialOneToken(allocator, tok),
+        .drained => |tok| return tok,
         .stopped => {
             if (self.ssmWrittenInPlace() or self.xfm.ownsModuleDecodeState()) {
                 self.forwarded_stop = .{ self.next_token_id, 0 };

@@ -283,6 +283,9 @@ pub const Generator = struct {
     /// forwarded, and the commit keys them so the decode-end checkpoint lands where the state is.
     forwarded_stop: [2]u32 = .{ 0, 0 },
     forwarded_stop_len: u32 = 0,
+    /// The `step` whose pending token the model's own plain step picked (`plain_step.next`): decided and not forwarded,
+    /// where the serial pipeline would have forwarded it.
+    plain_step_at: ?u32 = null,
     /// Stats: cumulative draft tokens accepted (excluding always-accepted t1).
     dflash_accepted_tokens: u64 = 0,
     /// Per-phase wall-time trace (diag dflash-trace; else untouched).
@@ -1098,6 +1101,7 @@ pub const Generator = struct {
     pub const rollbackSsmTo = @import("pipeline.zig").rollbackSsmTo;
     pub const ssmWrittenInPlace = @import("pipeline.zig").ssmWrittenInPlace;
     pub const next = @import("step.zig").next;
+    pub const heldPlain = @import("plain_step.zig").held;
     pub const nextReasoningStep = @import("step.zig").nextReasoningStep;
     pub const nextChoiceStep = @import("step.zig").nextChoiceStep;
     pub const nextConstrained = @import("step.zig").nextConstrained;
