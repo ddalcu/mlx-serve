@@ -481,7 +481,7 @@ struct PluginPackStatus: View {
     let isOnDisk: Bool
     let onFinish: () -> Void
     @EnvironmentObject var downloads: DownloadManager
-    @State private var hasPartialDownload: Bool?
+    @State private var looksWhole = false
 
     var body: some View {
         let state = downloads.downloads[repo]
@@ -509,8 +509,8 @@ struct PluginPackStatus: View {
                 }
             }
         }
-        .task(id: repo) { hasPartialDownload = downloads.hasPartialDownload(repo) }
-        .onChange(of: state?.status) { _, _ in hasPartialDownload = downloads.hasPartialDownload(repo) }
+        .task(id: repo) { looksWhole = filesLookWhole }
+        .onChange(of: state?.status) { _, _ in looksWhole = filesLookWhole }
     }
 
     /// A model whose update failed or is paused still works; a first download cut short does not.
@@ -518,8 +518,16 @@ struct PluginPackStatus: View {
         switch state?.status {
         case .downloading: false
         case .failed, .paused: downloads.isReady(repo)
-        default: hasPartialDownload == false || downloads.isReady(repo)
+        case .completed: true
+        default: looksWhole || downloads.isReady(repo)
         }
+    }
+
+    /// Weaker than `isReady`, which wants a tokenizer: a voice or image pack ships none.
+    private var filesLookWhole: Bool {
+        guard !downloads.hasPartialDownload(repo), let dir = downloads.existingModelDir(for: repo),
+              let entries = try? FileManager.default.contentsOfDirectory(atPath: dir) else { return false }
+        return DownloadManager.weightDefect(inDir: dir, entries: entries) == nil
     }
 }
 

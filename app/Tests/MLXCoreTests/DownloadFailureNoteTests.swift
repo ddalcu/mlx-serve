@@ -146,6 +146,38 @@ final class DownloadFailureNoteTests: XCTestCase {
         XCTAssertFalse(shown.contains("On this Mac"), "\(shown)")
     }
 
+    func testDismissingAFailedConfigOnlyDownloadStillOffersDownload() throws {
+        let repo = "acme/plugin-config-only"
+        let dir = DownloadManager.newLayoutDir(rootDir: root, repoId: repo)
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        try Data("{}".utf8).write(to: URL(fileURLWithPath: (dir as NSString).appendingPathComponent("config.json")))
+        let isOnDisk = ServerManager.resolveModelDir(repo: repo, modelsRoot: root) != nil
+        XCTAssertTrue(isOnDisk, "a config-only folder resolves")
+        fail(repo)
+        let view = PluginPackStatus(repo: repo, isOnDisk: isOnDisk, onFinish: {})
+
+        var shown = try texts(in: view)
+        XCTAssertFalse(shown.contains("On this Mac"), "\(shown)")
+        XCTAssertTrue(shown.contains("Download"), "\(shown)")
+        try dismiss(in: view)
+
+        XCTAssertNil(manager.downloads[repo])
+        shown = try texts(in: view)
+        XCTAssertFalse(shown.contains("On this Mac"), "\(shown)")
+        XCTAssertTrue(shown.contains("Download"), "\(shown)")
+    }
+
+    func testAWholePluginModelWithoutATokenizerIsOnThisMac() throws {
+        let repo = "acme/plugin-voice"
+        let dir = DownloadManager.newLayoutDir(rootDir: root, repoId: repo)
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        for (name, size) in [("config.json", 2), ("model.safetensors", 1 << 20)] {
+            try Data(count: size).write(to: URL(fileURLWithPath: (dir as NSString).appendingPathComponent(name)))
+        }
+        let shown = try texts(in: PluginPackStatus(repo: repo, isOnDisk: true, onFinish: {}))
+        XCTAssertTrue(shown.contains("On this Mac"), "\(shown)")
+    }
+
     func testAFailedUpdateLeavesAWorkingPluginModelOnThisMac() throws {
         let repo = "acme/plugin-whole"
         let dir = (try writePartial(repo) as NSString).deletingLastPathComponent
@@ -153,7 +185,14 @@ final class DownloadFailureNoteTests: XCTestCase {
             try Data(count: size).write(to: URL(fileURLWithPath: (dir as NSString).appendingPathComponent(name)))
         }
         fail(repo)
-        let shown = try texts(in: PluginPackStatus(repo: repo, isOnDisk: true, onFinish: {}))
+        let view = PluginPackStatus(repo: repo, isOnDisk: true, onFinish: {})
+        var shown = try texts(in: view)
+        XCTAssertTrue(shown.contains("On this Mac"), "\(shown)")
+        XCTAssertFalse(shown.contains("Download"), "\(shown)")
+        try dismiss(in: view)
+
+        XCTAssertNil(manager.downloads[repo])
+        shown = try texts(in: view)
         XCTAssertTrue(shown.contains("On this Mac"), "\(shown)")
         XCTAssertFalse(shown.contains("Download"), "\(shown)")
     }
