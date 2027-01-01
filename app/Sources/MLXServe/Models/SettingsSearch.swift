@@ -89,3 +89,9 @@ enum SettingsSearch {
         }
     }
 }
+
+/// The speech rows' search text, outside their private views so a test can search it.
+extension SettingsSearch {
+    static let voiceEngineRow = ["Voice engine", "text-to-speech", "read aloud", "speaking", "Kokoro", "LFM3", "Phonon", "cloned", "Custom TTS"]
+    static let transcriptionExplainer = "The speech-to-text model used for listening: dictation, voice mode, Telegram voice notes and tray transcripts. Nemotron 3.5 Transcribe is one model that also times words, tells speakers apart and writes the notes; it has to be on this Mac (convert NVIDIA's checkpoint with scripts/convert_nemotron_transcribe.py)."
+}

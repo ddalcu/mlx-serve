@@ -2248,7 +2248,7 @@
 "Next track" = "다음 곡";
 "AI Radio picks the next track" = "AI 라디오가 다음 곡을 고릅니다";
 "Transcript" = "받아쓰기";
-"Record speech and save it as text" = "음성을 녹음해 텍스트로 저장합니다";
+"Save speech as text" = "음성을 텍스트로 저장";
 "Recording since %@" = "%@부터 녹음 중";
 "Transcribing…" = "받아쓰는 중…";
 "Nothing was heard" = "들린 내용이 없습니다";

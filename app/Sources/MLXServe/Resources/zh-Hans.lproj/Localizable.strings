@@ -2271,7 +2271,7 @@
 "Next track" = "下一首";
 "AI Radio picks the next track" = "AI 电台会挑选下一首";
 "Transcript" = "转写";
-"Record speech and save it as text" = "录制语音并保存为文字";
+"Save speech as text" = "将语音保存为文字";
 "Recording since %@" = "%@ 起录音中";
 "Transcribing…" = "正在转写…";
 "Nothing was heard" = "没有听到任何内容";
