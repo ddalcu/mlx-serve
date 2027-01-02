@@ -305,9 +305,10 @@ pub const GroupCost = struct {
     const BASE: f32 = 12;
     const PER_STATE: f32 = 4.6;
     const PER_ROW: f32 = 4.4;
-    const M3_ULTRA_BASE: f32 = 18.0;
-    const M3_ULTRA_PER_STATE: f32 = 5.0;
-    const M3_ULTRA_PER_ROW: f32 = 1.40;
+    // M3 Ultra fit (`scripts/calibrate-dspark-cost.py`, 461 concurrent group-round samples): 14.960 / 6.114 / 2.757 ms.
+    const M3_ULTRA_BASE: f32 = 14.96;
+    const M3_ULTRA_PER_STATE: f32 = 6.114;
+    const M3_ULTRA_PER_ROW: f32 = 2.757;
 
     scale: f32 = 1,
     /// True once seeded from a measured plain step or a verify sample; later seeds never overwrite learned scale.
