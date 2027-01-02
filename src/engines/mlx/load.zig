@@ -936,10 +936,11 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         // cap beside a ~70 GB pack was the uncatchable Metal OOM).
         // Disk-only mode retains no reusable KV in RAM, so it asks for no RAM budget.
         var ssd_idle_mem: u64 = 0;
+        const shares_session = if (xfm_ptr.plugin) |b| b.host_prefix != null else false;
         const clamped_prefix_mem: u64 = if (!ram_prefix_cache)
             0
         else if (sch.prefix_cache_mem_resolver) |resolve|
-            resolve(params.config, params.prefix_cache_mem_bytes, .{}, &ssd_idle_mem)
+            resolve(params.config, params.prefix_cache_mem_bytes, .{ .shares_session = shares_session }, &ssd_idle_mem)
         else
             params.prefix_cache_mem_bytes;
         const new_hc = try sch.allocator.create(prefix_cache_mod.HotPrefixCache);
@@ -948,6 +949,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
             if (ram_prefix_cache) params.prefix_cache_capacity else 0,
             clamped_prefix_mem,
         );
+        new_hc.shares_session = shares_session;
         entry.prefix_cache = new_hc;
         entry.setGgufFile(@import("../../host/registry/model_settings.zig").ggufOf(entry.allocator, sch.io, entry.path));
         entry.prefix_cache.?.qsa_history_required = params.config.indexer_budget != 0;

@@ -58,7 +58,8 @@ pub const BatchVerdict = enum {
 };
 
 /// Options for re-clamping the hot-cache budgets after residency changed.
-pub const BudgetRevise = struct { exclude_bytes: u64 = 0, quiet: bool = false };
+/// `shares_session`: a saved prompt is the live request's own memory (`HotPrefixCache.shares_session`).
+pub const BudgetRevise = struct { exclude_bytes: u64 = 0, quiet: bool = false, shares_session: bool = false };
 
 /// The kernel's memory-pressure level, debounced: critical counts on its second reading in a row, warning once it has
 /// held `WARNING_HOLD_MS` (a prefill's own transient must not shrink the cache), a better level after `BETTER_HOLD_MS`.

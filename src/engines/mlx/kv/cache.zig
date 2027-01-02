@@ -2003,3 +2003,40 @@ test "KVCache sym_i8 (gs=16): 4-buffer lifecycle, dtype preservation, snapshot/C
     try mlx.check(mlx.mlx_array_eval(b0v.k));
     try mlx.check(mlx.mlx_array_eval(b0v.v));
 }
+
+// Bar: with `grow_at_once`, a step that grows every layer holds one layer's old buffer beside the new ones, not all of
+// them, though nothing is evaluated until the step's end.
+test "KVCache: grow_at_once holds one layer twice while every layer grows" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend()) return error.SkipZigTest;
+    const t = std.testing;
+    const s = mlx.gpuStream();
+    const layers = 8;
+    const layer_bytes = 2 * 256 * 1024 * 4;
+    var peaks: [2]usize = undefined;
+    for (&peaks, [_]bool{ false, true }) |*peak, at_once| {
+        var kv = try KVCache.init(t.allocator, layers);
+        defer kv.deinit();
+        kv.grow_at_once = at_once;
+        // Not the whole buffer: a write that fills one takes `x` itself, and every layer would share it.
+        for ([_]c_int{ 200, 100 }) |rows| {
+            var x = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(x);
+            try mlx.check(mlx.mlx_zeros(&x, &[_]c_int{ 1, 1, rows, 1024 }, 4, .float32, s));
+            try mlx.check(mlx.mlx_array_eval(x));
+            var base: usize = 0;
+            try mlx.check(mlx.mlx_get_active_memory(&base));
+            try mlx.check(mlx.mlx_reset_peak_memory());
+            for (0..layers) |l| _ = try kv.update(@intCast(l), x, x, s, 0);
+            const vec = mlx.mlx_vector_array_new();
+            defer _ = mlx.mlx_vector_array_free(vec);
+            for (kv.entries) |e| for ([_]mlx.mlx_array{ e.keys, e.values }) |y| try mlx.check(mlx.mlx_vector_array_append_value(vec, y));
+            try mlx.check(mlx.mlx_eval(vec));
+            try mlx.check(mlx.mlx_get_peak_memory(peak));
+            peak.* -= base;
+        }
+        try t.expectEqual(512, KVCache.bufferCapacity(kv.entries[0].keys));
+    }
+    // The buffers double: eight layers more, and what stands twice.
+    try t.expect(peaks[1] < (layers + 3) * layer_bytes);
+    try t.expect(peaks[0] > 2 * peaks[1]);
+}

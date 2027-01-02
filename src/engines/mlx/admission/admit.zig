@@ -17,6 +17,7 @@ const explicitPrefillChunk = @import("prefill_chunk.zig").explicitPrefillChunk;
 const qsaScoreFusedOffGuard = @import("bills_test.zig").qsaScoreFusedOffGuard;
 const WarmPrefix = @import("bills.zig").WarmPrefix;
 const billedKvBits = @import("bills.zig").billedKvBits;
+const promptMarkBytes = @import("bills.zig").promptMarkBytes;
 const prefillNeededAtChunk = @import("prefill_chunk.zig").prefillNeededAtChunk;
 const perRequestPrefillChunkEnabled = @import("prefill_chunk.zig").perRequestPrefillChunkEnabled;
 const chooseRequestPrefillChunk = @import("prefill_chunk.zig").chooseRequestPrefillChunk;
@@ -71,12 +72,16 @@ pub fn prefillAdmissionBill(config: *const model_mod.ModelConfig, prompt_len: us
     // destination KV capacity that may be allocated when the restored cache
     // grows. Adding the resident entry here again would invent a third copy
     // and reject long warm prompts (and even cache misses) spuriously.
-    const needed: u64 = prefillNeededAtChunk(config, seq, max_tokens, kv_bits, chunk, warm);
+    const all: u64 = prefillNeededAtChunk(config, seq, max_tokens, kv_bits, chunk, warm);
     // Published number, never the pointer: `hot_prefix_cache` is inference-thread state, freed
     // on every model switch. Stale by at most one entry, which is all a hint has to be.
     // Prompt-aware when the caller has the ids: an entry this prompt could not restore from is
     // genuinely evictable. Still a published snapshot, never the cache pointer.
     const room = scheduler_mod.hotCacheRoomFor(http_server.launch().global_scheduler, config, prompt_tokens);
+    // The marks along a prompt are no reason to refuse it: they are billed the room there is beside it, what the hot
+    // cache can give back with it.
+    const marks = promptMarkBytes(config, kv_bits, warm, seq);
+    const needed = all -| (marks -| ((available +| room.reclaimable) -| (all -| marks)));
     return .{ .needed = needed, .available = available, .evictable = room.resident, .reclaimable = room.reclaimable, .chunk = chunk };
 }
 
@@ -221,7 +226,7 @@ pub fn admitPrompt(config: *const model_mod.ModelConfig, keep: []const u8, promp
     const prompt_len: usize = prompt_ids.len;
     if (config.num_attention_heads == 0) return true; // unknown architecture, skip check
     // The connection thread has no slot and no cache: it bills cold and defers a warm prompt.
-    var bill = prefillAdmissionBill(config, prompt_len, max_tokens, kv_override, prompt_ids, .{ .mtp_on = enable_mtp });
+    var bill = prefillAdmissionBill(config, prompt_len, max_tokens, kv_override, prompt_ids, .{ .mtp_on = enable_mtp, .marks = media_bytes == 0 });
     // The request's media rows are one more tensor the prefill allocates.
     bill.needed += media_bytes;
     logAdmissionDecision(bill);
@@ -262,7 +267,7 @@ pub fn admitPrompt(config: *const model_mod.ModelConfig, keep: []const u8, promp
                 const id = scheduler_mod.idleModelToUnload(r.sch, r.keep) orelse return false;
                 log.info("  prompt {d} tokens does not fit — unloading idle model {s} first\n", .{ r.prompt_ids.len, id });
                 r.sch.unloadModelIfIdle(id, 0) catch return false;
-                r.bill.* = prefillAdmissionBill(r.config, r.prompt_ids.len, r.max_tokens, r.kv_override, r.prompt_ids, .{ .mtp_on = r.enable_mtp });
+                r.bill.* = prefillAdmissionBill(r.config, r.prompt_ids.len, r.max_tokens, r.kv_override, r.prompt_ids, .{ .mtp_on = r.enable_mtp, .marks = r.media_bytes == 0 });
                 r.bill.needed += r.media_bytes;
                 return true;
             }

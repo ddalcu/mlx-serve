@@ -60,7 +60,7 @@ fn reviseBudget(sch: *Scheduler, entry: *LoadedModel, grow_only: bool) void {
     if (!hc.ram_enabled) return;
     const config = entry.config orelse return;
     var idle: u64 = 0;
-    const budget = sch.prefix_cache_mem_resolver.?(config, sch.prefix_cache_mem_bytes, .{ .exclude_bytes = hc.residentBytes(), .quiet = true }, &idle);
+    const budget = sch.prefix_cache_mem_resolver.?(config, sch.prefix_cache_mem_bytes, .{ .exclude_bytes = hc.residentBytes(), .quiet = true, .shares_session = hc.shares_session }, &idle);
     if (grow_only and prefix_cache_mod.HotPrefixCache.budgetShrinks(hc.max_kv_bytes, budget)) return;
     hc.setBudget(budget);
     hc.ssd_idle_mem = idle;

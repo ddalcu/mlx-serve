@@ -44,6 +44,8 @@ const qsaScoreFusedOffGuard = @import("bills_test.zig").qsaScoreFusedOffGuard;
 const qwen4RequestTestConfig = @import("bills_test.zig").qwen4RequestTestConfig;
 const qwen4DeployedTestConfig = @import("bills_test.zig").qwen4DeployedTestConfig;
 const slotFixedKvBytes = @import("bills.zig").slotFixedKvBytes;
+const promptMarkBytes = @import("bills.zig").promptMarkBytes;
+const markBytes = @import("bills.zig").markBytes;
 const kvBytesPerTokenAtBits = @import("bills.zig").kvBytesPerTokenAtBits;
 const WarmPrefix = @import("bills.zig").WarmPrefix;
 const prefillMemoryNeeded = @import("bills.zig").prefillMemoryNeeded;
@@ -300,14 +302,33 @@ pub fn prefillNeededAtChunk(
     // `bill.streamBudget`); a longer prompt is the plugin's refusal by name.
     if (config.plugin) |b| if (b.parsed.caps.streamed_weights) return 0;
     // A model that sizes its own prompt passes (`ModelTable.passes`) bills them.
-    if (config.passPromptBill(seq, chunk, kv_bits)) |b| return b;
+    if (config.passPromptBill(seq, chunk, kv_bits)) |b| return b +| promptMarkBytes(config, kv_bits, warm, seq) +| sharedRowsSlack(config, seq, kv_bits, warm) -| movedRowsCredit(config, seq, kv_bits, warm);
     if (config.isDsv41()) return dsv41PrefillMemoryNeeded(config, seq, chunk) -| dsv41WarmCredit(config, warm, seq);
     const drafter: u64 = (seq +| @min(@as(u64, max_tokens), transformer_mod.KVCache.RESERVE_GEN_HEADROOM)) *| config.drafter_ctx_bytes_per_token;
     if (config.isGlm5()) return glm5PrefillMemoryNeeded(config, seq, max_tokens, kv_bits, chunk, warm) +| drafter;
     const fwd_rows = warmForwardRows(seq, warm.matched_tokens);
     return prefillMemoryNeeded(seq, heads, kv_heads, config.kvBytesPerToken(), hdim, config.prefillScoreHeadDim(), hidden, ffn, kv_bits, chunk, config.prefillAttnKeys(seq), prefillStreamBytesPerToken(config), prefillDequantWeightBytes(config), prefillRequestTerms(config, seq, max_tokens, kv_bits, chunk, warm)) +
         qsaMaskBytes(config, @min(chunk, fwd_rows), seq) +
-        drafter;
+        drafter + promptMarkBytes(config, kv_bits, warm, seq);
+}
+
+/// PURE: the room a prompt that copies the rows it shares may have past its end, where the host keeps the model's rows.
+fn sharedRowsSlack(config: *const model_mod.ModelConfig, seq: u64, kv_bits: u64, warm: WarmPrefix) u64 {
+    const caps = config.plugin.?.parsed.caps;
+    if (!caps.prefix_cache or caps.owns_decode_state or warm.matched_tokens == 0 or warm.will_donate or markBytes(config, kv_bits) == 0) return 0;
+    return (transformer_mod.KVCache.nextCapacity(@intCast(seq), @intCast(seq + 1)) - seq) *| kvBytesPerTokenAtBits(config.kvBytesPerToken(), kv_bits);
+}
+
+/// PURE: what a prompt's bill counts that a taken-over prompt already holds, where the host keeps the model's rows. A
+/// buffer that grows is billed the slack its last grow may add and one layer's old copy (`KVCache.grow_at_once`).
+fn movedRowsCredit(config: *const model_mod.ModelConfig, seq: u64, kv_bits: u64, warm: WarmPrefix) u64 {
+    const caps = config.plugin.?.parsed.caps;
+    if (!caps.prefix_cache or caps.owns_decode_state) return 0;
+    const row = kvBytesPerTokenAtBits(config.kvBytesPerToken(), kv_bits);
+    const held = warm.creditedRows(seq) *| row;
+    if (!warm.grows(seq)) return held;
+    const slack = transformer_mod.KVCache.nextCapacity(@intCast(seq), @intCast(seq + 1)) - seq;
+    return held -| slack *| row -| warm.capacity_tokens *| row / @max(config.num_hidden_layers, 1);
 }
 
 /// Headroom a rung must clear beyond its own bill when the long-context gate is what widened
@@ -1913,13 +1934,23 @@ test "prefill chunk: a model's own prompt passes set the pin, the cut and the bi
             const n = (rows + max - 1) / max;
             return @intCast((rows + n - 1) / n);
         }
+        /// GLM-5.4's: every row once, the loop's second cycle through its window, the block drafter's rows through its own.
+        fn layout(_: *const abi.Parsed, _: ?*const abi.LayerSpan, out: [*]abi.LayerCache, _: u32) callconv(.c) u32 {
+            for (out[0..78]) |*l| l.* = .{ .kv_heads = 1, .k_dim = 512, .v_dim = 64 };
+            for (out[78..106]) |*l| l.* = .{ .kind = .sliding, .window = 128, .kv_heads = 1, .k_dim = 512, .v_dim = 64 };
+            for (out[106..111]) |*l| l.* = .{ .kind = .sliding, .window = 2048, .kv_heads = 1, .k_dim = 768, .v_dim = 768 };
+            return 111;
+        }
     };
     const hooks: abi.PassHooks = .{ .widest = &P.widest, .chunk = &P.chunk };
     var table: abi.ModelTable = undefined;
     table.size = @sizeOf(abi.ModelTable);
     table.bill = &P.bill;
     table.passes = &hooks;
+    table.cache = &.{ .layout = &P.layout };
     var binding: plugin_config.Binding = .{ .table = &table };
+    binding.parsed.caps.prefix_cache = false;
+    binding.parsed.cache.sliding_ring = 2304;
     var cfg = try model_mod.parseConfigFromJson(t.allocator, model_mod.dsv41_release_config);
     const own = cfg.plugin;
     defer {
@@ -1944,6 +1975,74 @@ test "prefill chunk: a model's own prompt passes set the pin, the cut and the bi
     try t.expectEqual(@as(usize, 40_000), cfg.cappedPrefillChunk(8192));
     try t.expectEqual(@as(?usize, 33_334), cfg.passPrefillChunk(40_000, 100_000));
     try t.expect(cfg.passPrefillChunk(0, 100_000) == null);
+    // Where the host keeps its caches, the marks along the prompt come on top, and one for a prompt that parts from it.
+    const mark = 38_633_472;
+    var dist: abi.DistHooks = undefined;
+    dist.size = @sizeOf(abi.DistHooks);
+    table.dist = &dist;
+    binding.parsed.caps.prefix_cache = true;
+    try t.expectEqual(0, promptMarkBytes(&cfg, 16, .{}, 100_000));
+    cfg.dist_shard = .{ .rank = 0, .size = 2 };
+    const plan = @import("hot_cache_plan.zig");
+    defer plan.clearResolvedPrefixCacheMem();
+    const row = cfg.kvBytesPerToken();
+    const fixed = @import("bills.zig").slotFixedKvBytes(&cfg, 16, cfg.pinned_prefill_chunk);
+    plan.publishResolvedPrefixCacheMem(row * 340_000 + fixed + 33 * mark);
+    for ([_][2]u64{ .{ 2047, 1 }, .{ 19_682, 10 }, .{ 307_200, 33 } }) |c| {
+        try t.expectEqual(c[1] * mark, promptMarkBytes(&cfg, 16, .{}, c[0]));
+        try t.expectEqual(c[0] * 10 + 4096 * 1000 + c[1] * mark, prefillNeededAtChunk(&cfg, c[0], 256, 16, 4096, .{}));
+    }
+    // A next turn has those of its start already.
+    try t.expectEqual(2 * mark, promptMarkBytes(&cfg, 16, .{ .matched_tokens = 300_000 }, 307_200));
+    // Memory short of the marks alone refuses no prompt: they are billed what is free beside it.
+    {
+        const prefillAdmissionBill = @import("admit.zig").prefillAdmissionBill;
+        const saved = memory_ceiling.overrides().*;
+        defer memory_ceiling.overrides().* = saved;
+        const most: u64 = 1 << 40;
+        memory_ceiling.overrides().* = .{
+            .static_ceiling = most,
+            .device_working_set = most,
+            .wired_limit_mb = 0,
+            .machine_free = .{ .idle = most, .request = most },
+            .mlx = .{ .active = 0, .pool = 0 },
+            .load_available = most,
+        };
+        const all = prefillAdmissionBill(&cfg, 300_000, 256, .dense, null, .{});
+        try t.expectEqual(prefillNeededAtChunk(&cfg, 300_000, 256, 16, all.chunk, .{}), all.needed);
+        const plain = all.needed - 33 * mark;
+        for ([_]u64{ 40 * mark, 5 * mark, 0 }) |beside| {
+            memory_ceiling.overrides().static_ceiling = plain + beside;
+            memory_ceiling.overrides().device_working_set = plain + beside;
+            const bill = prefillAdmissionBill(&cfg, 300_000, 256, .dense, null, .{});
+            try t.expectEqual(plain + beside, bill.available);
+            try t.expectEqual(plain + @min(33 * mark, beside), bill.needed);
+        }
+        // Media takes that room first: a prompt with any leaves no marks.
+        const ids = try t.allocator.alloc(u32, 300_000);
+        defer t.allocator.free(ids);
+        @memset(ids, 1);
+        memory_ceiling.overrides().static_ceiling = plain + 5 * mark;
+        memory_ceiling.overrides().device_working_set = plain + 5 * mark;
+        var bill: @import("admit.zig").AdmissionBill = undefined;
+        const admitPrompt = @import("admit.zig").admitPrompt;
+        try t.expect(admitPrompt(&cfg, "", ids, 256, .dense, false, 5 * mark, &bill));
+        try t.expect(!admitPrompt(&cfg, "", ids, 256, .dense, false, 5 * mark + 1, &bill));
+        // One that does not fit without them is.
+        memory_ceiling.overrides().static_ceiling = plain - 1;
+        memory_ceiling.overrides().device_working_set = plain - 1;
+        try t.expectEqual(plain, prefillAdmissionBill(&cfg, 300_000, 256, .dense, null, .{}).needed);
+    }
+    // Where the budget holds the prompt and its answer and little more, only what is left goes to marks: no entry
+    // outgrows the budget by them.
+    for ([_]u64{ 0, 1, 7 }) |n| {
+        plan.publishResolvedPrefixCacheMem(row * (300_000 + 32_768) + fixed + n * mark + mark / 2);
+        try t.expectEqual(n * mark, promptMarkBytes(&cfg, 16, .{}, 300_000));
+    }
+    // Nor for any where no prompt is kept.
+    plan.publishResolvedPrefixCacheMem(0);
+    try t.expectEqual(300_000 * 10 + 4096 * 1000, prefillNeededAtChunk(&cfg, 300_000, 256, 16, 4096, .{}));
+    cfg.dist_shard = null;
     // A table from before the field plans nothing and bills nothing of its own.
     table.size = @offsetOf(abi.ModelTable, "passes");
     try t.expect(cfg.passHooks() == null and cfg.passPromptBill(4096, 4096, 16) == null);

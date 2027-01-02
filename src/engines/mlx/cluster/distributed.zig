@@ -3687,7 +3687,7 @@ pub const TensorWorker = struct {
 
 fn servePrefix(link: *const Link, worker: *TensorWorker, m: Msg) !Msg {
     const p = worker.prefix orelse return error.DistBadMessage;
-    if (m[1] == @backingInt(tensor_prefix.Op.begin)) {
+    if (tensor_prefix.Op.carriesIds(m[1])) {
         if (m[5] <= 0) return error.DistBadMessage;
         const arr = try recvNow(link, &.{m[5]}, .int32, 0);
         defer _ = mlx.mlx_array_free(arr);
