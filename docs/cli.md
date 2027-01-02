@@ -52,6 +52,25 @@ mlx-serve --model ~/models/Qwen3.5-4B-Q4_K_M.gguf --serve
 
 `mlx-serve --help` lists every flag. Defaults are `--host 127.0.0.1 --port 11234`: the server answers this machine only, and `--host 0.0.0.0` lets other devices and containers connect.
 
+### Preloading companions on a headless Mac
+
+The launcher in the source tree works with an existing loopback-only launchd
+command. Set `keep_resident: true` in the default chat model's model settings
+before using it, and give the server enough resident slots and memory for the
+companion models. The launcher uses the ordinary load policy, including its
+eviction rules for unpinned models.
+
+```sh
+/path/to/launch-with-residents.sh 60 chat-id embedding-id speech-id -- \
+  /path/to/mlx-serve --model /path/to/chat-id --serve --host 127.0.0.1 --port 11234
+```
+
+Pass the exact local IDs listed in `/v1/models` and make `jq` available in the
+job's `PATH`. Use a loopback listener that accepts local API calls without a key.
+The launcher preserves the server PID and waits for the configured chat default
+before loading companions in order. It reports a preload failure to stderr and
+the server keeps running.
+
 ## One-shot, without a server
 
 ```bash
