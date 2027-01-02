@@ -33,7 +33,8 @@ const MropeCosSin = @import("../../../sdk/blocks/rope/mrope.zig").MropeCosSin;
 const mropeContext = @import("../../../engines/mlx/methods/mrope.zig").mropeContext;
 const yarnMscale = @import("../../../engines/mlx/methods/yarn.zig").yarnMscale;
 const fusedSdpa256Prefill = @import("../../../sdk/blocks/attention/attn256.zig").fusedSdpa256Prefill;
-const naxAvailable = @import("../../../mlx/device.zig").naxAvailable;
+const device = @import("../../../mlx/device.zig");
+const naxAvailable = device.naxAvailable;
 const batchedAttnPerSlot = @import("../../../sdk/blocks/attention/batched.zig").batchedAttnPerSlot;
 const stridedSigmoidGateMul = @import("../../../sdk/blocks/attention/gates.zig").stridedSigmoidGateMul;
 const kvAttnFusedEligible = @import("../../../sdk/blocks/attention/kv_quant_attn.zig").kvAttnFusedEligible;
@@ -335,7 +336,7 @@ pub fn gatedFullAttnProjected(
                     noteQsaArmForSlots(slots, .mask);
                     if (self.cost_trace_active) self.cost_attention |= 16;
                     attn_out_b = try self.stackedBatchedAttn(q_rope, dense_views, seq_len, attn_scale, ctx.qsa_mask);
-                } else if (batchedAttnUsesPerSlot(self.config.head_dim, dense_views, naxAvailable())) {
+                } else if (batchedAttnUsesPerSlot(cfg.head_dim, dense_views, naxAvailable()) or eightSlotRead(cfg.head_dim, h_count, dense_views, seq_len)) {
                     attn_out_b = try self.perSlotBatchedAttn(q_rope, dense_views, fused_buf[0..slots.len], seq_len, attn_scale);
                 } else {
                     attn_out_b = try self.stackedBatchedAttn(q_rope, dense_views, seq_len, attn_scale, .{ .ctx = null });
@@ -989,6 +990,13 @@ pub fn batchedAttnUsesPerSlot(head_dim: usize, views: []const DenseKVView, nax: 
     return (nax and head_dim == 256) or batchedAttnPerSlot(views);
 }
 
+// Short prefixes use per-slot SDPA until the eight-cache kernel can take over.
+fn eightSlotRead(head_dim: usize, heads: c_int, views: []const DenseKVView, seq_len: c_int) bool {
+    if (seq_len != 1 or head_dim != 256 or heads != 16 or views.len != 8 or !device.device().isG16s()) return false;
+    for (views) |v| _ = @import("dense_slots.zig").viewLength(v) orelse return false;
+    return true;
+}
+
 /// The per-slot batched read: each slot's query rows attend its OWN view, so nothing is
 /// padded, copied or masked, and the causal and quantized-KV kernels serve it as they
 /// serve a solo slot. `fused[i]` is slot i's `ForwardCtx.kv_attn_fused`.
@@ -1000,6 +1008,9 @@ pub fn perSlotBatchedAttn(
     seq_len: c_int,
     attn_scale: f32,
 ) !mlx.mlx_array {
+    if (seq_len == 1) {
+        if (try @import("dense_slots.zig").attend(self.s, q, views, attn_scale)) |out| return out;
+    }
     const none_mask = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(none_mask);
     var outs: [MAX_BATCH_ROWS]mlx.mlx_array = undefined;
@@ -1077,4 +1088,78 @@ test "batchedAttnUsesPerSlot: NAX hd=256 and sym_i8 views engage per-slot below 
         .group_size = 16,
     };
     try std.testing.expect(batchedAttnUsesPerSlot(256, &.{sym8_view}, false));
+}
+
+test "batchedAttnUsesPerSlot: eight short Qwen4 slots on G16S avoid KV stacking" {
+    const saved = device.device_override;
+    defer device.device_override = saved;
+    device.device_override = .{ .gen = 16, .apple_suffix = 's' };
+    const data = try std.testing.allocator.alloc(u16, 2 * 540 * 256);
+    defer std.testing.allocator.free(data);
+    @memset(data, 0);
+    const k = mlx.mlx_array_new_data(data.ptr, &.{ 1, 2, 540, 256 }, 4, .bfloat16);
+    defer _ = mlx.mlx_array_free(k);
+    const views: [8]DenseKVView = @splat(.{ .k = k, .v = k, .owned = false });
+    try std.testing.expect(eightSlotRead(256, 16, &views, 1));
+    try std.testing.expect(!eightSlotRead(256, 16, &views, 3));
+    try std.testing.expect(!eightSlotRead(256, 16, views[0..7], 1));
+    try std.testing.expect(!eightSlotRead(128, 16, &views, 1));
+    try std.testing.expect(!eightSlotRead(256, 32, &views, 1));
+    const other = mlx.mlx_array_new_data(data.ptr, &.{ 1, 1, 540, 256 }, 4, .bfloat16);
+    defer _ = mlx.mlx_array_free(other);
+    const one_head: [8]DenseKVView = @splat(.{ .k = other, .v = other, .owned = false });
+    try std.testing.expect(!eightSlotRead(256, 16, &one_head, 1));
+    var mismatch = views;
+    mismatch[6].v = other;
+    try std.testing.expect(!eightSlotRead(256, 16, &mismatch, 1));
+    var quantized = views;
+    quantized[7].scheme = .affine;
+    try std.testing.expect(!eightSlotRead(256, 16, &quantized, 1));
+    device.device_override = .{ .gen = 16, .apple_suffix = 'g' };
+    try std.testing.expect(!eightSlotRead(256, 16, &views, 1));
+    device.device_override = .{ .gen = 15 };
+    try std.testing.expect(!eightSlotRead(256, 16, &views, 1));
+    device.device_override = .{ .gen = 16, .phone = true };
+    try std.testing.expect(!eightSlotRead(256, 16, &views, 1));
+}
+
+test "Qwen4 eight-slot attention tracks fp32 on unequal short prefixes" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!@import("dense_slots.zig").eligible(device.device())) return error.SkipZigTest;
+    for ([_]usize{ 384, 511, 529 }) |shortest| try checkEightSlotRead(shortest);
+}
+
+fn checkEightSlotRead(shortest: usize) !void {
+    const parity = @import("../../../sdk/testing/parity.zig");
+    var trunk: Trunk = undefined;
+    trunk.s = mlx.gpuStream();
+    trunk.allocator = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(1512);
+    const rnd = prng.random();
+    var views: [8]DenseKVView = @splat(.{ .k = .{}, .v = .{}, .owned = true });
+    defer for (&views) |*view| view.deinit();
+    var g = @import("../../../mlx/ops.zig").Graph.init(std.testing.allocator, trunk.s);
+    defer g.deinit();
+    var wide = views;
+    for (&views, 0..) |*view, i| {
+        const shape = [_]c_int{ 1, 2, @intCast(shortest + i), 256 };
+        view.k = try parity.testRandWeightBf16(rnd, &shape, trunk.s);
+        view.v = try parity.testRandWeightBf16(rnd, &shape, trunk.s);
+        view.kv_cap = shape[2];
+        wide[i] = .{ .k = try g.astype(view.k, .float32), .v = try g.astype(view.v, .float32), .owned = false, .kv_cap = shape[2] };
+    }
+    try std.testing.expect(eightSlotRead(256, 16, &views, 1));
+    const seq = 1;
+    const q = try parity.testRandWeightBf16(rnd, &.{ 8, 16, seq, 256 }, trunk.s);
+    defer _ = mlx.mlx_array_free(q);
+    const stacked = try trunk.stackedBatchedAttn(q, &views, seq, 0.0625, .{ .ctx = null });
+    defer _ = mlx.mlx_array_free(stacked);
+    const fused: [8]bool = @splat(false);
+    const separate = try trunk.perSlotBatchedAttn(q, &views, &fused, seq, 0.0625);
+    defer _ = mlx.mlx_array_free(separate);
+    const truth = try g.adopt(try trunk.stackedBatchedAttn(try g.astype(q, .float32), &wide, seq, 0.0625, .{ .ctx = null }));
+    const before = try parity.testErrVsTruth(stacked, truth, trunk.s);
+    const after = try parity.testErrVsTruth(separate, truth, trunk.s);
+    try std.testing.expect(after.rms <= before.rms);
+    try std.testing.expect(after.max <= before.max);
 }

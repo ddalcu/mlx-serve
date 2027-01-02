@@ -19,6 +19,37 @@ const ssmFreeQsaState = @import("../qsa/history.zig").ssmFreeQsaState;
 const Qwen4MtpProject = @import("../mtp.zig").Qwen4MtpProject;
 const Trunk = @import("../trunk.zig").Trunk;
 
+// The width sweep uses one sequence. Decode dispatches on eight independent rows.
+pub fn warmupEight(t: *Trunk, dense_kv: bool) !void {
+    if (!@import("../../../mlx/device.zig").device().isG16s() or !mlx.metalKernelsAvailable() or !mlx.streamIsGpu(t.s)) return;
+    if (dense_kv and try @import("dense_slots.zig").warm(t)) log.info("[qwen4] warmed eight-slot attention (bf16 and fp32 partials)\n", .{});
+    const c = t.config;
+    if (c.hidden_size != 2048 or c.hc_count != 4 or c.num_experts != 256 or c.num_experts_per_tok != 8 or c.moe_intermediate_size != 512) return;
+    if (t.tp != null or t.outside != null or t.hasStreamedExperts()) return;
+    for (t.moe_layers) |*layer| {
+        const w = if (layer.hc_mlp) |*hc| hc else continue;
+        const experts = switch (layer.mlp) {
+            .moe => |*mw| mw,
+            else => continue,
+        };
+        var g = @import("../../../mlx/ops.zig").Graph.init(t.allocator, t.s);
+        defer g.deinit();
+        const h = try g.contiguous(try g.zeros(&.{ 8, 1, 8192 }, .bfloat16));
+        var pre = try t.hcRead(h, w, 8, 1);
+        defer pre.deinit();
+        const out = try g.adopt(try t.moeMLP(pre.mixed, experts));
+        try specWarmEval(&.{out});
+        if (pre.inj.ctx != null) {
+            if (try t.hcReadFusedFor(h, w, 8, 1, .{ .out = out, .inj = pre.inj })) |post| {
+                const arrays = [_]mlx.mlx_array{ post.mixed, post.inj, post.stream };
+                defer freeArrays(&arrays);
+                try specWarmEval(&arrays);
+            }
+        }
+        break;
+    }
+}
+
 const MAX_WARM_SEQ: usize = MAX_WIDTH_WARM + 1;
 const MAX_WIDTH_WARM: usize = 8;
 

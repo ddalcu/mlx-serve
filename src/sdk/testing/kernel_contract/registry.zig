@@ -101,6 +101,11 @@ test "kernel contract gate 5: every registered launch fits every chip, every lim
     var controls: usize = 0;
     for (set.kernels.items) |k| {
         const mark = out.items.len;
+        // Offline M1/M2 capture evaluates the launch on the local GPU.
+        if (k.spec.g16s) {
+            const launch = k.vt.launch.?(k.ctx);
+            try std.testing.expect(!launch.offline and launch.min_gen == 16);
+        }
         const n = try gate5(a, k, &out);
         const known = if (k.spec.known) |kn| kn.gate == .limits else false;
         if (k.control == .limits) {
@@ -180,7 +185,7 @@ test "sharded: kernel contract gates 1-4: every registered kernel passes, every 
     var t: gates.Tally = .{};
     try gates.runAll(a, mine.items, 0xc0de, &t);
     if (t.cached != 0) std.debug.print("[test-cache] {d} cached kernels\n", .{t.cached});
-    std.debug.print("SUMMARY kernel contract: {d}/{d} kernels pass gates 1-4, {d} known findings, {d}/{d} controls red, {d} need NAX\n", .{ t.passed, t.kernels, t.known, t.caught, t.controls, t.skipped });
+    std.debug.print("SUMMARY kernel contract: {d}/{d} kernels pass gates 1-4, {d} known findings, {d}/{d} controls red, {d} skipped on this GPU\n", .{ t.passed, t.kernels, t.known, t.caught, t.controls, t.skipped });
     try std.testing.expectEqual(@as(usize, 0), t.problems());
 }
 

@@ -480,6 +480,10 @@ v2 tiling (BQ=64, BK=32, 8 simdgroups, register-resident Q, uint4 staging) was
 picked by our own microbenchmark sweep, and a sliding-window band arm and
 key-axis chunked dispatch were added.
 
+Qwen4's `dense_slots_part.metal` and `dense_slots_merge.metal` adapt the
+reduction order in MLX's `mlx/backend/metal/kernels/sdpa_vector.h`
+(Copyright © 2024 Apple Inc.) for eight independently strided KV caches.
+
 The verifier expert-pair kernel (`VERIFY_EXPERT_REUSE_SOURCE`) adapts the
 4-bit affine `qmv_impl`, `load_vector` and `qdot` arithmetic from MLX's
 `backend/metal/kernels/quantized.h`. Modifications: sorted expert-run pairing,

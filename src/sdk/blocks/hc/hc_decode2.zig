@@ -25,6 +25,8 @@ const ROWS_TG: c_int = 8 * RPS;
 const COLS_TG: c_int = 16;
 
 pub const ND_SOURCE = kernelSource("kernels/hc/hc_decode2_nd.metal");
+pub const NORM_SOURCE = kernelSource("kernels/hc/hc_decode2_norm.metal");
+pub const DOWN_SOURCE = kernelSource("kernels/hc/hc_decode2_down.metal");
 
 pub const U2_SOURCE = kernelSource("kernels/hc/hc_decode2_u2.metal");
 
@@ -35,8 +37,9 @@ pub const U2_SOURCE = kernelSource("kernels/hc/hc_decode2_u2.metal");
 pub const U2V_SOURCE = kernelSource("kernels/hc/hc_decode2_u2v.metal");
 
 var engaged = false;
-/// Reads served by the two launches (the tests assert the path engaged).
+/// Fused reads served, including the split down launch.
 pub var served: u64 = 0;
+pub var served_split: u64 = 0;
 /// Of those, reads whose up launch took the vectorized kernel.
 pub var served_vec: u64 = 0;
 
@@ -99,9 +102,17 @@ fn run(kernel: mlx.mlx_fast_metal_kernel, cfg: mlx.mlx_fast_metal_kernel_config,
     }
 }
 
-const Key = struct { hc: c_int, h: c_int, r: c_int, inj: c_int, wr: c_int, bits: u32, gs: c_int, dtype: mlx.mlx_dtype, rows: c_int, solo: bool };
-const Armed = struct { key: Key, nd: mlx.mlx_fast_metal_kernel_config, up: mlx.mlx_fast_metal_kernel_config, upv: ?mlx.mlx_fast_metal_kernel_config };
+const Key = struct { hc: c_int, h: c_int, r: c_int, inj: c_int, wr: c_int, bits: u32, gs: c_int, dtype: mlx.mlx_dtype, rows: c_int, solo: bool, slots: bool = false };
+const Armed = struct {
+    key: Key,
+    nd: mlx.mlx_fast_metal_kernel_config,
+    down: ?mlx.mlx_fast_metal_kernel_config,
+    up: mlx.mlx_fast_metal_kernel_config,
+    upv: ?mlx.mlx_fast_metal_kernel_config,
+};
 var nd_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var norm_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var down_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var up_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var up_v_kernel: ?mlx.mlx_fast_metal_kernel = null;
 /// A mixed pack's per-layer widths each keep their configs, so no layer re-arms; round-robin eviction.
@@ -131,7 +142,7 @@ fn aligned16(a: mlx.mlx_array) bool {
     return @intFromPtr(p) % 16 == 0;
 }
 
-/// The two-launch read of `rows` rows, or null outside its envelope (the caller keeps the
+/// The fused read of `rows` rows, or null outside its envelope (the caller keeps the
 /// unfused chain). `dw` [R, K/vpw] and `uw` [K, R/vpw] are the packed projections with
 /// scales and biases in x's dtype, `iw` the dense [K, hc] inject weight or null-ctx.
 pub fn read(
@@ -181,7 +192,8 @@ pub fn read(
 
     const shape = mlx.getShape(x);
     const solo = shape.len >= 3 and shape[0] == 1 and shape[1] == rows;
-    const key = Key{ .solo = solo, .hc = hc, .h = hidden, .r = R, .inj = inj, .wr = wr, .bits = bits, .gs = gs, .dtype = dt, .rows = rows };
+    const slots = shape.len >= 3 and shape[0] == 8 and shape[1] == 1;
+    const key = Key{ .slots = slots, .solo = solo, .hc = hc, .h = hidden, .r = R, .inj = inj, .wr = wr, .bits = bits, .gs = gs, .dtype = dt, .rows = rows };
     if (nd_kernel == null) {
         const ins = [_][*:0]const u8{ "x_in", "nw", "iw", "eps", "wo_in", "wi_in", "dw_q", "dw_s", "dw_b" };
         const outs = [_][*:0]const u8{ "xn_out", "parts_out", "xs_out" };
@@ -197,17 +209,24 @@ pub fn read(
         const outs = [_][*:0]const u8{ "mixed_out", "inj_out" };
         up_v_kernel = try makeKernel("mlxserve_hc_read_u2v", &ins, &outs, U2V_SOURCE);
     }
-    const pr: c_int = R + hc;
     const cfgs: Armed = for (armed) |a| {
         if (a != null and std.meta.eql(a.?.key, key)) break a.?;
     } else blk: {
-        const groups = @divExact(R, ROWS_TG) + inj;
         const gpu = @import("../../../mlx/device.zig").device();
+        const split = splitDownRows(gpu, key);
+        const groups = @divExact(R, ROWS_TG) + inj;
         const adjacent = adjacentDownRows(gpu, key);
         const grid = [3]c_int{ if (adjacent) 256 * rows else 256, groups * hc, if (gpu.nax) 1 else rows };
         const nd_rows_tmpl: c_int = if (gpu.nax and !adjacent) rows else 1;
-        const nd = try config(&.{ .{ rows * K, dt }, .{ rows * hc * pr, .float32 }, .{ if (wr == 1) rows * K else 1, dt } }, grid, 256, &.{ .{ "HC", hc }, .{ "H", hidden }, .{ "R", R }, .{ "GS", gs }, .{ "BITS", @intCast(bits) }, .{ "INJ", inj }, .{ "WR", wr }, .{ "RPS", RPS }, .{ "ROWS_TG", ROWS_TG }, .{ "ROWS", nd_rows_tmpl } }, dt);
+        const nd = if (split)
+            try config(&.{ .{ rows * K, dt }, .{ rows * hc * hc, .float32 }, .{ if (wr == 1) rows * K else 1, dt } }, splitNormGrid(rows, hc), 256, &.{ .{ "HC", hc }, .{ "H", hidden }, .{ "WR", wr } }, dt)
+        else
+            try config(&.{ .{ rows * K, dt }, .{ rows * hc * (R + hc), .float32 }, .{ if (wr == 1) rows * K else 1, dt } }, grid, 256, &.{ .{ "HC", hc }, .{ "H", hidden }, .{ "R", R }, .{ "GS", gs }, .{ "BITS", @intCast(bits) }, .{ "INJ", inj }, .{ "WR", wr }, .{ "RPS", RPS }, .{ "ROWS_TG", ROWS_TG }, .{ "ROWS", nd_rows_tmpl } }, dt);
         errdefer _ = mlx.mlx_fast_metal_kernel_config_free(nd);
+        const down = if (split) try downConfig() else null;
+        errdefer if (down) |c| {
+            _ = mlx.mlx_fast_metal_kernel_config_free(c);
+        };
         const up = try config(&.{ .{ rows * hidden, dt }, .{ rows * hc, dt } }, .{ 32 * COLS_TG, @divExact(hidden, COLS_TG), rows }, 32 * COLS_TG, &.{ .{ "HC", hc }, .{ "H", hidden }, .{ "R", R }, .{ "GS", gs }, .{ "BITS", @intCast(bits) }, .{ "INJ", inj }, .{ "COLS", COLS_TG } }, dt);
         errdefer _ = mlx.mlx_fast_metal_kernel_config_free(up);
         const upv: ?mlx.mlx_fast_metal_kernel_config = if (upVectorized(rows, hc, R, bits, gs))
@@ -216,10 +235,11 @@ pub fn read(
             null;
         if (armed[armed_next]) |old| {
             _ = mlx.mlx_fast_metal_kernel_config_free(old.nd);
+            if (old.down) |c| _ = mlx.mlx_fast_metal_kernel_config_free(c);
             _ = mlx.mlx_fast_metal_kernel_config_free(old.up);
             if (old.upv) |c| _ = mlx.mlx_fast_metal_kernel_config_free(c);
         }
-        const fresh: Armed = .{ .key = key, .nd = nd, .up = up, .upv = upv };
+        const fresh: Armed = .{ .key = key, .nd = nd, .down = down, .up = up, .upv = upv };
         armed[armed_next] = fresh;
         armed_next = (armed_next + 1) % armed.len;
         break :blk fresh;
@@ -229,10 +249,21 @@ pub fn read(
     const wi = if (pend) |p| p.inj else nw;
     // Dense weights carry no scales; the kernel never reads the operands bound in their place.
     const dsb: [4]mlx.mlx_array = if (dense) .{ nw, nw, nw, nw } else .{ ds, db, us, ub };
-    try run(nd_kernel.?, cfgs.nd, &.{ x, nw, if (inj == 1) iw else nw, eps, wo, wi, dw, dsb[0], dsb[1] }, s, &nd_out);
+    if (cfgs.down != null) {
+        if (norm_kernel == null) norm_kernel = try makeKernel("mlxserve_hc_read_norm", &.{ "x_in", "nw", "iw", "eps", "wo_in", "wi_in" }, &.{ "xn_out", "parts_out", "xs_out" }, NORM_SOURCE);
+        try run(norm_kernel.?, cfgs.nd, &.{ x, nw, iw, eps, wo, wi }, s, &nd_out);
+    } else {
+        try run(nd_kernel.?, cfgs.nd, &.{ x, nw, if (inj == 1) iw else nw, eps, wo, wi, dw, dsb[0], dsb[1] }, s, &nd_out);
+    }
     defer _ = mlx.mlx_array_free(nd_out[0]);
     defer _ = mlx.mlx_array_free(nd_out[1]);
     errdefer _ = mlx.mlx_array_free(nd_out[2]);
+    if (cfgs.down) |cfg| {
+        const parts = try applyDown(s, cfg, &.{ nd_out[0], nd_out[1], dw, ds, db });
+        _ = mlx.mlx_array_free(nd_out[1]);
+        nd_out[1] = parts;
+        if (@import("builtin").is_test) served_split += 1;
+    }
     var upmix: [2]mlx.mlx_array = undefined;
     if (cfgs.upv != null and aligned16(uw)) {
         try run(up_v_kernel.?, cfgs.upv.?, &.{ nd_out[0], nd_out[1], uw, dsb[2], dsb[3] }, s, &upmix);
@@ -258,6 +289,31 @@ pub fn read(
     return .{ .mixed = upmix[0], .inj = inj_out, .stream = stream };
 }
 
+pub fn splitNormGrid(rows: c_int, hc: c_int) [3]c_int {
+    return .{ 256, hc, rows };
+}
+
+fn downConfig() !mlx.mlx_fast_metal_kernel_config {
+    return config(&.{.{ 8 * 4 * (256 + 4), .float32 }}, .{ 32 * 256 * 4, 1, 2 }, 256, &.{ .{ "HC", 4 }, .{ "H", 2048 }, .{ "R", 256 }, .{ "GS", 64 } }, .bfloat16);
+}
+
+fn applyDown(s: mlx.mlx_stream, cfg: mlx.mlx_fast_metal_kernel_config, inputs: *const [5]mlx.mlx_array) !mlx.mlx_array {
+    if (!mlx.streamIsGpu(s)) return error.MetalKernelUnavailable;
+    if (down_kernel == null) {
+        down_kernel = try makeKernel("mlxserve_hc_read_down", &.{ "xn", "inj_in", "dw_q", "dw_s", "dw_b" }, &.{"parts_out"}, DOWN_SOURCE);
+        log.info("[qwen4] split hyper-connection down engaged: rows=8 tile=4\n", .{});
+    }
+    var parts: [1]mlx.mlx_array = undefined;
+    try run(down_kernel.?, cfg, inputs, s, &parts);
+    return parts[0];
+}
+
+// Normalize each stream once when the extra launch pays for itself in shared down weights.
+fn splitDownRows(d: @import("../../../mlx/device.zig").Device, key: Key) bool {
+    return d.isG16s() and key.slots and key.rows == 8 and key.hc == 4 and key.h == 2048 and
+        key.r == 256 and key.inj == 1 and key.bits == 8 and key.gs == 64 and key.dtype == .bfloat16;
+}
+
 // With just 132 groups on two dies, spreading rows beats reusing each weight in a loop.
 fn adjacentDownRows(d: @import("../../../mlx/device.zig").Device, key: Key) bool {
     return key.solo and d.nax and d.dies == 2 and key.hc == 4 and key.h == 2048 and key.r == 256 and
@@ -279,4 +335,22 @@ test "HC down row parallelism on dual-die NAX for short Qwen4 reads" {
     other = key;
     other.rows = 16;
     try std.testing.expect(!adjacentDownRows(gpu, other));
+}
+
+test "HC split down requires eight injected bf16 rows on G16S" {
+    const gpu = @import("../../../mlx/device.zig").Device{ .gen = 16, .apple_suffix = 's' };
+    const key = Key{ .hc = 4, .h = 2048, .r = 256, .inj = 1, .wr = 1, .bits = 8, .gs = 64, .dtype = .bfloat16, .rows = 8, .solo = false, .slots = true };
+    try std.testing.expect(splitDownRows(gpu, key));
+    var verify = key;
+    verify.slots = false;
+    try std.testing.expect(!splitDownRows(gpu, verify));
+    try std.testing.expect(!splitDownRows(.{ .gen = 16, .apple_suffix = 'g' }, key));
+    try std.testing.expect(!splitDownRows(.{ .gen = 16, .phone = true }, key));
+    try std.testing.expect(!splitDownRows(.{ .gen = 17, .nax = true }, key));
+    try std.testing.expect(!splitDownRows(.{ .gen = 15 }, key));
+    inline for (.{ .{ "rows", 7 }, .{ "rows", 9 }, .{ "hc", 2 }, .{ "h", 2560 }, .{ "r", 320 }, .{ "bits", 4 }, .{ "gs", 32 }, .{ "inj", 0 }, .{ "dtype", mlx.mlx_dtype.float16 } }) |change| {
+        var other = key;
+        @field(other, change[0]) = change[1];
+        try std.testing.expect(!splitDownRows(gpu, other));
+    }
 }

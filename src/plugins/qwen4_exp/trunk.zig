@@ -362,6 +362,8 @@ pub const Trunk = struct {
     pub const splitSsmToSlots = @import("trunk/batched.zig").splitSsmToSlots;
     // glp.zig
     pub const armGlp = @import("glp.zig").armGlp;
+    pub const warmupEight = @import("trunk/warmup.zig").warmupEight;
+
     // trunk/warmup.zig
     pub const warmupSpecVerify = @import("trunk/warmup.zig").warmupSpecVerify;
 

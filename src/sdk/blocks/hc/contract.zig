@@ -613,9 +613,21 @@ const PrefillUpMix = struct {
 /// Which outputs an `nd` registration reads: the normed and written streams (bf16), or the down/inject partials (f32).
 const NdPart = enum { streams, partials };
 
-const Cfg = struct { bits: u32, gs: usize = 64, inj: bool = true, wr: bool = true };
+const Cfg = struct {
+    bits: u32,
+    gs: usize = 64,
+    inj: bool = true,
+    wr: bool = true,
+    split: bool = false,
 
-/// A shape's rows are the decode rows; the geometry is Flash Next's.
+    const Dims = struct { h: usize, k: usize, r: usize };
+
+    fn dims(c: Cfg) Dims {
+        return if (c.split) .{ .h = SplitDown.h, .k = SplitDown.k, .r = SplitDown.rank } else .{ .h = HID, .k = K, .r = R };
+    }
+};
+
+/// Flash Next runs down in this launch. The split path only normalizes and injects.
 const Nd = struct {
     rig: metal.Rig,
     launch: *const metal.Launch,
@@ -641,24 +653,33 @@ const Nd = struct {
     }
 
     pub fn geometry(self: *const Nd, shape: Shape) ?metal.Geometry {
-        return self.geometryWith(shape, @import("../../../mlx/device.zig").naxAvailable());
+        return self.geometryWith(shape, !self.cfg.split and @import("../../../mlx/device.zig").naxAvailable());
     }
 
     fn geometryWith(self: *const Nd, shape: Shape, loop_rows: bool) ?metal.Geometry {
+        const dim = self.cfg.dims();
+        const rank = if (self.cfg.split) 0 else dim.r;
         const c = self.cfg;
         const rows: c_int = @intCast(shape.rows);
         if (shape.rows < 1 or shape.rows > 16) return null;
+        if (c.split and (shape.k != dim.k or shape.n != dim.r or shape.rows != SplitDown.rows)) return null;
         const inj: c_int = @intFromBool(c.inj);
-        const groups = @divExact(R, 8) + inj;
-        var g = metal.Geometry{ .grid = .{ 256, groups * HC, if (loop_rows) 1 else rows }, .tg = .{ 256, 1, 1 } };
-        g.out(&.{rows * K}, .bfloat16);
-        g.out(&.{rows * HC * (R + HC)}, .float32);
-        g.out(&.{if (c.wr) rows * K else 1}, .bfloat16);
+        const width: c_int = @intCast(dim.k);
+        const nr: c_int = @intCast(rank);
+        const groups = @divExact(nr, 8) + inj;
+        var g = metal.Geometry{ .grid = if (c.split) hd2.splitNormGrid(rows, HC) else .{ 256, groups * HC, if (loop_rows) 1 else rows }, .tg = .{ 256, 1, 1 } };
+        g.out(&.{rows * width}, .bfloat16);
+        g.out(&.{rows * HC * (nr + HC)}, .float32);
+        g.out(&.{if (c.wr) rows * width else 1}, .bfloat16);
         g.unread = if (self.part == .partials) 0b101 else if (c.wr) 0b010 else 0b110;
         g.dtype("T", .bfloat16);
         g.int("HC", HC);
-        g.int("H", HID);
-        g.int("R", R);
+        g.int("H", dim.h);
+        if (c.split) {
+            g.int("WR", @intFromBool(c.wr));
+            return g;
+        }
+        g.int("R", rank);
         g.int("GS", c.gs);
         g.int("BITS", c.bits);
         g.int("INJ", inj);
@@ -670,6 +691,7 @@ const Nd = struct {
     }
 
     pub fn prepare(self: *Nd, shape: Shape, fill: spec.Fill, seed: u64) !bool {
+        const dim = self.cfg.dims();
         if (self.geometry(shape) == null) return false;
         self.shape = shape;
         _ = self.arena.reset(.retain_capacity);
@@ -678,15 +700,15 @@ const Nd = struct {
         const rng = prng.random();
         const c = self.cfg;
         const rows = shape.rows;
-        self.x = try host.uniform(a, rng, rows * K, -4, 4, .bfloat16);
-        self.nw = try host.uniform(a, rng, K, 0.5, 1.5, .bfloat16);
-        self.iw = try host.uniform(a, rng, K * HC, -0.05, 0.05, .bfloat16);
-        self.wo = try host.uniform(a, rng, rows * HID, -1, 1, .bfloat16);
+        self.x = try host.uniform(a, rng, rows * dim.k, -4, 4, .bfloat16);
+        self.nw = try host.uniform(a, rng, dim.k, 0.5, 1.5, .bfloat16);
+        self.iw = try host.uniform(a, rng, dim.k * HC, -0.05, 0.05, .bfloat16);
+        self.wo = try host.uniform(a, rng, rows * dim.h, -1, 1, .bfloat16);
         self.wi = try host.uniform(a, rng, rows * HC, 0.5, 1.5, .bfloat16);
-        self.dw = try host.quantize(a, rng, R, K, c.bits, c.gs, .bfloat16);
+        self.dw = try host.quantize(a, rng, dim.r, dim.k, c.bits, c.gs, .bfloat16);
         switch (fill) {
             .random => {},
-            .nonfinite => host.plant(self.x, rows * HC, HID),
+            .nonfinite => host.plant(self.x, rows * HC, dim.h),
             .stress => {
                 // Gate 4: rows of +-8 norm to +-1 exactly (fast rsqrt's ulps cannot move a bf16 rounding there), unit
                 // weights times small integers; the partials sum integer products past fp16's integers.
@@ -694,63 +716,67 @@ const Nd = struct {
                 for (self.nw) |*v| v.* = @floatFromInt(rng.intRangeAtMost(i32, 1, 4));
                 for (self.iw) |*v| v.* = @floatFromInt(rng.intRangeAtMost(i32, -4, 4));
                 @memset(self.wo, 0);
-                try integerWeights(a, rng, &self.dw, R, K, c.bits, c.gs, false);
+                try integerWeights(a, rng, &self.dw, dim.r, dim.k, c.bits, c.gs, false);
             },
         }
         const rig = &self.rig;
         rig.reset();
         const rws: c_int = @intCast(rows);
-        const words: c_int = @intCast(K * c.bits / 32);
+        const words: c_int = @intCast(dim.k * c.bits / 32);
         const dense = c.bits == 16;
-        const nw = try rig.input(.bfloat16, &.{ HC, HID }, self.nw);
+        const nw = try rig.input(.bfloat16, &.{ HC, @intCast(dim.h) }, self.nw);
         self.args = .{
-            try rig.input(.bfloat16, &.{ 1, rws, K }, self.x),
+            try rig.input(.bfloat16, if (c.split) &.{ rws, 1, @intCast(dim.k) } else &.{ 1, rws, @intCast(dim.k) }, self.x),
             nw,
-            if (c.inj) try rig.input(.bfloat16, &.{ K, HC }, self.iw) else nw,
+            if (c.inj) try rig.input(.bfloat16, &.{ @intCast(dim.k), HC }, self.iw) else nw,
             try rig.input(.float32, &.{1}, &[_]f64{EPS}),
-            if (c.wr) try rig.input(.bfloat16, &.{ 1, rws, HID }, self.wo) else nw,
+            if (c.wr) try rig.input(.bfloat16, &.{ 1, rws, @intCast(dim.h) }, self.wo) else nw,
             if (c.wr) try rig.input(.bfloat16, &.{ 1, rws, HC, 1 }, self.wi) else nw,
-            try rig.input(.uint32, &.{ R, words }, self.dw.words),
-            if (dense) nw else try rig.input(.bfloat16, &.{ R, @intCast(K / c.gs) }, self.dw.scales),
-            if (dense) nw else try rig.input(.bfloat16, &.{ R, @intCast(K / c.gs) }, self.dw.biases),
+            try rig.input(.uint32, &.{ @intCast(dim.r), words }, self.dw.words),
+            if (dense) nw else try rig.input(.bfloat16, &.{ @intCast(dim.r), @intCast(dim.k / c.gs) }, self.dw.scales),
+            if (dense) nw else try rig.input(.bfloat16, &.{ @intCast(dim.r), @intCast(dim.k / c.gs) }, self.dw.biases),
         };
         return true;
     }
 
     pub fn run(self: *Nd) !void {
-        try self.rig.launch(self.launch, self.geometry(self.shape).?, &self.args);
+        try self.rig.launch(self.launch, self.geometry(self.shape).?, self.args[0..self.launch.inputs.len]);
     }
 
     pub fn count(self: *const Nd) usize {
+        const dim = self.cfg.dims();
+        const rank = if (self.cfg.split) 0 else dim.r;
         const rows = self.shape.rows;
         return switch (self.part) {
-            .streams => if (self.cfg.wr) 2 * rows * K else rows * K,
-            .partials => rows * HC * (R + HC),
+            .streams => if (self.cfg.wr) 2 * rows * dim.k else rows * dim.k,
+            .partials => rows * HC * (rank + HC),
         };
     }
 
     fn outputsIn(self: *const Nd, want: []f64, mag: ?[]f64, acc: ?spec.Accum, order: spec.Order) !void {
+        const dim = self.cfg.dims();
+        const rank = if (self.cfg.split) 0 else dim.r;
         const c = self.cfg;
         const a = self.rig.a;
-        const xv = try a.alloc(f64, HID);
+        const xv = try a.alloc(f64, dim.h);
         defer a.free(xv);
-        const sq = try a.alloc(f64, HID);
+        const sq = try a.alloc(f64, dim.h);
         defer a.free(sq);
-        const xn = try a.alloc(Val, HID);
+        const xn = try a.alloc(Val, dim.h);
         defer a.free(xn);
-        const terms = try a.alloc(f64, HID);
+        const terms = try a.alloc(f64, dim.h);
         defer a.free(terms);
-        const per = HID / 256;
+        const per = dim.h / 256;
         const ss_depth: f64 = @floatFromInt(per + 5 + 8);
         for (0..self.shape.rows) |row| for (0..HC) |s| {
-            const base = s * HID;
+            const base = s * dim.h;
             for (xv, sq, 0..) |*o, *q, i| {
-                const x = self.x[row * K + base + i];
-                o.* = if (c.wr) host.rt(.bfloat16, x + host.rt(.bfloat16, self.wo[row * HID + i] * self.wi[row * HC + s])) else x;
+                const x = self.x[row * dim.k + base + i];
+                o.* = if (c.wr) host.rt(.bfloat16, x + host.rt(.bfloat16, self.wo[row * dim.h + i] * self.wi[row * HC + s])) else x;
                 q.* = o.* * o.*;
             }
             const ss = if (acc) |ac| spec.sumIn(ac, order, sq) else host.sum(sq);
-            const rsh = 1 / @sqrt(ss / HID + EPS);
+            const rsh = 1 / @sqrt(ss / @as(f64, @floatFromInt(dim.h)) + EPS);
             // The sum's rounding (halved by the square root), the mean, + eps, fast rsqrt (2 ulps), the product.
             const rel = spec.gamma(ss_depth, U) / 2 + 3 * U + 2 * 0x1p-23;
             for (xn, xv, 0..) |*o, v, i| {
@@ -758,24 +784,24 @@ const Nd = struct {
                 const w = self.nw[base + i];
                 o.* = host.round(.bfloat16, .{ .v = inner.v * w, .e = @abs(w) * inner.e });
                 if (self.part == .streams) {
-                    const at = row * K + base + i;
+                    const at = row * dim.k + base + i;
                     want[at] = inner.v * w;
                     if (mag) |m| m[at] = host.allowance(@abs(w) * inner.e);
                     if (c.wr) {
-                        want[self.shape.rows * K + at] = v;
-                        if (mag) |m| m[self.shape.rows * K + at] = 0;
+                        want[self.shape.rows * dim.k + at] = v;
+                        if (mag) |m| m[self.shape.rows * dim.k + at] = 0;
                     }
                 }
             }
             if (self.part == .streams) continue;
-            const pp = (row * HC + s) * (R + HC);
+            const pp = (row * HC + s) * (rank + HC);
             // A down row's slice: 16-value dots, the scale/bias combine, the lane's slots, the simdgroup sum.
-            const down_depth: f64 = @floatFromInt(16 + 2 + (HID / 16 + 31) / 32 + 5);
-            for (0..R) |n| {
+            const down_depth: f64 = @floatFromInt(16 + 2 + (dim.h / 16 + 31) / 32 + 5);
+            for (0..rank) |n| {
                 var e: f64 = 0;
                 var m: f64 = 0;
                 for (terms, xn, 0..) |*t, x, i| {
-                    const w = self.dw.w[n * K + base + i];
+                    const w = self.dw.w[n * dim.k + base + i];
                     t.* = x.v * w;
                     e += @abs(w) * x.e;
                     m += @abs(t.*) + @abs(x.v * self.biasAt(n, base + i));
@@ -792,14 +818,15 @@ const Nd = struct {
                     e += @abs(w) * x.e;
                     m += @abs(t.*);
                 }
-                want[pp + R + col] = if (acc) |ac| spec.sumIn(ac, order, terms) else host.sum(terms);
-                if (mag) |mm| mm[pp + R + col] = host.allowance(e + spec.gamma(ss_depth, U) * m);
+                want[pp + rank + col] = if (acc) |ac| spec.sumIn(ac, order, terms) else host.sum(terms);
+                if (mag) |mm| mm[pp + rank + col] = host.allowance(e + spec.gamma(ss_depth, U) * m);
             }
         };
     }
 
     fn biasAt(self: *const Nd, n: usize, k: usize) f64 {
-        return if (self.cfg.bits == 16) 0 else self.dw.biases[n * (K / self.cfg.gs) + k / self.cfg.gs];
+        const dim = self.cfg.dims();
+        return if (self.cfg.bits == 16) 0 else self.dw.biases[n * (dim.k / self.cfg.gs) + k / self.cfg.gs];
     }
 
     pub fn reference(self: *const Nd, want: []f64, mag: []f64) !void {
@@ -808,6 +835,122 @@ const Nd = struct {
 
     pub fn simulate(self: *const Nd, acc: spec.Accum, order: spec.Order, out: []f64) !void {
         try self.outputsIn(out, null, acc, order);
+    }
+};
+
+/// Four token rows share each 8-bit weight, with an inject tail copied per stream.
+const SplitDown = struct {
+    const h = 2048;
+    const k = HC * h;
+    const rank = 256;
+    const rows = 8;
+    const shape = Shape{ .rows = rows, .n = rank, .k = k };
+    const kernel = metal.Launch{
+        .name = "mlxserve_hc_read_down",
+        .inputs = &.{ "xn", "inj_in", "dw_q", "dw_s", "dw_b" },
+        .outputs = &.{"parts_out"},
+        .source = hd2.DOWN_SOURCE,
+        .header = hd2.PACK8_HEADER,
+        .tg_bytes = 0,
+        .offline = false,
+        .min_gen = 16,
+    };
+
+    rig: metal.Rig,
+    launch: *const metal.Launch = &kernel,
+    arena: std.heap.ArenaAllocator,
+    x: []f64 = &.{},
+    inj: []f64 = &.{},
+    dw: host.Quant = undefined,
+    args: [5]mlx.mlx_array = undefined,
+
+    fn init(a: std.mem.Allocator) SplitDown {
+        return .{ .rig = metal.Rig.init(a), .arena = .init(a) };
+    }
+
+    pub fn deinit(self: *SplitDown) void {
+        self.rig.deinit();
+        self.arena.deinit();
+    }
+
+    pub fn geometry(_: *const SplitDown, sh: Shape) ?metal.Geometry {
+        if (sh.rows != rows or sh.n != rank or sh.k != k) return null;
+        var g = metal.Geometry{ .grid = .{ 32 * rank * HC, 1, rows / 4 }, .tg = .{ 256, 1, 1 } };
+        g.out(&.{rows * HC * (rank + HC)}, .float32);
+        g.dtype("T", .bfloat16);
+        g.int("HC", HC);
+        g.int("H", h);
+        g.int("R", rank);
+        g.int("GS", 64);
+        return g;
+    }
+
+    pub fn prepare(self: *SplitDown, sh: Shape, fill: spec.Fill, seed: u64) !bool {
+        if (self.geometry(sh) == null) return false;
+        self.rig.reset();
+        _ = self.arena.reset(.retain_capacity);
+        const a = self.arena.allocator();
+        var prng = std.Random.DefaultPrng.init(seed);
+        const rng = prng.random();
+        self.x = try host.uniform(a, rng, rows * k, -4, 4, .bfloat16);
+        self.inj = try host.uniform(a, rng, rows * HC * HC, -1, 1, .float32);
+        self.dw = try host.quantize(a, rng, rank, k, 8, 64, .bfloat16);
+        switch (fill) {
+            .random => {},
+            .nonfinite => host.plant(self.x, rows * HC, h),
+            .stress => {
+                for (self.x) |*v| v.* = if (rng.boolean()) 1 else -1;
+                try integerWeights(a, rng, &self.dw, rank, k, 8, 64, false);
+            },
+        }
+        self.args = .{
+            try self.rig.input(.bfloat16, &.{rows * k}, self.x),
+            try self.rig.input(.float32, &.{rows * HC * HC}, self.inj),
+            try self.rig.input(.uint32, &.{ rank, k / 4 }, self.dw.words),
+            try self.rig.input(.bfloat16, &.{ rank, k / 64 }, self.dw.scales),
+            try self.rig.input(.bfloat16, &.{ rank, k / 64 }, self.dw.biases),
+        };
+        return true;
+    }
+
+    pub fn run(self: *SplitDown) !void {
+        try self.rig.launch(self.launch, self.geometry(shape).?, &self.args);
+    }
+
+    pub fn count(_: *const SplitDown) usize {
+        return rows * HC * (rank + HC);
+    }
+
+    fn outputsIn(self: *const SplitDown, out: []f64, mag: ?[]f64, acc: ?spec.Accum, order: spec.Order) void {
+        var terms: [h]f64 = undefined;
+        for (0..rows * HC) |stream| {
+            const base = (stream % HC) * h;
+            const pp = stream * (rank + HC);
+            for (0..rank) |n| {
+                var m: f64 = 0;
+                for (&terms, 0..) |*t, i| {
+                    const x = self.x[stream * h + i];
+                    const at = n * k + base + i;
+                    // The scaled dot and the bias sum carry infinities independently.
+                    const bias = self.dw.biases[at / 64];
+                    const scaled = x * (self.dw.w[at] - bias);
+                    t.* = scaled + x * bias;
+                    m += @abs(scaled) + @abs(x * bias);
+                }
+                out[pp + n] = if (acc) |ac| spec.sumIn(ac, order, &terms) else host.sum(&terms);
+                if (mag) |mm| mm[pp + n] = host.allowance(spec.gamma(16 + 2 + h / 512 + 5, U) * m);
+            }
+            @memcpy(out[pp + rank ..][0..HC], self.inj[stream * HC ..][0..HC]);
+            if (mag) |mm| @memset(mm[pp + rank ..][0..HC], 0);
+        }
+    }
+
+    pub fn reference(self: *const SplitDown, want: []f64, mag: []f64) !void {
+        self.outputsIn(want, mag, null, .sequential);
+    }
+
+    pub fn simulate(self: *const SplitDown, acc: spec.Accum, order: spec.Order, out: []f64) !void {
+        self.outputsIn(out, null, acc, order);
     }
 };
 
@@ -862,20 +1005,23 @@ const Up = struct {
     }
 
     pub fn geometry(self: *const Up, shape: Shape) ?metal.Geometry {
+        const dim = self.cfg.dims();
+        const hidden: c_int = @intCast(dim.h);
         const c = self.cfg;
         const rows: c_int = @intCast(shape.rows);
         if (shape.rows < 1 or shape.rows > 16) return null;
+        if (c.split and (shape.k != dim.k or shape.n != dim.r or shape.rows != SplitDown.rows)) return null;
         var g: metal.Geometry = if (self.vec)
-            .{ .grid = .{ 32 * hd2.UPV_SGS * @divExact(HID, 2 * hd2.UPV_SGS), 1, 1 }, .tg = .{ 32 * hd2.UPV_SGS, 1, 1 } }
+            .{ .grid = .{ 32 * hd2.UPV_SGS * @divExact(hidden, 2 * hd2.UPV_SGS), 1, 1 }, .tg = .{ 32 * hd2.UPV_SGS, 1, 1 } }
         else
-            .{ .grid = .{ 32 * 16, HID / 16, rows }, .tg = .{ 32 * 16, 1, 1 } };
-        g.out(&.{rows * HID}, .bfloat16);
+            .{ .grid = .{ 32 * 16, @divExact(hidden, 16), rows }, .tg = .{ 32 * 16, 1, 1 } };
+        g.out(&.{rows * hidden}, .bfloat16);
         g.out(&.{rows * HC}, .bfloat16);
         if (!c.inj) g.unread = 0b10;
         g.dtype("T", .bfloat16);
         g.int("HC", HC);
-        g.int("H", HID);
-        g.int("R", R);
+        g.int("H", dim.h);
+        g.int("R", dim.r);
         g.int("GS", c.gs);
         g.int("BITS", c.bits);
         g.int("INJ", @intFromBool(c.inj));
@@ -887,6 +1033,7 @@ const Up = struct {
     }
 
     pub fn prepare(self: *Up, shape: Shape, fill: spec.Fill, seed: u64) !bool {
+        const dim = self.cfg.dims();
         if (self.geometry(shape) == null) return false;
         self.shape = shape;
         _ = self.arena.reset(.retain_capacity);
@@ -895,15 +1042,15 @@ const Up = struct {
         const rng = prng.random();
         const c = self.cfg;
         const rows = shape.rows;
-        const pr = R + HC;
-        self.xn = try host.uniform(a, rng, rows * K, -2, 2, .bfloat16);
+        const pr = dim.r + HC;
+        self.xn = try host.uniform(a, rng, rows * dim.k, -2, 2, .bfloat16);
         self.parts = try host.uniform(a, rng, rows * HC * pr, -1.5, 1.5, .float32);
-        self.uw = try host.quantize(a, rng, K, R, c.bits, c.gs, .bfloat16);
+        self.uw = try host.quantize(a, rng, dim.k, dim.r, c.bits, c.gs, .bfloat16);
         switch (fill) {
             .random => {},
             .nonfinite => {
                 host.plant(self.parts, rows * HC, pr);
-                host.plant(self.xn, rows * HC, HID);
+                host.plant(self.xn, rows * HC, dim.h);
             },
             .stress => {
                 // Gate 4: activations are integers in 100..200 (SiLU is the identity there), the same in both halves of a
@@ -911,25 +1058,25 @@ const Up = struct {
                 // first is 1: each up dot is exactly -1 in fp32 (sigmoid 0.27, far from a bf16 rounding point) after
                 // partial sums past fp16's and bf16's integers; the mix of integer streams is then exact.
                 @memset(self.parts, 0);
-                for (0..rows) |r| for (0..R / 2) |k| {
+                for (0..rows) |r| for (0..dim.r / 2) |k| {
                     const v: f64 = @floatFromInt(rng.intRangeAtMost(i32, 100, 200));
                     self.parts[r * HC * pr + k] = v;
-                    self.parts[r * HC * pr + k + R / 2] = v + @as(f64, if (k == 0) 1 else 0);
+                    self.parts[r * HC * pr + k + dim.r / 2] = v + @as(f64, if (k == 0) 1 else 0);
                 };
                 for (self.xn) |*v| v.* = @floatFromInt(rng.intRangeAtMost(i32, -8, 8));
-                try integerWeights(a, rng, &self.uw, K, R, c.bits, c.gs, true);
+                try integerWeights(a, rng, &self.uw, dim.k, dim.r, c.bits, c.gs, true);
             },
         }
         const rig = &self.rig;
         rig.reset();
         const dense = c.bits == 16;
-        const xn = try rig.input(.bfloat16, &.{@intCast(rows * K)}, self.xn);
+        const xn = try rig.input(.bfloat16, &.{@intCast(rows * dim.k)}, self.xn);
         self.args = .{
             xn,
             try rig.input(.float32, &.{@intCast(rows * HC * pr)}, self.parts),
-            try rig.input(.uint32, &.{ K, @intCast(R * c.bits / 32) }, self.uw.words),
-            if (dense) xn else try rig.input(.bfloat16, &.{ K, @intCast(R / c.gs) }, self.uw.scales),
-            if (dense) xn else try rig.input(.bfloat16, &.{ K, @intCast(R / c.gs) }, self.uw.biases),
+            try rig.input(.uint32, &.{ @intCast(dim.k), @intCast(dim.r * c.bits / 32) }, self.uw.words),
+            if (dense) xn else try rig.input(.bfloat16, &.{ @intCast(dim.k), @intCast(dim.r / c.gs) }, self.uw.scales),
+            if (dense) xn else try rig.input(.bfloat16, &.{ @intCast(dim.k), @intCast(dim.r / c.gs) }, self.uw.biases),
         };
         return true;
     }
@@ -939,20 +1086,22 @@ const Up = struct {
     }
 
     pub fn count(self: *const Up) usize {
-        return self.shape.rows * (HID + if (self.cfg.inj) @as(usize, HC) else 0);
+        const dim = self.cfg.dims();
+        return self.shape.rows * (dim.h + if (self.cfg.inj) @as(usize, HC) else 0);
     }
 
     fn outputsIn(self: *const Up, want: []f64, mag: ?[]f64, acc: ?spec.Accum, order: spec.Order) !void {
+        const dim = self.cfg.dims();
         const a = self.rig.a;
-        const pr = R + HC;
-        const act = try a.alloc(Val, R);
+        const pr = dim.r + HC;
+        const act = try a.alloc(Val, dim.r);
         defer a.free(act);
-        const terms = try a.alloc(f64, R);
+        const terms = try a.alloc(f64, dim.r);
         defer a.free(terms);
         var four: [HC]f64 = undefined;
         // u2: four interleaved chains per lane, their pairwise sum, the simdgroup tree; u2v: a lane's quarter of the
         // row in order, then two shuffles.
-        const up_depth: f64 = if (self.vec) @floatFromInt(R / 4 + 2) else @floatFromInt((R / (32 / self.cfg.bits) + 31) / 32 * 8 + 2 + 5);
+        const up_depth: f64 = if (self.vec) @floatFromInt(dim.r / 4 + 2) else @floatFromInt((dim.r / (32 / self.cfg.bits) + 31) / 32 * 8 + 2 + 5);
         const inv_hc = host.rt(.bfloat16, 1.0 / @as(f64, HC));
         const rows = self.shape.rows;
         for (0..rows) |row| {
@@ -962,21 +1111,21 @@ const Up = struct {
                 o.* = activation(four, acc, order, true);
             }
             if (self.cfg.inj) for (0..HC) |cc| {
-                for (&four, 0..) |*t, s| t.* = p[s * pr + R + cc];
+                for (&four, 0..) |*t, s| t.* = p[s * pr + dim.r + cc];
                 const sig = activation(four, acc, order, false);
-                const at = rows * HID + row * HC + cc;
+                const at = rows * dim.h + row * HC + cc;
                 want[at] = 2 * sig.v;
                 if (mag) |m| m[at] = host.allowance(2 * sig.e);
             };
-            for (0..HID) |j| {
+            for (0..dim.h) |j| {
                 var sum = Val.exact(0);
                 var parts_m: [HC]f64 = undefined;
                 for (0..HC) |h| {
-                    const wrow = h * HID + j;
+                    const wrow = h * dim.h + j;
                     var e: f64 = 0;
                     var m: f64 = 0;
                     for (terms, act, 0..) |*t, x, k| {
-                        const w = self.uw.w[wrow * R + k];
+                        const w = self.uw.w[wrow * dim.r + k];
                         t.* = x.v * w;
                         e += @abs(w) * x.e;
                         m += @abs(t.*);
@@ -984,15 +1133,15 @@ const Up = struct {
                     const dot = if (acc) |ac| spec.sumIn(ac, order, terms) else host.sum(terms);
                     const u = host.round(.bfloat16, .{ .v = dot, .e = e + spec.gamma(up_depth, U) * m });
                     const sgv = host.round(.bfloat16, host.sigmoid(u));
-                    const xn = self.xn[row * K + wrow];
+                    const xn = self.xn[row * dim.k + wrow];
                     const mix = host.round(.bfloat16, .{ .v = sgv.v * xn, .e = @abs(xn) * sgv.e });
                     parts_m[h] = mix.v;
                     sum.e += mix.e + spec.gamma(HC, U) * @abs(mix.v);
                 }
                 sum.v = if (acc) |ac| spec.sumIn(ac, order, &parts_m) else host.sum(&parts_m);
                 const y = host.round(.bfloat16, sum);
-                want[row * HID + j] = y.v * inv_hc;
-                if (mag) |m| m[row * HID + j] = host.allowance(inv_hc * y.e);
+                want[row * dim.h + j] = y.v * inv_hc;
+                if (mag) |m| m[row * dim.h + j] = host.allowance(inv_hc * y.e);
             }
         }
     }
@@ -1070,6 +1219,38 @@ const up4 = u2Launch(1024);
 const up16 = u2Launch(1024);
 const upv8 = u2vLaunch(576);
 
+const split_cfg = Cfg{ .bits = 8, .split = true };
+const split_nd = metal.Launch{
+    .name = "mlxserve_hc_read_norm",
+    .inputs = nd8.inputs[0..6],
+    .outputs = nd8.outputs,
+    .source = hd2.NORM_SOURCE,
+    .header = hd2.PACK8_HEADER,
+    .tg_bytes = 4 * 8 * (1 + HC),
+    .offline = false,
+    .min_gen = 16,
+};
+const split_up = blk: {
+    var l = upv8;
+    l.tg_bytes = 4 * SplitDown.rows * SplitDown.rank;
+    l.offline = false;
+    l.min_gen = 16;
+    break :blk l;
+};
+
+fn splitSpec(comptime name: []const u8, out: spec.Elem, sums: spec.Sums) spec.Spec {
+    var sp = decodeSpec(name, out, &.{SplitDown.shape}, sums);
+    sp.g16s = true;
+    return sp;
+}
+
+fn registerSplitDown(set: *kc.Set) !void {
+    try set.add(Nd, .init(set.a, &split_nd, split_cfg, .streams), splitSpec("hc_read_nd split norm", .bf16, norm_sums), null);
+    try set.add(Nd, .init(set.a, &split_nd, split_cfg, .partials), splitSpec("hc_read_nd split inject", .f32, .{}), null);
+    try set.add(Up, .init(set.a, &split_up, split_cfg, true), splitSpec("hc_read_u2v split down", .bf16, .{ .f16 = 100, .bf16 = 100 }), null);
+    try set.add(SplitDown, .init(set.a), splitSpec("hc_read_down 8-bit shared rows", .f32, .{}), null);
+}
+
 pub fn register(set: *kc.Set) !void {
     const a = set.a;
     try set.add(PrefillNorm, .init(a, false, .streams), prefillNormSpec("hc_prefill_norm bf16", false), null);
@@ -1099,6 +1280,7 @@ pub fn register(set: *kc.Set) !void {
         try set.add(PrefillUpMix, .init(a, bits), up_mix, null);
     }
     const exact: spec.Sums = .{};
+    try registerSplitDown(set);
     try set.add(Nd, .init(a, &nd8, .{ .bits = 8 }, .streams), decodeSpec("hc_read_nd 8-bit (normed + written streams)", .bf16, decode_rows, norm_sums), null);
     try set.add(Nd, .init(a, &nd8, .{ .bits = 8 }, .partials), decodeSpec("hc_read_nd 8-bit (down + inject partials)", .f32, decode_rows, exact), null);
     try set.add(Nd, .init(a, &nd8, .{ .bits = 8, .wr = false }, .streams), decodeSpec("hc_read_nd 8-bit (no pending write)", .bf16, decode_one, norm_sums), null);
@@ -1113,17 +1295,24 @@ pub fn register(set: *kc.Set) !void {
 
 // ── tests ──
 
-/// The decode registrations' two launches chained (norm + down, then up + mix) equal the shipped read's outputs.
+/// Chain all the declared launches with the same intermediates as the shipped read.
 fn decodeDrift(a: std.mem.Allocator, nd: *Nd, up: *Up, rows: usize) !void {
     const c = nd.cfg;
-    try std.testing.expect(try nd.prepare(.{ .rows = rows, .n = R, .k = K }, .random, 11));
+    const shape = if (c.split) SplitDown.shape else Shape{ .rows = rows, .n = R, .k = K };
+    try std.testing.expect(try nd.prepare(shape, .random, 11));
     var geo = nd.geometry(nd.shape).?;
     geo.unread = 0;
-    try nd.rig.launch(nd.launch, geo, &nd.args);
-    try std.testing.expect(try up.prepare(.{ .rows = rows, .n = R, .k = K }, .random, 12));
-    // The up launch reads the declared nd launch's outputs and the nd test's up weights.
+    try nd.rig.launch(nd.launch, geo, nd.args[0..nd.launch.inputs.len]);
+    try std.testing.expect(try up.prepare(shape, .random, 12));
     up.args[0] = nd.rig.output(0);
     up.args[1] = nd.rig.output(1);
+    var down = SplitDown.init(a);
+    defer down.deinit();
+    if (c.split) {
+        down.args = .{ up.args[0], up.args[1], nd.args[6], nd.args[7], nd.args[8] };
+        try down.run();
+        up.args[1] = down.rig.output(0);
+    }
     try up.run();
     const ours = try a.dupe(u8, up.rig.outputBytes());
     defer a.free(ours);
@@ -1131,7 +1320,7 @@ fn decodeDrift(a: std.mem.Allocator, nd: *Nd, up: *Up, rows: usize) !void {
     const u = up.args;
     const dense = c.bits == 16;
     const none = mlx.mlx_array{ .ctx = null };
-    const out = (try hd2.read(nd.rig.stream(), x[0], x[1], x[6], if (dense) none else x[7], if (dense) none else x[8], u[2], if (dense) none else u[3], if (dense) none else u[4], if (c.inj) x[2] else none, x[3], @intCast(rows), HC, HID, c.bits, @intCast(c.gs), if (c.wr) .{ .out = x[4], .inj = x[5] } else null)) orelse return error.Declined;
+    const out = (try hd2.read(nd.rig.stream(), x[0], x[1], x[6], if (dense) none else x[7], if (dense) none else x[8], u[2], if (dense) none else u[3], if (dense) none else u[4], if (c.inj) x[2] else none, x[3], @intCast(rows), HC, @intCast(c.dims().h), c.bits, @intCast(c.gs), if (c.wr) .{ .out = x[4], .inj = x[5] } else null)) orelse return error.Declined;
     defer for ([_]mlx.mlx_array{ out.mixed, out.inj, out.stream }) |o| if (o.ctx != null) {
         _ = mlx.mlx_array_free(o);
     };
@@ -1239,4 +1428,42 @@ test "kernel contract hc: hc_decode2_nd multi-row outputs match row-by-row singl
             }
         }
     }
+}
+
+test "kernel contract hc: shared down handles integer stress on its full tile" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!@import("../../../mlx/device.zig").device().isG16s()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var set = kc.Set.init(a);
+    defer set.deinit();
+    try registerSplitDown(&set);
+    var short = SplitDown.shape;
+    short.rows = 4;
+    for (set.kernels.items) |k| try std.testing.expect(k.vt.geometry.?(k.ctx, short) == null);
+    var tally: kc.gates.Tally = .{};
+    try kc.gates.runAll(a, set.kernels.items, 0xc0de, &tally);
+    try std.testing.expectEqual(@as(usize, 4), tally.passed);
+    try std.testing.expectEqual(@as(usize, 0), tally.problems());
+}
+
+test "kernel contract hc: split norm assigns one threadgroup per row and stream" {
+    var nd = Nd.init(std.testing.allocator, &split_nd, split_cfg, .streams);
+    defer nd.deinit();
+    const g = nd.geometry(SplitDown.shape).?;
+    try std.testing.expectEqual([3]c_int{ 256, HC, SplitDown.rows }, g.grid);
+    try std.testing.expectEqual([3]c_int{ 256, 1, 1 }, g.tg);
+}
+
+test "kernel contract hc: shared down chain matches the eight-row read" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const gpu = @import("../../../mlx/device.zig").device();
+    if (!gpu.isG16s()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var nd = Nd.init(a, &split_nd, split_cfg, .streams);
+    defer nd.deinit();
+    var up = Up.init(a, &split_up, split_cfg, true);
+    defer up.deinit();
+    const before = hd2.served_split;
+    try decodeDrift(a, &nd, &up, SplitDown.rows);
+    try std.testing.expectEqual(before + 1, hd2.served_split);
 }

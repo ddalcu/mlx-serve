@@ -334,7 +334,12 @@ pub fn sums(a: std.mem.Allocator, k: Kernel, seed: u64) !Verdict {
     for (s.served) |x| if (x.k > shape.k) {
         shape = x;
     };
-    shape.rows = @min(shape.rows, 4);
+    // Keep the served shape when a fixed-width launch cannot run the smaller stress case.
+    if (shape.rows > 4) {
+        var narrow = shape;
+        narrow.rows = 4;
+        if (k.vt.geometry == null or k.vt.geometry.?(k.ctx, narrow) != null) shape = narrow;
+    }
     if (!try k.vt.prepare(k.ctx, shape, .stress, seed)) return say(.fail, .sums, s.name, "refused a served shape", .{});
     const n = k.vt.count(k.ctx);
     const buf = try a.alloc(f64, 4 * n);
@@ -390,7 +395,7 @@ pub const Tally = struct {
     caught: usize = 0,
     missed: usize = 0,
     known: usize = 0,
-    /// Kernels and controls not gated on this GPU (`Spec.nax`, `error.NaxOnly`, gate 1 off NAX).
+    /// Kernels and controls not gated on this GPU (family, threadgroup cap or gate 1 off NAX).
     skipped: usize = 0,
 
     pub fn problems(t: Tally) usize {
@@ -423,6 +428,11 @@ pub fn runAll(a: std.mem.Allocator, kernels: []const Kernel, seed: u64, t: *Tall
     // kernels are not run.
     const nax_here = device.naxAvailable();
     for (kernels) |k| {
+        if (k.spec.g16s and !device.device().isG16s()) {
+            t.skipped += 1;
+            if (!quiet) std.debug.print("SKIP {s}: G16S only\n", .{k.spec.name});
+            continue;
+        }
         if (!nax_here and (k.spec.nax or k.control == .nonfinite)) {
             t.skipped += 1;
             if (!quiet) std.debug.print("SKIP {s}: calibrated on NAX GPUs\n", .{k.spec.name});
