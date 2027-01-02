@@ -20,7 +20,7 @@ One bullet is one rule, at most 360 characters. Stories: `docs/gotchas/engine-ml
 - **Hybrid candidates rank by RESTORABLE SSM position** (`findBestRestorableMatch`, `bestHybridMatch` on disk); the always-on snapshot sits `SSM_SNAPSHOT_BACKOFF` tokens before the prompt's end.
 - **A tail inside that window forwards as ONE span** (`ssmSnapshotBackoff`), so warm and cold give the same bytes. Guard: `tests/test_hybrid_reuse_equivalence.sh`.
 - **A module checkpoint is SHARED by its restore, never consumed** (`restoreModule`; the slot copies on its first write): a consumed one died with a cancelled request.
-- **A module entry that outruns or leaves the prompt is restored through a cut** (`restoreModuleCut`: the plugin's `slice`, then `restore_at`), text only, else the whole match (`findWholeModuleMatch`).
+- **A module entry that outruns or leaves the prompt is restored through a cut** (`restoreModuleCut`: the plugin's `slice`, then `restore_at`), in front of the first picture on either side. Refused: an entry without pictures is cut, then the whole match (`ModuleMatch.left`).
 - **A re-rendered answer re-tokenizes** (`respell`): the prompt takes the cache's spelling where the bytes agree, never across an added token, never for a greedy or seeded request.
 - **Restore entry points drop their own latched error**, or the cold fallback fails. The hybrid disk arm adopts the spec sidecar of the entry it RESTORED and honours `poisoned`.
 

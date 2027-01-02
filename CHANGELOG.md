@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Another picture under the same long text goes on from the text in front of it** (DeepSeek-V4.1) instead of reading it again.
+
 ## v27.1.1 — Bigger models. Faster answers.
 
 ![MLX-Serve v27.1.1 — Panda holding sushi and a wave. Qwen4 35B on a 24 GB Mac, HY4.1 Flash on a 96 GB Mac. Sushi is back. Meet Splash.](https://raw.githubusercontent.com/ddalcu/mlx-serve/main/media/v27.1.1/banner.png)

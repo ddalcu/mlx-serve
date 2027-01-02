@@ -327,6 +327,48 @@ test "deepseek_v41 aux: a cut of a long snapshot holds buffers sized for its own
     try testing.expect(longer > 0);
 }
 
+test "deepseek_v41 aux: a snapshot with an image is cut in front of it as text, and not behind it" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const wide = try WideTwin.open(try fixture.v41Files(arena.allocator(), 7));
+    defer wide.close();
+    const t = wide.t;
+    const model = wide.model();
+    const aux = v41.table.cache.aux orelse return error.MissingAuxHooks;
+    const image = 2;
+    const was = model.mdl.cfg.image_token_id;
+    defer model.mdl.cfg.image_token_id = was;
+    model.mdl.cfg.image_token_id = image;
+    var long: [41]u32 = undefined;
+    for (&long, 0..) |*x, i| x.* = @intCast(3 + (i * 37 + i * i) % 90);
+    long[30..32].* = .{ image, image };
+    const rows = mlx.mlx_array_new_data(&[_]f32{ 1, 2, 3, 4 }, &.{ 1, 2, 2 }, 3, .float32);
+    defer _ = mlx.mlx_array_free(rows);
+    try testing.expect(aux.begin_prompt(t.m, 1, .of(&long), .{ .ctx = rows.ctx }, 0, true).isOk());
+    testing.allocator.free(try slotForward(t, .prefill, &.{1}, long[0..24], &.{0}));
+    testing.allocator.free(try slotForward(t, .prefill, &.{1}, long[24..40], &.{24}));
+    var sn: abi.Handle = null;
+    try testing.expect(aux.snapshot(t.m, 1, &sn).isOk());
+    defer aux.free(t.m, sn);
+    var info: abi.AuxSnapshotInfo = .{};
+    try testing.expect(aux.describe(t.m, sn, &info).isOk() and info.prefix_key != 0);
+    v41.table.release_slot.?(t.m, 1);
+    for ([_]usize{ 24, 31, 32, 38 }) |len| {
+        var cut: abi.Handle = null;
+        try testing.expectEqual(len < 32, aux.slice(t.m, sn, len, &cut).isOk());
+        defer aux.free(t.m, cut);
+        if (cut == null) continue;
+        var key: u64 = 1;
+        try testing.expect(aux.describe(t.m, cut, &info).isOk());
+        try testing.expect(aux.prefix_key(t.m, info.ids, .{}, &key).isOk());
+        try testing.expectEqual(key, info.prefix_key);
+        try testing.expect(aux.restore_at(t.m, 2, cut, info.n).isOk());
+        try testing.expectEqual(info.n, model.mdl.dec_state.?.n);
+        v41.table.release_slot.?(t.m, 2);
+    }
+}
+
 test "deepseek_v41 aux: a snapshot sliced short of its end restores there by replaying its window" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     var arena = std.heap.ArenaAllocator.init(testing.allocator);

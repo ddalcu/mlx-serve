@@ -78,12 +78,15 @@ pub fn restoreModulePrompt(sch: *Scheduler, slot: *Slot, binding: prefix_cache_m
     try plugin_driver.bindHostPrefix(binding.xfm, &slot.ctx);
     // Only a RAM restore names its entry; a disk restore or a miss must not inherit the previous request's.
     if (slot.prefix_cache) |hc| hc.last_restored_used = null;
-    var selected = modulePromptMatch(slot, binding, true);
-    var n = if (selected) |match| restoreModuleMatch(sch, slot, binding, match, id) else 0;
-    // The plugin holds no such cut: what an entry restores whole.
-    if (n == 0) if (selected) |match| if (match.cut > 0) {
-        selected = modulePromptMatch(slot, binding, false);
-        n = if (selected) |whole| restoreModuleMatch(sch, slot, binding, whole, id) else 0;
+    var cuts: prefix_cache_mod.Cuts = .any;
+    var selected: ?prefix_cache_mod.ModuleMatch = null;
+    var n = while (true) {
+        selected = modulePromptMatch(slot, binding, cuts);
+        const match = selected orelse break 0;
+        const at = restoreModuleMatch(sch, slot, binding, match, id);
+        if (at > 0 or match.cut == 0) break at;
+        // The plugin holds no such cut: an entry without pictures, then what an entry restores whole.
+        cuts = match.left;
     };
     slot.cached_tokens = 0;
     slot.restored_entry = 0;
@@ -214,12 +217,15 @@ pub fn readSharedStart(sch: *Scheduler, slot: *Slot, binding: prefix_cache_mod.M
     return at;
 }
 
-fn modulePromptMatch(slot: *Slot, binding: prefix_cache_mod.ModuleBinding, cuts: bool) ?prefix_cache_mod.ModuleMatch {
+fn modulePromptMatch(slot: *Slot, binding: prefix_cache_mod.ModuleBinding, cuts: prefix_cache_mod.Cuts) ?prefix_cache_mod.ModuleMatch {
     if (slot.skip_prefix_cache or (binding.peer != null and !slot.tensorPrefixEligible())) return null;
     const hc = slot.prefix_cache orelse return null;
     if (!hc.ram_enabled or hc.max_entries == 0) return null;
-    if (!cuts) return hc.findWholeModuleMatch(binding, slot.full_prompt, slot.has_tools, slot.media, slot.vision_embeddings, slot.cache.config);
-    return hc.findModuleMatch(binding, slot.full_prompt, slot.has_tools, slot.media, slot.vision_embeddings, slot.cache.config);
+    return switch (cuts) {
+        .any => hc.findModuleMatch(binding, slot.full_prompt, slot.has_tools, slot.media, slot.vision_embeddings, slot.cache.config),
+        .text => hc.findTextModuleMatch(binding, slot.full_prompt, slot.has_tools, slot.media, slot.vision_embeddings, slot.cache.config),
+        .none => hc.findWholeModuleMatch(binding, slot.full_prompt, slot.has_tools, slot.media, slot.vision_embeddings, slot.cache.config),
+    };
 }
 
 fn restoreModuleMatch(sch: *Scheduler, slot: *Slot, binding: prefix_cache_mod.ModuleBinding, match: prefix_cache_mod.ModuleMatch, id: u32) usize {
