@@ -947,3 +947,13 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+--------------------------------------------------------------------------------
+Bot.dev mlx-serve fork (MIT)
+https://github.com/botdevhq/mlx-serve
+Copyright (c) 2026 David Dalcu and Bot.dev contributors
+Licensed under the MIT License (see LICENSE).
+
+The M3 Ultra profile and DeepSeek-V4.1 M3 kernels in this distribution were
+originally developed in the botdevhq/mlx-serve fork and are included under the
+fork's MIT License.
