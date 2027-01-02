@@ -475,6 +475,26 @@ pub fn templateRendersToolTurn(allocator: std.mem.Allocator, tpl: []const u8) !b
     return std.mem.indexOf(u8, out, marker) != null;
 }
 
+/// Whether the template renders a user turn behind tool results. One whose roles must alternate refuses it, and the
+/// prompt would fall back to the generic format. The probe's answer has words: without, its content is null, which
+/// some templates (Qwen3's) cannot read, whatever follows it.
+pub fn takesUserBehindTools(allocator: std.mem.Allocator, config: *const ChatConfig) !bool {
+    if (config.chat_template.len == 0) return true;
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const calls = [_]ToolCall{.{ .id = "probe0001", .name = "probe", .arguments = "{}" }};
+    const chat = [_]Message{
+        .{ .role = "user", .content = "probe" },
+        .{ .role = "assistant", .content = "probe", .tool_calls = &calls },
+        .{ .role = "tool", .content = "probe", .tool_call_id = calls[0].id },
+        .{ .role = "user", .content = "probe" },
+    };
+    const tools = "[{\"type\":\"function\",\"function\":{\"name\":\"probe\",\"description\":\"probe\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}}]";
+    const in = try engineInput(arena, &chat, config, tools, null, false, null);
+    return try renderJinjaAt(arena, in.messages, config, in.tools_json, in.extra_json, in.empty_content, null, null) != null;
+}
+
 /// True if any message has `role: "tool"` or an assistant message with tool_calls.
 pub fn messagesHaveToolContent(messages: []const Message) bool {
     for (messages) |m| {

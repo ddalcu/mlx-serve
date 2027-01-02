@@ -173,6 +173,8 @@ pub const ChatConfig = struct {
     /// Template variables as a JSON object: the model's `chat_template_kwargs`
     /// (`model-settings.json`), with a request's own merged over them per request.
     chat_template_kwargs: ?[]const u8 = null,
+    /// The model's `tool_reminder` text (`tool_reminder.zig`). Owned.
+    tool_reminder: ?[]const u8 = null,
     /// `templateRendersToolTurn` for this template, probed ONCE at load (a probe render
     /// per request is a second parse of a multi-KB template); null = unknown, probe.
     renders_tool_turn: ?bool = null,
@@ -199,6 +201,7 @@ pub const ChatConfig = struct {
         if (self.compiled_adapted) |*t| t.deinit();
         self.allocator.free(self.chat_template);
         if (self.chat_template_kwargs) |k| self.allocator.free(k);
+        if (self.tool_reminder) |t| self.allocator.free(t);
         if (self.bos_token) |t| self.allocator.free(t);
         if (self.eos_token) |t| self.allocator.free(t);
     }

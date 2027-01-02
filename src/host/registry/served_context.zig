@@ -378,6 +378,7 @@ test "keyOf: every launch flag and every per-model setting field but the live on
         .stream_experts = .on,
         .engine = .mlx,
         .chat_template_kwargs = "{}",
+        .tool_reminder = "again",
         .drafter = "off",
         .loopcd = "{}",
         .glp = "{\"path\":\"/v.gguf\"}",
