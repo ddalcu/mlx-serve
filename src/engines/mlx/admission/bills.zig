@@ -12,7 +12,7 @@ const configuredKvQuantFor = @import("../../../host/http/server.zig").configured
 const resolvedPrefixCacheMem = @import("hot_cache_plan.zig").resolvedPrefixCacheMem;
 const launchSsmCheckpointStride = @import("hot_cache_plan.zig").launchSsmCheckpointStride;
 const getEffectiveContextLength = @import("context.zig").getEffectiveContextLength;
-const qsaMaskBytes = @import("../../../plugins/qwen4_exp/bill.zig").qsaMaskBytes;
+const qwen4ChunkBytes = @import("../../../plugins/qwen4_exp/bill.zig").chunkBytes;
 
 /// The process-wide KV width a request gets when it names none — the same
 /// expression `checkAttentionMemory` falls back to, so the sizer and the
@@ -72,7 +72,7 @@ pub fn prefillTransientReserveAtKv(
         prefillStreamBytesPerToken(config),
         prefillDequantWeightBytes(config),
         .{ .slot_fixed_kv_bytes = slotFixedKvBytes(config, kv_bits, chunk), .dq_min_rows = transformer_mod.prefillDqGemmMinRows(config.quant_bits), .dequant_width_per_token = if (config.isGlm5()) glm5DequantWidth(config) else null },
-    ) + qsaMaskBytes(config, @min(chunk, @max(seq, 1)), seq);
+    ) + qwen4ChunkBytes(config, @min(chunk, @max(seq, 1)), seq);
 }
 
 /// The ANE admission gate's headroom for THIS model at THIS chunk: the KV

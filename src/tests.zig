@@ -54,6 +54,7 @@ test {
     _ = @import("sdk/quant/block_test.zig");
     _ = @import("sdk/quant/fp4.zig");
     _ = @import("sdk/quant/hadamard/format_test.zig");
+    _ = @import("sdk/quant/oqh/format_test.zig");
     _ = @import("sdk/vision/splice_test.zig");
     _ = @import("sdk/blocks/kda/gate_test.zig");
     _ = @import("sdk/blocks/attention/attn256_test.zig");

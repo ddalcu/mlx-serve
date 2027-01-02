@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **oMLX's oQh packs of Qwen4 load** (trellis-coded weights at 2 to 6 bits, format version 2), on Metal.
+
 ## v27.1.1 — Bigger models. Faster answers.
 
 ![MLX-Serve v27.1.1 — Panda holding sushi and a wave. Qwen4 35B on a 24 GB Mac, HY4.1 Flash on a 96 GB Mac. Sushi is back. Meet Splash.](https://raw.githubusercontent.com/ddalcu/mlx-serve/main/media/v27.1.1/banner.png)

@@ -7,6 +7,8 @@ const gather_mod = @import("qsa/gather.zig");
 const score_mod = @import("../../sdk/blocks/attention/sparse_block/score.zig");
 const attn256 = @import("../../sdk/blocks/attention/attn256.zig");
 const model_mod = @import("../../sdk/config/model.zig");
+const directRows = @import("../../sdk/quant/oqh/codes.zig").directRows;
+const device = @import("../../mlx/device.zig");
 const qconfig = @import("config.zig");
 const toModelConfig = @import("model_config.zig").toModelConfig;
 
@@ -37,6 +39,26 @@ pub fn qsaMaskBytes(config: *const model_mod.ModelConfig, fwd: u64, kv: u64) u64
     return QSA_MASK_BYTES_PER_KEY * fwd * kv * 5 / 4;
 }
 
+/// One layer's oQh experts (gate, up, down) written out in f16, as a pass of `fwd` rows past their codes' own reach has
+/// them; the layers before it are released by then.
+pub fn oqhMatrixBytes(config: *const model_mod.ModelConfig, fwd: u64) u64 {
+    const experts: u64 = config.num_experts;
+    const written = 3 * experts * config.moe_intermediate_size * config.hidden_size * 2;
+    if (config.oqh == 0 or fwd * config.num_experts_per_tok <= directRows(config.oqh, written, device.device().nax) * experts) return 0;
+    return written;
+}
+
+/// Layers between a prefill's evals: every one where oQh experts are written out, or the next layers' matrices are
+/// allocated before the first ones are free.
+pub fn evalCadence(config: *const model_mod.ModelConfig, fwd: u64, other: u32) u32 {
+    return if (oqhMatrixBytes(config, fwd) > 0) 1 else other;
+}
+
+/// The QSA and oQh transients a prefill chunk of `fwd` rows adds beside the dense terms, at `kv` keys.
+pub fn chunkBytes(config: *const model_mod.ModelConfig, fwd: u64, kv: u64) u64 {
+    return qsaMaskBytes(config, fwd, kv) + oqhMatrixBytes(config, fwd);
+}
+
 /// The engine's config of a parsed pack (no folder: nothing allocated).
 fn engineConfig(p: *const abi.Parsed) model_mod.ModelConfig {
     return toModelConfig(std.heap.c_allocator, qconfig.of(p), null) catch unreachable;
@@ -53,10 +75,10 @@ pub fn bill(p: *const abi.Parsed, _: *const abi.Shape, out: *abi.Bill) callconv(
     };
 }
 
-/// The QSA transient a prefill chunk adds beside the dense terms, at the real prompt length.
+/// `chunkBytes` at the real prompt length.
 fn prefillBytes(p: *const abi.Parsed, seq: u64, chunk: u32, _: u8, _: u64) callconv(.c) u64 {
     const cfg = engineConfig(p);
-    return qsaMaskBytes(&cfg, @min(chunk, @max(seq, 1)), seq);
+    return chunkBytes(&cfg, @min(chunk, @max(seq, 1)), seq);
 }
 
 fn batchedKvLen(p: *const abi.Parsed, kv: u32, gather_on: bool, min: u32) callconv(.c) u32 {
@@ -86,6 +108,87 @@ test "qwen4_exp bill: every term is the engine's arithmetic on the shipped pack"
     try t.expectEqual(qsaMaskBytes(&want, 4096, 100_000), b.prefill_bytes.?(&p, 100_000, 4096, 0, 0));
     try t.expectEqual(want.batchedEffectiveKvLen(50_000, true, 4096), b.batched_kv_len.?(&p, 50_000, true, 4096));
     try t.expectEqual(@as(u32, 2048 + 4), b.batched_kv_len.?(&p, 50_000, true, 4096));
+}
+
+test "qwen4_exp bill: a wide pass bills one layer of oQh experts written out, at the sizer, the admission and the plugin" {
+    const t = std.testing;
+    const needed = @import("../../engines/mlx/admission/prefill_chunk.zig").prefillNeededAtChunk;
+    const json = @embedFile("../../fixtures/model-configs/qwen4_exp-iq-mlx-4.7bpw.json");
+    const marked = try std.mem.concat(t.allocator, u8, &.{ "{\"omlx_oqh\":{\"version\":2,\"tensors\":{\"l.0.mlp.switch_mlp.down_proj\":{\"code\":\"t3\"},\"l.1.mlp.switch_mlp.down_proj\":{\"code\":\"t4\"}}},", json[std.mem.indexOfScalar(u8, json, '{').? + 1 ..] });
+    defer t.allocator.free(marked);
+    const saved = device.device_override;
+    defer device.device_override = saved;
+    var d = device.device();
+    // Experts of 2560 x 640, 10 a token, the heaviest t4. Flash-Next has 512; 218 are the most within the buffer pool.
+    const Case = struct { experts: u32, nax: bool, last: u32, written: u64 };
+    for ([_]Case{
+        .{ .experts = 512, .nax = true, .last = 819, .written = 5_033_164_800 },
+        .{ .experts = 512, .nax = false, .last = 819, .written = 5_033_164_800 },
+        .{ .experts = 219, .nax = false, .last = 350, .written = 2_152_857_600 },
+        .{ .experts = 218, .nax = true, .last = 348, .written = 2_143_027_200 },
+        .{ .experts = 218, .nax = false, .last = 174, .written = 2_143_027_200 },
+    }) |case| {
+        errdefer std.debug.print("{d} experts, nax {}\n", .{ case.experts, case.nax });
+        d.nax = case.nax;
+        device.device_override = d;
+        var nb: [32]u8 = undefined;
+        const sized = try std.mem.replaceOwned(u8, t.allocator, marked, "\"num_experts\": 512", try std.fmt.bufPrint(&nb, "\"num_experts\": {d}", .{case.experts}));
+        defer t.allocator.free(sized);
+        var c = try model_mod.parseConfigFromJson(t.allocator, sized);
+        defer c.deinit(t.allocator);
+        var plain = c;
+        plain.oqh = 0;
+        var p: abi.Parsed = .{};
+        const mem: @import("../../sdk/testing/fixture.zig").MemDir = .{ .files = &.{.{ .name = "config.json", .bytes = sized }} };
+        try t.expect(qconfig.parse(&mem.packDir(), .of(sized), .{}, null, true, &p).isOk());
+        defer qconfig.freeParsed(&p);
+        for ([_]u32{ case.last, case.last + 1 }, [_]u64{ 0, case.written }, [_]u32{ 4, 1 }) |chunk, written, cadence| {
+            try t.expectEqual(cadence, evalCadence(&c, chunk, 4));
+            try t.expectEqual(written, prefillTransientReserve(&c, 16, chunk) - prefillTransientReserve(&plain, 16, chunk));
+            try t.expectEqual(written, needed(&c, 8192, 1, 16, chunk, .{}) - needed(&plain, 8192, 1, 16, chunk, .{}));
+            try t.expectEqual(written, prefillBytes(&p, 8192, chunk, 16, 0) - qsaMaskBytes(&c, chunk, 8192));
+        }
+    }
+}
+
+test "qwen4_exp oqh: a pass writes its experts out from the row its bill counts them, on NAX and off it" {
+    const t = std.testing;
+    const quant = @import("../../abi/quant.zig");
+    const mlx = @import("../../mlx/ffi.zig");
+    const codes = @import("../../sdk/quant/oqh/codes.zig").codes;
+    const wide = @import("../../sdk/quant/oqh/format.zig").wide;
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    const saved = device.device_override;
+    defer device.device_override = saved;
+    var d = device.device();
+    const Case = struct { experts: u32, top: u32, hidden: u32, inter: u32, off_nax: [7]u32 };
+    for ([_]Case{
+        // Flash-Next, 5 GB a bank: 16 rows a matrix everywhere.
+        .{ .experts = 512, .top = 10, .hidden = 2560, .inter = 640, .off_nax = @splat(819) },
+        // Qwen4-35B-A3B, 1.6 GB: t2 to t6 at 16, 16, 16, 12, 8, 10 and 8 off NAX.
+        .{ .experts = 256, .top = 8, .hidden = 2048, .inter = 512, .off_nax = .{ 512, 512, 512, 384, 256, 320, 256 } },
+    }) |case| for (codes, case.off_nax, 0..) |code, off_nax, bits| for ([_]bool{ true, false }) |nax| {
+        errdefer std.debug.print("{d} experts of {s}, nax {}\n", .{ case.experts, code.name, nax });
+        d.nax = nax;
+        device.device_override = d;
+        var bank: [2]quant.Weight = @splat(.{ .bits = @intCast(bits) });
+        defer for (&bank) |w| {
+            _ = mlx.mlx_array_free(.{ .ctx = w.w.ctx });
+        };
+        // Never evaluated: only their shapes are read.
+        for (&bank, [_]u32{ 2 * case.inter, case.hidden }, [_]u32{ case.hidden, case.inter }) |*w, n, k| {
+            var words = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_zeros(&words, &[_]c_int{ @intCast(case.experts), @intCast(n), @intCast(k * code.words / 256) }, 3, .uint32, s));
+            w.w = .{ .ctx = words.ctx };
+        }
+        const config: model_mod.ModelConfig = .{ .oqh = code.off_nax, .num_experts = case.experts, .num_experts_per_tok = case.top, .hidden_size = case.hidden, .moe_intermediate_size = case.inter };
+        const last = if (nax) 16 * case.experts / case.top else off_nax;
+        for ([_]u32{ last, last + 1 }, [_]bool{ false, true }) |rows, written| {
+            try t.expectEqual(written, wide(&.{ &bank[0], &bank[1] }, @intCast(rows * case.top)));
+            try t.expectEqual(written, oqhMatrixBytes(&config, rows) > 0);
+        }
+    };
 }
 
 test "qsaMaskBytes: a qwen4_exp twin bills the QSA mask and steps a rung the qwen3_5 twin keeps" {

@@ -183,8 +183,8 @@ test "qwen4_exp model config: an index naming n-gram shards measures the embedde
 }
 
 test "qwen4_exp model config: a pack's expert_quant equals the engine's parse" {
-    const k = "{\"expert_quant\":{\"format\":\"exl3\",\"k\":5,\"codebook\":\"mul1\"}," ++ config.tiny_text[1..];
-    try expectEngineParse(&.{.{ .name = "config.json", .bytes = k }});
+    inline for (.{ "\"expert_quant\":{\"format\":\"exl3\",\"k\":5,\"codebook\":\"mul1\"}", "\"omlx_oqh\":{\"version\":2}" }) |marker|
+        try expectEngineParse(&.{.{ .name = "config.json", .bytes = "{" ++ marker ++ "," ++ config.tiny_text[1..] }});
 }
 
 test "qwen4_exp model config: a pack naming its n-gram table's file places that file beside the weights" {

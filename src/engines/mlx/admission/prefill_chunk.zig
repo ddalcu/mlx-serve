@@ -30,6 +30,7 @@ const warmForwardRows = @import("bills.zig").warmForwardRows;
 const prefillTransientReserve = @import("bills.zig").prefillTransientReserve;
 const prefillTransientReserveAtKv = @import("bills.zig").prefillTransientReserveAtKv;
 const qsaMaskBytes = @import("../../../plugins/qwen4_exp/bill.zig").qsaMaskBytes;
+const qwen4ChunkBytes = @import("../../../plugins/qwen4_exp/bill.zig").chunkBytes;
 const clampReserveWidth = @import("hot_cache_plan.zig").clampReserveWidth;
 const planHotCache = @import("hot_cache_plan.zig").planHotCache;
 const ssdFirstPrefixCacheMem = @import("hot_cache_plan.zig").ssdFirstPrefixCacheMem;
@@ -306,7 +307,7 @@ pub fn prefillNeededAtChunk(
     if (config.isGlm5()) return glm5PrefillMemoryNeeded(config, seq, max_tokens, kv_bits, chunk, warm) +| drafter;
     const fwd_rows = warmForwardRows(seq, warm.matched_tokens);
     return prefillMemoryNeeded(seq, heads, kv_heads, config.kvBytesPerToken(), hdim, config.prefillScoreHeadDim(), hidden, ffn, kv_bits, chunk, config.prefillAttnKeys(seq), prefillStreamBytesPerToken(config), prefillDequantWeightBytes(config), prefillRequestTerms(config, seq, max_tokens, kv_bits, chunk, warm)) +
-        qsaMaskBytes(config, @min(chunk, fwd_rows), seq) +
+        qwen4ChunkBytes(config, @min(chunk, fwd_rows), seq) +
         drafter;
 }
 
