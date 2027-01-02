@@ -62,12 +62,13 @@ enum ModelPalette {
     // MARK: - Rows
 
     static func rows(local: [LocalModel], lan: [ModelInfo], served: [ModelInfo] = [],
-                     selectedPath: String = "") -> [ModelPaletteRow] {
+                     selectedPath: String = "", serverStatus: ServerStatus = .running) -> [ModelPaletteRow] {
         let pickable = local.filter(\.isChatPickable)
         // The pill's own duplicate rule: two rows reading identically make the
         // list a coin flip, so a shared label earns its engine in the detail.
         let dupNames = LocalModel.duplicateNames(in: pickable)
-        let registry = served.filter { $0.lanPeer == nil && $0.provider == nil }
+        let registry = serverStatus == .running ? served.filter { $0.lanPeer == nil && $0.provider == nil } : []
+        let ggufPaths = ModelUseState.ggufPaths(local: pickable, selectedPath: selectedPath, in: registry)
         var loaded: [ModelPaletteRow] = []
         var other: [ModelPaletteRow] = []
 
@@ -82,17 +83,17 @@ enum ModelPalette {
             for model in pickable where model.source == source {
                 let needsEngine = dupNames.contains(model.displayLabel)
                 let info = ModelUseState.localRow(for: model.path, name: model.name, in: registry)
-                let resident = info.map {
-                    $0.loaded && $0.servesChat && !ModelUseState.isSibling(model.path, of: selectedPath, served: $0)
-                } ?? false
+                let owner = info.flatMap { ggufPaths[$0.name] }
+                let matches = owner == nil || owner == model.path
+                let resident = matches && info?.loaded == true && info?.servesChat == true
                 append(row(for: model, section: source.sectionTitle, needsEngine: needsEngine), resident: resident)
-                if let id = info?.glpID {
+                if matches, let id = info?.glpID {
                     append(row(for: model, section: source.sectionTitle, needsEngine: needsEngine,
                                variant: GLPVariant(path: model.path, id: id)), resident: resident)
                 }
             }
         }
-        for peer in lan where peer.lanAdvertises("chat") {
+        for peer in lan where serverStatus == .running && peer.lanAdvertises("chat") {
             append(row(forLan: peer), resident: peer.loaded && peer.provider == nil)
         }
         return loaded + other

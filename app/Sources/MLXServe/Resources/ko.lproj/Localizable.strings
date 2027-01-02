@@ -2256,7 +2256,7 @@
 "Next track" = "다음 곡";
 "AI Radio picks the next track" = "AI 라디오가 다음 곡을 고릅니다";
 "Transcript" = "받아쓰기";
-"Record, then open as Markdown" = "녹음하고, 끄면 Markdown으로 엽니다";
+"Save speech as text" = "음성을 텍스트로 저장";
 "Recording since %@" = "%@부터 녹음 중";
 "Transcribing…" = "받아쓰는 중…";
 "Nothing was heard" = "들린 내용이 없습니다";
@@ -2265,7 +2265,7 @@
 "Open the transcripts folder" = "받아쓰기 폴더 열기";
 "Also record desktop audio" = "데스크톱 오디오도 녹음";
 "Voice & Transcribe" = "음성 및 받아쓰기";
-"Your wake phrase and voice for hands-free mode, and how meeting transcripts start, stop and get their notes." = "핸즈프리 모드의 호출어와 목소리, 그리고 회의 받아쓰기가 시작하고 멈추고 메모를 만드는 방식입니다.";
+"How the app listens and speaks: wake phrase, voice, dictation and meeting transcripts." = "앱이 듣고 말하는 방식: 호출어, 목소리, 받아쓰기, 회의 녹취.";
 "Meeting notes" = "회의 메모";
 "The model that writes a title, summary, decisions and action items above each transcript." = "받아쓰기마다 맨 위에 제목, 요약, 결정 사항, 할 일을 써 주는 모델입니다.";
 "Chat model in use" = "사용 중인 채팅 모델";
@@ -2634,7 +2634,7 @@
 "Server is not running — start it from the menu bar tray." = "서버가 실행 중이 아닙니다. 메뉴 막대에서 서버를 시작하세요.";
 "Qwen3-ASR + aligner + diarizer" = "Qwen3-ASR + 시간 정렬 + 화자 분리";
 "Transcription model" = "음성 인식 모델";
-"What turns speech into words for dictation, voice mode, Telegram voice notes and tray transcripts. Nemotron 3.5 Transcribe is one model that also times words, tells speakers apart and writes the notes; it has to be on this Mac (convert NVIDIA's checkpoint with scripts/convert_nemotron_transcribe.py)." = "받아쓰기, 음성 모드, Telegram 음성 메시지와 메뉴 막대 녹음에 사용할 음성 인식 모델입니다. Nemotron 3.5 Transcribe는 단어별 시간 표시, 화자 구분, 회의록 작성도 지원합니다. 이 Mac에 모델이 있어야 합니다(scripts/convert_nemotron_transcribe.py로 NVIDIA 체크포인트 변환).";
+"The speech-to-text model used for listening: dictation, voice mode, Telegram voice notes and tray transcripts. Nemotron 3.5 Transcribe is one model that also times words, tells speakers apart and writes the notes; it has to be on this Mac (convert NVIDIA's checkpoint with scripts/convert_nemotron_transcribe.py)." = "듣기에 사용하는 음성-텍스트 변환 모델입니다. 받아쓰기, 음성 모드, Telegram 음성 메시지와 메뉴 막대 녹음에 쓰입니다. Nemotron 3.5 Transcribe는 단어별 시간 표시, 화자 구분, 회의록 작성도 지원합니다. 이 Mac에 모델이 있어야 합니다(scripts/convert_nemotron_transcribe.py로 NVIDIA 체크포인트 변환).";
 "System dictation" = "시스템 받아쓰기";
 "Dictate into the focused app using the transcription model above. Requires a running server and microphone access." = "위의 음성 인식 모델로 현재 앱에 받아씁니다. 서버 실행 및 마이크 접근 권한이 필요합니다.";
 "Dictation shortcut" = "받아쓰기 단축키";
@@ -2700,3 +2700,19 @@
 "DeepSeek's newest frontier model, packed to 2.7 bits per weight for the Sushi engine so its weights stay in memory on a Mac with 256 GB, for top-tier reasoning, coding and agent work. A 400 GB download, about half of it a lookup table read from disk as it runs. Text only: no image input on this engine yet." = "DeepSeek의 최신 프런티어 모델을 Sushi 엔진용 2.7비트로 압축해 256 GB Mac에서 가중치가 메모리에 상주합니다. 최상급 추론, 코딩, 에이전트 작업용입니다. 다운로드 400 GB 중 약 절반은 실행 중 디스크에서 읽는 조회 테이블입니다. 텍스트 전용으로, 이 엔진에서는 아직 이미지를 입력할 수 없습니다.";
 "The full weights, for 512 GB" = "전체 가중치, 512 GB용";
 "DeepSeek's newest frontier model exactly as released, with nothing squeezed: the best answers this app can give. About 290 GB stays in memory and the download is 512 GB, so it wants a Mac with 512 GB of memory and a fast internal SSD." = "DeepSeek의 최신 프런티어 모델을 압축 없이 출시된 그대로 제공합니다. 이 앱이 낼 수 있는 가장 좋은 답변입니다. 약 290 GB가 메모리에 상주하고 다운로드는 512 GB이므로, 512 GB 메모리와 빠른 내장 SSD를 갖춘 Mac이 필요합니다.";
+"The %@ this app runs is in Models > Media" = "이 앱에서 실행하는 %@ 모델은 모델 > 미디어에 있습니다";
+"No in-app download. The app runs Supertonic 3, converted on your Mac." = "앱 내 다운로드가 없습니다. 이 앱은 Mac에서 변환한 Supertonic 3을 실행합니다.";
+"Message" = "메시지";
+"Attached image" = "첨부된 이미지";
+"Voice assistant" = "음성 어시스턴트";
+"Running a tool" = "도구 실행 중";
+"Finished" = "완료";
+"Stopped with an error" = "오류로 중단됨";
+"Ended" = "종료됨";
+"Loading" = "불러오는 중";
+"Download needed" = "다운로드 필요";
+"Not loaded" = "불러오지 않음";
+"Model: %@" = "모델: %@";
+"%1$@ of %2$@" = "%2$@ 중 %1$@";
+"Download models from" = "모델 다운로드 위치";
+"Config overrides" = "설정 재정의";

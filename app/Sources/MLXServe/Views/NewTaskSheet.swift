@@ -257,7 +257,7 @@ struct NewTaskSheet: View {
                             Picker("", selection: $modelPath) {
                                 Text("Use current model").font(.app(.body)).tag(String?.none)
                                 ForEach(baseModels) { model in
-                                    Text(model.name).font(.app(.body)).tag(String?.some(model.path))
+                                    Text(model.displayLabel).font(.app(.body)).tag(String?.some(model.path))
                                 }
                             }
                             .labelsHidden()
@@ -282,7 +282,7 @@ struct NewTaskSheet: View {
     private var optionsSummary: String? {
         TaskOptionsSummary.text(
             agentName: agentId.flatMap { appState.agents.agent(id: $0) }?.name,
-            modelName: modelPath.flatMap { path in baseModels.first { $0.path == path } }?.name,
+            modelName: modelPath.flatMap { path in baseModels.first { $0.path == path } }?.displayLabel,
             useMCP: useMCP)
     }
 

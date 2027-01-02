@@ -1996,6 +1996,14 @@ SSD every forward. Our MLX engine allocates KV as it goes, so the same flag cost
 `engine_load.openContext` hands Sushi only a per-model `ctx_size`; the launch flag stays the host's cap, clamped to
 what Sushi opens. Guard: `Sushi opens at its own window unless the model's ctx_size asks for one`.
 
+### Idle Hy4 cache slots kept a full window each
+With automatic output length, Sushi reserved the rest of the window for each Hy4 request. It kept that capacity
+in idle slots until memory pressure, so even serial short turns could retain 16 full windows. MLX's
+allocator could not see them. The bundled engine budgets the full reply, grows storage ahead of decoding and
+trims each parked store to its reusable rows. The host passes the serving limit and samples Sushi separately
+from MLX because the SSD writer can release buffers after the reply.
+`tests/test_sushi_memory.sh` checks peak and retained memory, prefix reuse and growth during concurrent replies.
+
 ## Qwen4 loaded four shards but ran on rank 0 alone
 
 The leader planned four 128-column slices of a 512-column expert. After `applyShard`, `lockstepTensor` checked

@@ -288,12 +288,12 @@ struct ModelSettingsSheet: View {
                     })) {
                     ForEach(choices.map(TemplateKwargs.display), id: \.self) { Text($0).font(.app(.body)).tag($0) }
                 }
-                .labelsHidden().fixedSize()
+                .labelsHidden().fixedSize().accessibilityLabel(key)
             } else {
                 TextField("value", text: Binding(
                     get: { TemplateKwargs.display(value) },
                     set: { if let v = TemplateKwargs.parse($0) { override.templateKwargs[key] = v } }))
-                    .font(.app(.body).monospaced()).frame(width: 140)
+                    .font(.app(.body).monospaced()).frame(width: 140).accessibilityLabel(key)
             }
             Button { override.templateKwargs[key] = nil } label: { Image(systemName: "xmark") }
                 .buttonStyle(.plain).foregroundStyle(.secondary).font(.app(.body))
@@ -495,6 +495,7 @@ struct ModelSettingsSheet: View {
                                   prompt: Text(verbatim: "{}").font(.app(.body).monospaced()), axis: .vertical)
                             .font(.app(.body).monospaced())
                             .lineLimit(1...6)
+                            .accessibilityLabel(L10n.text("Config overrides"))
                             .onChange(of: configText) { _, v in
                                 switch ConfigOverrides.edit(v) {
                                 case .clear: override.configOverrides = nil
@@ -533,7 +534,7 @@ struct ModelSettingsSheet: View {
                                                inherited: inheritedGeneration)
                             .disabled(override.extra["generation_defaults"] != nil)
                         Text("Applies to the next request without reloading. Model rules replace global values and their client-override policy.")
-                            .font(.app(.caption)).foregroundStyle(.secondary)
+                            .font(.app(.explainer)).foregroundStyle(.secondary)
                     } label: {
                         HStack {
                             Text("Generation defaults").font(.app(.body))

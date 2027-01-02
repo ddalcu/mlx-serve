@@ -262,7 +262,7 @@ pub fn matchConfigObject(root: std.json.ObjectMap) ?Family {
         std.mem.eql(u8, mt, "qwen4_exp_text") or std.mem.eql(u8, mt, "qwen4_exp"))
     {
         if (hidden == 2048 and layers == 40 and experts == 256 and vocab == 248_320) return .qwen4_35b;
-        if (hidden == 2048 and layers == 48 and experts == 512 and vocab == 248_320) return .qwen38_flash_next;
+        if (hidden == 2560 and layers == 48 and experts == 512 and vocab == 248_320) return .qwen38_flash_next;
         return null;
     }
     if (std.mem.eql(u8, mt, "qwen3_5_text") or std.mem.eql(u8, mt, "qwen3_5")) {
@@ -842,6 +842,19 @@ const testing = std.testing;
 
 fn parseObj(a: std.mem.Allocator, json: []const u8) !std.json.ObjectMap {
     return (try std.json.parseFromSliceLeaky(std.json.Value, a, json, .{})).object;
+}
+
+test "families: Flash-Next requires the 2560-wide Qwen4 Exp target" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    try testing.expectEqual(@as(?Family, .qwen38_flash_next), matchConfigObject(try parseObj(a,
+        \\{"model_type":"qwen4_exp","text_config":{"model_type":"qwen4_exp_text","hidden_size":2560,"num_hidden_layers":48,"num_experts":512,"vocab_size":248320},"quantization":{"bits":4,"group_size":64,"mode":"affine"}}
+    )));
+    try testing.expectEqual(@as(?Family, null), matchConfigObject(try parseObj(a,
+        \\{"model_type":"qwen4_exp","text_config":{"model_type":"qwen4_exp_text","hidden_size":2048,"num_hidden_layers":48,"num_experts":512,"vocab_size":248320},"quantization":{"bits":4,"group_size":64,"mode":"affine"}}
+    )));
 }
 
 test "families: matches Qwen4-35B, Qwen3.8-27B, Muse-Glimmer and rejects STQ / unsupported shapes" {

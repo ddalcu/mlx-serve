@@ -171,6 +171,7 @@ fn handleOllamaTags(allocator: std.mem.Allocator, stream: *Conn, ps_only: bool) 
         return;
     };
     var body: []u8 = undefined;
+    if (ps_only) registry.refreshSushiMemory();
     {
         registry.mutex.lockUncancelable(stream.io);
         defer registry.mutex.unlock(stream.io);
@@ -183,7 +184,7 @@ fn handleOllamaTags(allocator: std.mem.Allocator, stream: *Conn, ps_only: bool) 
                 if (e.state != .ready) continue;
                 try entries.append(allocator, .{
                     .tag = ollamaTagEntryOf(stream.io, e),
-                    .resident_bytes = e.bytes_resident,
+                    .resident_bytes = e.residentBytes(),
                 });
             }
             body = try ollama_mod.renderPsJson(allocator, entries.items);

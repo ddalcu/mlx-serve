@@ -918,6 +918,8 @@ private struct AgentEditor: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .contentShape(Rectangle())
                     .onTapGesture { showAdvancedTools.toggle() }
+                    .accessibilityAddTraits(.isButton)
+                    .accessibilityAction { showAdvancedTools.toggle() }
             }
         .onChange(of: showAdvancedTools) { _, expanded in
             // Seed from the coarse resolution so the two views can never
@@ -954,7 +956,7 @@ private struct AgentEditor: View {
                                           set: { agent.modelPath = $0.isEmpty ? nil : $0 })) {
                 Text("Current").font(.app(.body)).tag("")
                 ForEach(appState.localModels.filter(\.isChatPickable), id: \.path) { model in
-                    Text(model.name).font(.app(.body)).tag(model.path)
+                    Text(model.displayLabel).font(.app(.body)).tag(model.path)
                 }
                 ForEach(appState.server.lanModels(capability: "chat"), id: \.name) { info in
                     Text("\(info.name) (network)").font(.app(.body)).tag(info.name)
