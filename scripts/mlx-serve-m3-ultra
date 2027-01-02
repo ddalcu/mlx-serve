@@ -42,7 +42,7 @@ run_child() {
 	# Only EXTRA is a whitespace-separated list of flags.
 	# shellcheck disable=SC2086
 	exec "$BIN" \
-		--model "$MODEL" --serve --port "$PORT" --host 0.0.0.0 \
+		--model "$MODEL" --serve --port "$PORT" --host 127.0.0.1 \
 		--log-level info --model-dir "$MODEL_DIR" --metrics \
 		--pld --pld-draft-len 5 --pld-key-len 3 --dspark --no-w8a8 \
 		--max-concurrent "${MLX_MAX_CONCURRENT:-4}" \
