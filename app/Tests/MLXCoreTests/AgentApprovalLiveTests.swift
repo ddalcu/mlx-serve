@@ -1,3 +1,4 @@
+import Combine
 import XCTest
 import SwiftUI
 @testable import MLXCore
@@ -278,6 +279,25 @@ extension ToolsToggleLiveTests {
         XCTAssertEqual(requestCount(), 1)
     }
 
+    func testStoppingAResumedRunWhoseModelLoadFailsCancelsIt() async throws {
+        let made = try outsideFolder() + "/made.txt"
+        let appState = app(port: try startServer(script: [
+            ["tool": "shell", "args": ["command": "touch '\(made)'"]], ["content": "done"],
+        ]))
+        let (task, run) = try await pausedTask(appState)
+        appState.server.status = .stopped
+        appState.selectedModelPath = ""
+        let stopOnStart = appState.taskScheduler.$runsByTask.sink { runs in
+            if runs[task.id]?.contains(where: { $0.id == run && $0.status == .running }) == true {
+                appState.taskScheduler.cancelRun(taskId: task.id, runId: run)
+            }
+        }
+        defer { stopOnStart.cancel() }
+        appState.taskScheduler.resume(runId: run, approved: true)
+        try await waitUntil(20, "the resumed run to finish") { status(appState, task)?.isTerminal == true }
+        XCTAssertEqual(status(appState, task), .cancelled)
+    }
+
     func testApprovingTwiceRunsTheCallOnce() async throws {
         let outside = try outsideFolder()
         let appState = app(port: try startServer(script: [
@@ -351,23 +371,24 @@ extension ToolsToggleLiveTests {
 
     func testDeletingARunningTaskLeavesItsSandboxedCommandAlone() async throws {
         let appState = app(port: try startServer(script: [["content": "done", "delay": 3]]))
-        defer { appState.processRegistry.killAll() }
         let task = addTask(appState)
         appState.taskScheduler.runNow(task)
         try await waitUntil(20, "the run's session") {
             requestCount() == 1 && appState.chatSessions.contains { $0.title == "Task: \(task.title)" }
         }
         let sessionId = try XCTUnwrap(appState.chatSessions.first { $0.title == "Task: \(task.title)" }).id
-        let host = appState.processRegistry.start(command: "sleep 30", workingDirectory: nil, sessionId: sessionId)
-        let guest = appState.processRegistry.registerSandboxed(
+        let registry = appState.processRegistry
+        let host = registry.start(command: "sleep 30", workingDirectory: nil, sessionId: sessionId)
+        defer { registry.kill(handle: host.handle) }
+        let guest = registry.registerSandboxed(
             command: "python3 -m http.server", guestPID: 4242,
             logPath: NSTemporaryDirectory() + "mlx-bg-\(UUID().uuidString).log", sessionId: sessionId)
         appState.taskScheduler.deleteTask(task.id)
         try await waitUntil(20, "the deleted run's session") {
             !appState.chatSessions.contains { $0.id == sessionId }
         }
-        XCTAssertFalse(appState.processRegistry.isAlive(handle: host.handle))
-        XCTAssertTrue(appState.processRegistry.isAlive(handle: guest.handle),
+        XCTAssertFalse(registry.isAlive(handle: host.handle))
+        XCTAssertTrue(registry.isAlive(handle: guest.handle),
                       "discard killed a sandboxed process it does not own")
     }
 

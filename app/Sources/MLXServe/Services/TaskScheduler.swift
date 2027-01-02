@@ -553,6 +553,13 @@ final class TaskScheduler: ObservableObject {
         let resolved = resolvedSettings(for: task, runId: run.id)
         let ready = await ensureServerReady(modelPath: resolved.modelPath)
         guard hasTask(task.id) else { return }
+        if cancelledRunIds.remove(run.id) != nil {
+            run.status = .cancelled
+            run.finishedAt = Date()
+            run.summary = "Cancelled by user."
+            finalize(run, taskId: task.id)
+            return
+        }
         guard ready else {
             run.status = .failed; run.finishedAt = Date()
             run.summary = "No server/model available to resume this task."
