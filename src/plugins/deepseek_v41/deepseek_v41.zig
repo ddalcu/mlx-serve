@@ -401,7 +401,6 @@ pub const Comp = struct { wkv: Lin, norm: A, wgate: ?Lin = null };
 pub const Idx = struct { wq_b: Lin, weights_proj: Lin, wk: ?Lin, k_norm: A };
 
 /// Stacked routed experts `[E, out, in]`; `gather_qmm` reads them by index.
-pub const M3_FP4_MMA = kernelSource("plugins/deepseek_v41/kernels/m3_fp4_mma.metal");
 pub const LOSSLESS_BUNDLE = kernelSource("plugins/deepseek_v41/kernels/lossless_mlx_serve.metal");
 const lossless = @import("lossless_dispatch.zig").Backend(mlx, @This(), LOSSLESS_BUNDLE);
 const cpu_shared = @import("cpu_shared.zig");
@@ -2235,8 +2234,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     m.quant = opts.quant;
     defer m.quant = null;
     if (!opts.streamed_experts and opts.tp == null and opts.pair == null and opts.quant == null and m.act == .bfloat16 and cfg.hidden_size >= 2048 and cfg.num_attention_heads == 64 and cfg.head_dim == 512 and cfg.num_experts >= 64 and mlx.streamIsGpu(m.s) and mlx.metalKernelsAvailable()) {
-        const mma = device.device().isM3Ultra() and env.one(.MLX_SERVE_DSV41_PREFILL_M3);
-        m.lossless = try lossless.Kernels.init(device.naxAvailable(), mma);
+        m.lossless = try lossless.Kernels.init();
     }
     if (mlx.metalKernelsAvailable() and (device.naxAvailable() or device.device().isM3Ultra())) m.attn_gather = try GatherAttn.init(device.naxAvailable());
     const tp_worker = if (opts.tp) |t| t.rank != 0 else false;
