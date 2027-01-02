@@ -396,7 +396,7 @@ pub fn glpPropsJson(allocator: std.mem.Allocator, armed: ?glp_stack.Armed) ![]u8
 }
 
 fn propsSafeContext(lm: *const LoadedModel, config: *const model_mod.ModelConfig, ctx_len: u32) u32 {
-    if (lm.servesGguf()) return ctx_len;
+    if (lm.servesGguf() or engineIs(lm, .sushi)) return ctx_len;
     return computeMaxSafeContext(config);
 }
 
@@ -410,12 +410,9 @@ pub fn handleProps(allocator: std.mem.Allocator, stream: *Conn, lm: *LoadedModel
 
     const safe_ctx = propsSafeContext(lm, config, ctx_len);
 
-    // Query memory usage: mlx's allocator counters, or a GGUF engine's own figure.
+    const usage = residentUsage(stream.io);
     var active_mem: usize = 0;
     var peak_mem: usize = 0;
-    // MLX's reclaimable buffer pool. Always read from MLX — the embedded
-    // engines don't feed it, so it correctly reads ~0 on a llama.cpp session
-    // rather than needing a per-engine branch.
     var cache_mem: usize = 0;
     _ = mlx.mlx_get_cache_memory(&cache_mem);
     if (lm.servesGguf()) {
@@ -427,6 +424,9 @@ pub fn handleProps(allocator: std.mem.Allocator, stream: *Conn, lm: *LoadedModel
         _ = mlx.mlx_get_active_memory(&active_mem);
         _ = mlx.mlx_get_peak_memory(&peak_mem);
     }
+    active_mem +|= usage.sushi.active;
+    cache_mem +|= usage.sushi.cache;
+    peak_mem = @max(peak_mem, active_mem, usage.sushi.peak);
 
     // Free system RAM — same calc as the model-load pre-flight, so the app's
     // "Free RAM" line stays in lockstep with what gates a load.
@@ -457,7 +457,7 @@ pub fn handleProps(allocator: std.mem.Allocator, stream: *Conn, lm: *LoadedModel
         sch.resident_hot_cache_bytes.load(.monotonic) + sch.resident_live_kv_bytes.load(.monotonic)
     else
         0;
-    const body = try renderPropsBody(allocator, config, ctx_str, active_mem, peak_mem, available_mem, safe_ctx, cache_mem, residentWeightsBytes(stream.io), kv_cache_mem, extra_json);
+    const body = try renderPropsBody(allocator, config, ctx_str, active_mem, peak_mem, available_mem, safe_ctx, cache_mem, usage.weights, kv_cache_mem +| usage.sushi_extra, extra_json);
     defer allocator.free(body);
     try sendResponse(stream, "200 OK", "application/json", body);
 }
@@ -471,12 +471,9 @@ fn registryGeneration() u64 {
     return reg +% lan;
 }
 
-/// The registry's residency bill: the weights of every ready model, media ones included.
-fn residentWeightsBytes(io: std.Io) u64 {
-    const reg = http_server.global_registry orelse return 0;
-    reg.mutex.lockUncancelable(io);
-    defer reg.mutex.unlock(io);
-    return reg.current_resident_bytes;
+fn residentUsage(io: std.Io) model_registry_mod.ModelRegistry.ResidentUsage {
+    const reg = http_server.global_registry orelse return .{};
+    return reg.residentUsage(io);
 }
 
 /// Pure body-builder for no-model `GET /props` so unit tests can pin its schema
@@ -517,12 +514,14 @@ pub fn handlePropsNoModel(allocator: std.mem.Allocator, stream: *Conn) !void {
     const ct_enabled = http_server.g_cache_transfer.enabled();
     const cache_transfer_json = try cacheTransferPropsJson(allocator, ct_enabled, ct_enabled and cache_rdma.isAvailable());
     defer allocator.free(cache_transfer_json);
+    const usage = residentUsage(stream.io);
+    active_mem +|= usage.sushi.active;
     const body = try renderPropsNoModelBody(
         allocator,
         active_mem,
-        peak_mem,
+        @max(peak_mem, active_mem, usage.sushi.peak),
         available_mem,
-        residentWeightsBytes(stream.io),
+        usage.weights,
         settings_json,
         cluster_json,
         cache_transfer_json,
@@ -1006,6 +1005,14 @@ test "mlxPropsSettingsWithProfile overrides no-model defaults with loaded model 
     try testing.expectApproxEqAbs(@as(f32, 0.5), loaded.sampling_defaults.thinking_temperature.?, 1e-4);
     try testing.expectApproxEqAbs(@as(f32, 0.85), loaded.sampling_defaults.top_p.?, 1e-4);
     try testing.expectEqual(@as(?u32, 30), loaded.sampling_defaults.top_k);
+}
+
+test "/props: Sushi reports its own window even when MLX has no usable estimate" {
+    var config: model_mod.ModelConfig = .{ .model_type = "fake" };
+    var served: served_mod.Served = undefined;
+    served.kind = .sushi;
+    const lm = std.mem.zeroInit(LoadedModel, .{ .allocator = testing.allocator, .config = &config, .engine = &served, .refcount = std.atomic.Value(u32).init(0) });
+    try testing.expectEqual(@as(u32, 1 << 20), propsSafeContext(&lm, &config, 1 << 20));
 }
 
 test "/props: a GGUF's safe context is the window llama.cpp opened, not MLX's KV estimate off a header without head_dim" {

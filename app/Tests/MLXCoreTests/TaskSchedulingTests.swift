@@ -70,6 +70,19 @@ final class TaskSchedulingTests: XCTestCase {
         XCTAssertGreaterThan(d.nextFire!, t0)
     }
 
+    /// The timer's own check, after a sleep: a long-missed slot obeys the catch-up switch.
+    func testLateTimerHonoursCatchUpAndNeverRunsASlotTwice() {
+        let slept = t0.addingTimeInterval(-7200), onTime = t0.addingTimeInterval(-5)
+        func decide(_ t: ScheduledTask) -> (runNow: Bool, nextFire: Date?) {
+            TaskScheduler.catchUpDecision(task: t, now: t0, calendar: cal, grace: TaskScheduler.lateGrace)
+        }
+        XCTAssertFalse(decide(task(nextFire: slept, catchUp: false)).runNow)
+        XCTAssertTrue(decide(task(nextFire: onTime, catchUp: false)).runNow)
+        let caughtUp = decide(task(nextFire: slept))
+        XCTAssertTrue(caughtUp.runNow)
+        XCTAssertFalse(decide(task(nextFire: caughtUp.nextFire)).runNow)
+    }
+
     func testCatchUpFutureSlotUnchanged() {
         let future = t0.addingTimeInterval(1000)
         let d = TaskScheduler.catchUpDecision(task: task(nextFire: future), now: t0, calendar: cal)

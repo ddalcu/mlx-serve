@@ -98,6 +98,8 @@ struct BenchmarkSessionSheet: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .contentShape(Rectangle())
                     .onTapGesture { showingConfiguration.toggle() }
+                    .accessibilityAddTraits(.isButton)
+                    .accessibilityAction { showingConfiguration.toggle() }
             }
         }
     }

@@ -124,6 +124,19 @@ final class TrayTranscriptTests: XCTestCase {
         XCTAssertEqual(TrayTranscript.notesModel(setting: "", chatModel: "/m/chat", models: [chat, nemo], engine: .combo, asr: "/m/asr"), "/m/chat")
     }
 
+    func testRecordingKeepsItsNotesEngineWhenTranscriptionSettingsChange() {
+        var options = ServerOptions()
+        options.transcriptNotesModel = ServerOptions.notesOff
+        options.transcribeEngine = .combo
+        let combo = TrayTranscript.RecordingASR(engine: options.transcribeEngine, model: "/m/asr")
+        options.transcribeEngine = .nemotron
+        XCTAssertNil(combo.notesModel(options: options, chatModel: "", models: []))
+
+        let nemo = TrayTranscript.RecordingASR(engine: options.transcribeEngine, model: "/m/nemo")
+        options.transcribeEngine = .combo
+        XCTAssertEqual(nemo.notesModel(options: options, chatModel: "", models: []), "/m/nemo")
+    }
+
     func testTheNotesGoAboveTheTranscript() {
         let segments: [(start: Double, text: String, speaker: String?)] = [(0, "Hi.", "Speaker A"), (3, "Yes.", "You")]
         XCTAssertEqual(TrayTranscript.markdown(title: "2026-10-13 21:59:00", notes: "# Release plan\n\n## Summary\nShip on Thursday.", segments: segments),

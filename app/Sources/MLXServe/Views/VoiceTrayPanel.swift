@@ -53,6 +53,7 @@ struct VoiceTrayPanel: View {
         ) {
             Toggle("", isOn: activeBinding)
                 .labelsHidden()
+                .accessibilityLabel(L10n.text("Voice"))
                 .toggleStyle(.switch)
                 .controlSize(.small)
                 .disabled(appState.server.status != .running).font(.app(.body))
@@ -144,6 +145,7 @@ struct VoiceTrayPanel: View {
                 }
             }
             .labelsHidden()
+            .accessibilityLabel(L10n.text("Agent"))
             .controlSize(.small)
             .fixedSize()
             Spacer(minLength: 0)

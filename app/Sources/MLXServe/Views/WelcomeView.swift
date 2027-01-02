@@ -654,7 +654,7 @@ private struct WelcomeModelRow: View {
                         .background(Capsule().fill(Color.secondary.opacity(0.15)))
                         .foregroundStyle(.secondary)
                     Text(pick.name)
-                        .font(.app(.callout).weight(.medium))
+                        .font(.app(.rowTitle).weight(.medium))
                     if isRecommended {
                         Image(systemName: "sparkles")
                             .font(.app(.caption2))

@@ -182,4 +182,12 @@ final class SettingsSearchTests: XCTestCase {
         XCTAssertTrue(SettingsSearch.matches(query: "devices", in: hay("apiKey")), "explainer text must be searchable")
         XCTAssertFalse(SettingsSearch.matches(query: "devices", in: hay("port")))
     }
+
+    func testSpeechSettingsAreFoundByTheNamesPeopleUseForThem() {
+        XCTAssertTrue(SettingsSearch.matches(
+            query: "speech to text", in: ["Transcription model", SettingsSearch.transcriptionExplainer]))
+        for query in ["text-to-speech", "read aloud"] {
+            XCTAssertTrue(SettingsSearch.matches(query: query, in: SettingsSearch.voiceEngineRow), query)
+        }
+    }
 }
