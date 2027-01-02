@@ -88,5 +88,20 @@ print("PASS: one Flash generation through the two-time sampler, 6 forwards on th
 PY
 [ $? -eq 0 ] || rc=1
 
+# A client that hangs up during a three-clip video decode stops it before the last clip.
+sed 's/"num_frames": 5,/"num_frames": 56,/' "$WORK/run.json" >"$WORK/left.json"
+decoded=$(grep -c 'video decoded in' "$LOG")
+curl -sN --max-time 1800 -X POST "http://127.0.0.1:$PORT/v1/video/generations" -H 'Content-Type: application/json' \
+  --data @"$WORK/left.json" >"$WORK/left.sse" &
+CURL=$!
+until grep -q 'Decoding video' "$WORK/left.sse" || ! kill -0 $CURL 2>/dev/null; do sleep 0.1; done
+kill $CURL 2>/dev/null
+for _ in $(seq 1 120); do grep -q 'job cancelled: the client left' "$LOG" && break; sleep 1; done
+if grep -q 'job cancelled: the client left' "$LOG" && [ "$(grep -c 'video decoded in' "$LOG")" = "$decoded" ]; then
+  echo "PASS: a client that left during the video decode stops it"
+else
+  echo "FAIL: the video decode ran to its end for a client that left"; rc=1
+fi
+
 if [ $rc -eq 0 ]; then echo "ALL PASS"; else echo "FAILURES"; tail -20 "$LOG"; fi
 exit $rc
