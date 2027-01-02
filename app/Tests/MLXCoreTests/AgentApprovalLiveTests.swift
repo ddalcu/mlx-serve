@@ -1,3 +1,4 @@
+import Combine
 import XCTest
 import SwiftUI
 @testable import MLXCore
@@ -118,6 +119,355 @@ extension ToolsToggleLiveTests {
         ], config: { ChatTurnEngine.TurnConfig.from($0) }, approval: { _ in true })
         XCTAssertTrue(out.first?.contains(Self.marker) ?? false, "\(out)")
         XCTAssertTrue(out.last?.contains(Self.marker) ?? false, "\(out)")
+    }
+
+    // MARK: - Deleting a task ends its runs
+
+    private func addTask(_ appState: AppState, autonomy: TaskAutonomy = .yolo,
+                         modelPath: String? = nil, deleteAfterRun: Bool = false) -> ScheduledTask {
+        let task = ScheduledTask(title: "t-\(UUID().uuidString)", goal: "go", trigger: .interval(seconds: 86400),
+                                 autonomy: autonomy, modelPath: modelPath, enabled: false,
+                                 deleteAfterRun: deleteAfterRun)
+        appState.taskScheduler.addTask(task)
+        return task
+    }
+
+    private func status(_ appState: AppState, _ task: ScheduledTask) -> RunStatus? {
+        appState.taskScheduler.runs(for: task.id).first?.status
+    }
+
+    /// Long enough for anything the deleted task left behind to run.
+    private func assertGone(_ appState: AppState, _ task: ScheduledTask, after seconds: Double = 4,
+                            file: StaticString = #filePath, line: UInt = #line) async throws {
+        try await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+        XCTAssertFalse(exists(TaskPaths.taskDir(task.id)), "the folder came back", file: file, line: line)
+        XCTAssertNil(appState.taskScheduler.activeRun, file: file, line: line)
+        XCTAssertFalse(appState.chatSessions.contains { $0.title == "Task: \(task.title)" },
+                       "the run's session stayed", file: file, line: line)
+    }
+
+    /// A workspace task stopped at the approval prompt for the first scripted call.
+    private func pausedTask(_ appState: AppState) async throws -> (ScheduledTask, UUID) {
+        let task = addTask(appState, autonomy: .workspace)
+        appState.taskScheduler.runNow(task)
+        try await waitUntil(30, "the approval pause") { status(appState, task) == .needsApproval }
+        return (task, try XCTUnwrap(appState.taskScheduler.runs(for: task.id).first).id)
+    }
+
+    func testDeletingARunningTaskStopsIt() async throws {
+        let made = try outsideFolder() + "/made.txt"
+        let appState = app(port: try startServer(script: [
+            ["tool": "shell", "args": ["command": "touch '\(made)'"], "delay": 2], ["content": "done"],
+        ]))
+        let task = addTask(appState)
+        appState.taskScheduler.runNow(task)
+        try await waitUntil(20, "the request") { requestCount() == 1 }
+        appState.taskScheduler.deleteTask(task.id)
+        try await assertGone(appState, task)
+        XCTAssertFalse(exists(made), "the deleted task's call ran")
+        XCTAssertEqual(requestCount(), 1)
+    }
+
+    func testDeletingATaskDropsItsQueuedRunAndLeavesTheOthers() async throws {
+        let appState = app(port: try startServer(script: [["content": "done", "delay": 2]]))
+        let first = addTask(appState), second = addTask(appState)
+        appState.taskScheduler.runNow(first)
+        appState.taskScheduler.runNow(second)
+        try await waitUntil(20, "the first request") { requestCount() == 1 }
+        appState.taskScheduler.deleteTask(second.id)
+        try await waitUntil(20, "the first run") { status(appState, first) == .completed }
+        try await assertGone(appState, second)
+        XCTAssertEqual(requestCount(), 1, "the dropped run reached the model")
+    }
+
+    func testDeletingATaskWhileItsModelLoadsNeverStartsTheRun() async throws {
+        let appState = app(port: try startServer(script: [["content": "done"]]))
+        let task = addTask(appState, modelPath: "/models/pinned")
+        appState.taskScheduler.runNow(task)
+        try await Task.sleep(nanoseconds: 500_000_000)   // the fake takes 2 s to load
+        appState.taskScheduler.deleteTask(task.id)
+        try await assertGone(appState, task)
+        XCTAssertEqual(requestCount(), 0)
+    }
+
+    func testDeletingAPausedTaskLeavesNothingToApprove() async throws {
+        let made = try outsideFolder() + "/made.txt"
+        let appState = app(port: try startServer(script: [
+            ["tool": "shell", "args": ["command": "touch '\(made)'"]], ["content": "done"],
+        ]))
+        let (task, run) = try await pausedTask(appState)
+        appState.taskScheduler.deleteTask(task.id)
+        appState.taskScheduler.resume(runId: run, approved: true)
+        try await assertGone(appState, task, after: 2)
+        XCTAssertFalse(exists(made))
+        XCTAssertEqual(requestCount(), 1)
+    }
+
+    /// An approved call queued behind a chat reply, then `change` before its turn comes.
+    private func approveBehindAChat(_ change: (TaskScheduler, UUID, UUID) -> Void)
+        async throws -> (AppState, ScheduledTask, made: String) {
+        let (dir, _) = try workspace()
+        let made = try outsideFolder() + "/made.txt"
+        let appState = app(port: try startServer(script: [
+            ["tool": "shell", "args": ["command": "touch '\(made)'"]],
+            ["content": "chat reply", "delay": 2],
+            ["content": "done"],
+        ]))
+        let (task, run) = try await pausedTask(appState)
+        let resolved = AgentResolution.resolve(agent: nil, defaults: AppDefaultsSnapshot(
+            toolsEnabled: false, mcpEnabled: false, thinkingEnabled: false,
+            autoApprove: false, workingDirectory: dir))
+        appState.chatEngine.runTurn(sessionId: makeSession(appState: appState, dir: dir), userText: "hi",
+                                    images: nil, videos: nil, audio: nil,
+                                    config: ChatTurnEngine.TurnConfig.from(resolved), approval: { _ in true })
+        appState.taskScheduler.resume(runId: run, approved: true)
+        change(appState.taskScheduler, task.id, run)
+        try await waitUntil(20, "the chat reply") { appState.chatEngine.activeTurnSessionIds.isEmpty }
+        try await Task.sleep(nanoseconds: 2_000_000_000)
+        XCTAssertFalse(exists(made), "the approved call ran")
+        XCTAssertEqual(requestCount(), 2)
+        return (appState, task, made)
+    }
+
+    func testDeletingATaskDropsItsApprovedCallWaitingBehindAChat() async throws {
+        let (appState, task, _) = try await approveBehindAChat { scheduler, task, _ in scheduler.deleteTask(task) }
+        try await assertGone(appState, task, after: 0)
+    }
+
+    func testDeletingARunDropsItsApprovedCallWaitingBehindAChat() async throws {
+        let (appState, task, _) = try await approveBehindAChat { $0.deleteRun(taskId: $1, runId: $2) }
+        XCTAssertEqual(appState.taskScheduler.runs(for: task.id), [], "the run came back")
+    }
+
+    func testStoppingARunDropsItsApprovedCallWaitingBehindAChat() async throws {
+        let (appState, task, _) = try await approveBehindAChat { $0.cancelRun(taskId: $1, runId: $2) }
+        XCTAssertEqual(status(appState, task), .cancelled)
+    }
+
+    func testStoppingAFreshRunWhileItsModelLoadsNeverStartsIt() async throws {
+        let appState = app(port: try startServer(script: [["content": "done"]]))
+        appState.server.currentModelPath = "/models/other"
+        let task = addTask(appState, modelPath: "/models/pinned")
+        appState.taskScheduler.runNow(task)
+        try await waitUntil(20, "the run") { appState.taskScheduler.runs(for: task.id).first != nil }
+        let run = try XCTUnwrap(appState.taskScheduler.runs(for: task.id).first).id
+        try await Task.sleep(nanoseconds: 500_000_000)   // the fake takes 2 s to load
+        XCTAssertEqual(status(appState, task), .running)
+        appState.taskScheduler.cancelRun(taskId: task.id, runId: run)
+        try await waitUntil(20, "the run to be cancelled") { status(appState, task) == .cancelled }
+        try await Task.sleep(nanoseconds: 2_500_000_000)   // past the load
+        XCTAssertEqual(requestCount(), 0, "the cancelled run reached the model")
+        XCTAssertNil(appState.taskScheduler.activeRun)
+    }
+
+    func testStoppingARunWhileItsModelLoadsNeverRunsTheApprovedCall() async throws {
+        let made = try outsideFolder() + "/made.txt"
+        let appState = app(port: try startServer(script: [
+            ["tool": "shell", "args": ["command": "touch '\(made)'"]], ["content": "done"],
+        ]))
+        let task = addTask(appState, autonomy: .workspace, modelPath: "/models/pinned")
+        appState.taskScheduler.runNow(task)
+        try await waitUntil(30, "the approval pause") { status(appState, task) == .needsApproval }
+        let run = try XCTUnwrap(appState.taskScheduler.runs(for: task.id).first).id
+        appState.server.currentModelPath = "/models/other"
+        appState.taskScheduler.resume(runId: run, approved: true)
+        try await Task.sleep(nanoseconds: 500_000_000)   // the fake takes 2 s to load
+        XCTAssertEqual(status(appState, task), .running)
+        appState.taskScheduler.cancelRun(taskId: task.id, runId: run)
+        try await waitUntil(20, "the run to be cancelled") { status(appState, task) == .cancelled }
+        XCTAssertFalse(exists(made), "the approved call ran")
+        XCTAssertEqual(requestCount(), 1)
+    }
+
+    func testStoppingAResumedRunWhoseModelLoadFailsCancelsIt() async throws {
+        let made = try outsideFolder() + "/made.txt"
+        let appState = app(port: try startServer(script: [
+            ["tool": "shell", "args": ["command": "touch '\(made)'"]], ["content": "done"],
+        ]))
+        let (task, run) = try await pausedTask(appState)
+        appState.server.status = .stopped
+        appState.selectedModelPath = ""
+        let stopOnStart = appState.taskScheduler.$runsByTask.sink { runs in
+            if runs[task.id]?.contains(where: { $0.id == run && $0.status == .running }) == true {
+                appState.taskScheduler.cancelRun(taskId: task.id, runId: run)
+            }
+        }
+        defer { stopOnStart.cancel() }
+        appState.taskScheduler.resume(runId: run, approved: true)
+        try await waitUntil(20, "the resumed run to finish") { status(appState, task)?.isTerminal == true }
+        XCTAssertEqual(status(appState, task), .cancelled)
+    }
+
+    func testApprovingTwiceRunsTheCallOnce() async throws {
+        let outside = try outsideFolder()
+        let appState = app(port: try startServer(script: [
+            ["tool": "shell", "args": ["command": "echo x >> '\(outside)/first'"]],
+            ["tool": "shell", "args": ["command": "echo x >> '\(outside)/second'"]],
+            ["content": "done"],
+        ]))
+        let (task, run) = try await pausedTask(appState)
+        appState.taskScheduler.resume(runId: run, approved: true)
+        appState.taskScheduler.resume(runId: run, approved: true)
+        try await waitUntil(20, "the second pause") { requestCount() == 2 && status(appState, task) == .needsApproval }
+        try await Task.sleep(nanoseconds: 2_000_000_000)
+        XCTAssertEqual(try String(contentsOfFile: outside + "/first", encoding: .utf8), "x\n")
+        XCTAssertEqual(requestCount(), 2)
+        appState.taskScheduler.resume(runId: run, approved: true)
+        try await waitUntil(20, "the run to finish") { status(appState, task) == .completed }
+        XCTAssertEqual(try String(contentsOfFile: outside + "/second", encoding: .utf8), "x\n")
+    }
+
+    func testDeletingATaskKillsTheApprovedCallItIsRunning() async throws {
+        let outside = try outsideFolder()
+        let appState = app(port: try startServer(script: [
+            ["tool": "shell", "args": ["command": "touch '\(outside)/started'; sleep 3; touch '\(outside)/made'"]],
+            ["content": "done"],
+        ]))
+        let (task, run) = try await pausedTask(appState)
+        appState.taskScheduler.resume(runId: run, approved: true)
+        try await waitUntil(20, "the approved call") { exists(outside + "/started") }
+        appState.taskScheduler.deleteTask(task.id)
+        try await assertGone(appState, task, after: 5)
+        XCTAssertFalse(exists(outside + "/made"), "the call outlived its task")
+        XCTAssertEqual(requestCount(), 1)
+    }
+
+    func testAOneShotTaskStillDeletesItselfAfterItsRun() async throws {
+        let appState = app(port: try startServer(script: [["content": "done"]]))
+        let task = addTask(appState, deleteAfterRun: true)
+        appState.taskScheduler.runNow(task)
+        try await waitUntil(20, "the task to remove itself") {
+            !appState.taskScheduler.tasks.contains { $0.id == task.id }
+        }
+        try await assertGone(appState, task, after: 1)
+        XCTAssertEqual(requestCount(), 1)
+    }
+
+    // MARK: - Deleting a task stops the commands it left running
+
+    private var serverInBackground: [String: Any] {
+        ["tool": "shell", "args": ["command": "sleep 60", "run_in_background": "true"]]
+    }
+    private var serverWithAmpersand: [String: Any] { ["tool": "shell", "args": ["command": "sleep 60 &"]] }
+
+    private func backgroundPid(_ appState: AppState) async throws -> Int32 {
+        try await waitUntil(20, "the background command") { !appState.processRegistry.processes.isEmpty }
+        return try XCTUnwrap(appState.processRegistry.processes.first).pid
+    }
+
+    private func isRunning(_ pid: Int32) -> Bool { Darwin.kill(pid, 0) == 0 }
+
+    func testDeletingARunningTaskStopsItsBackgroundCommand() async throws {
+        let appState = app(port: try startServer(script: [serverInBackground, ["content": "done", "delay": 3]]))
+        defer { appState.processRegistry.killAll() }
+        let task = addTask(appState)
+        appState.taskScheduler.runNow(task)
+        let pid = try await backgroundPid(appState)
+        try await waitUntil(20, "the next request") { requestCount() == 2 }
+        appState.taskScheduler.deleteTask(task.id)
+        try await waitUntil(10, "the command to die") { !isRunning(pid) }
+        try await assertGone(appState, task, after: 1)
+    }
+
+    func testDeletingARunningTaskLeavesItsSandboxedCommandAlone() async throws {
+        let appState = app(port: try startServer(script: [["content": "done", "delay": 3]]))
+        let task = addTask(appState)
+        appState.taskScheduler.runNow(task)
+        try await waitUntil(20, "the run's session") {
+            requestCount() == 1 && appState.chatSessions.contains { $0.title == "Task: \(task.title)" }
+        }
+        let sessionId = try XCTUnwrap(appState.chatSessions.first { $0.title == "Task: \(task.title)" }).id
+        let registry = appState.processRegistry
+        let host = registry.start(command: "sleep 30", workingDirectory: nil, sessionId: sessionId)
+        defer { registry.kill(handle: host.handle) }
+        let guest = registry.registerSandboxed(
+            command: "python3 -m http.server", guestPID: 4242,
+            logPath: NSTemporaryDirectory() + "mlx-bg-\(UUID().uuidString).log", sessionId: sessionId)
+        appState.taskScheduler.deleteTask(task.id)
+        try await waitUntil(20, "the deleted run's session") {
+            !appState.chatSessions.contains { $0.id == sessionId }
+        }
+        XCTAssertFalse(registry.isAlive(handle: host.handle))
+        XCTAssertTrue(registry.isAlive(handle: guest.handle),
+                      "discard killed a sandboxed process it does not own")
+    }
+
+    func testDeletingATaskStopsAFinishedRunsBackgroundCommand() async throws {
+        let appState = app(port: try startServer(script: [serverWithAmpersand, ["content": "done"]]))
+        defer { appState.processRegistry.killAll() }
+        let task = addTask(appState)
+        appState.taskScheduler.runNow(task)
+        try await waitUntil(20, "the run to finish") { status(appState, task) == .completed }
+        let pid = try await backgroundPid(appState)
+        XCTAssertTrue(isRunning(pid), "finishing a run leaves its command up")
+        appState.taskScheduler.deleteTask(task.id)
+        try await waitUntil(10, "the command to die") { !isRunning(pid) }
+    }
+
+    func testDeletingATaskStopsABackgroundCommandYouApproved() async throws {
+        let appState = app(port: try startServer(script: [serverWithAmpersand, ["content": "done"]]))
+        defer { appState.processRegistry.killAll() }
+        let (task, run) = try await pausedTask(appState)
+        appState.taskScheduler.resume(runId: run, approved: true)
+        let pid = try await backgroundPid(appState)
+        try await waitUntil(20, "the run to finish") { status(appState, task) == .completed }
+        XCTAssertTrue(isRunning(pid), "finishing a run leaves its command up")
+        appState.taskScheduler.deleteTask(task.id)
+        try await waitUntil(10, "the command to die") { !isRunning(pid) }
+    }
+
+    func testStoppingARunKillsTheApprovedForegroundCommand() async throws {
+        let outside = try outsideFolder()
+        let shellPidPath = outside + "/shell-pid"
+        let commandPidPath = outside + "/command-pid"
+        let finishedPath = outside + "/finished"
+        let appState = app(port: try startServer(script: [[
+            "tool": "shell",
+            "args": ["command": "echo $$ > '\(shellPidPath)'; sleep 30 & echo $! > '\(commandPidPath)'; wait; touch '\(finishedPath)'"]
+        ], ["content": "this model turn must not happen"]]))
+        let (task, run) = try await pausedTask(appState)
+        appState.taskScheduler.resume(runId: run, approved: true)
+        try await waitUntil(10, "the approved command") { exists(commandPidPath) }
+        let shellPid = try XCTUnwrap(Int32(try String(contentsOfFile: shellPidPath, encoding: .utf8)
+            .trimmingCharacters(in: .whitespacesAndNewlines)))
+        let commandPid = try XCTUnwrap(Int32(try String(contentsOfFile: commandPidPath, encoding: .utf8)
+            .trimmingCharacters(in: .whitespacesAndNewlines)))
+        defer { ProcessRegistry.terminateTree(leader: shellPid) }
+
+        XCTAssertTrue(isRunning(commandPid), "the approved command was not running")
+        appState.taskScheduler.cancelRun(taskId: task.id, runId: run)
+        try await waitUntil(5, "the run to be cancelled") { status(appState, task) == .cancelled }
+        try await waitUntil(5, "the approved command to stop") { !isRunning(commandPid) }
+        XCTAssertFalse(exists(finishedPath), "the approved command continued after Stop")
+        XCTAssertEqual(requestCount(), 1, "stopping the run requested another model turn")
+    }
+
+    func testDeletingAPausedTaskStopsItsBackgroundCommand() async throws {
+        let outside = try outsideFolder()
+        let appState = app(port: try startServer(script: [
+            serverInBackground, ["tool": "writeFile", "args": ["path": outside + "/x", "content": "x"]],
+        ]))
+        defer { appState.processRegistry.killAll() }
+        let task = addTask(appState, autonomy: .fullAuto)
+        appState.taskScheduler.runNow(task)
+        try await waitUntil(20, "the approval pause") { status(appState, task) == .needsApproval }
+        let pid = try await backgroundPid(appState)
+        XCTAssertTrue(isRunning(pid))
+        appState.taskScheduler.deleteTask(task.id)
+        try await waitUntil(10, "the command to die") { !isRunning(pid) }
+    }
+
+    func testAOneShotTasksBackgroundCommandOutlivesIt() async throws {
+        let appState = app(port: try startServer(script: [serverInBackground, ["content": "done"]]))
+        defer { appState.processRegistry.killAll() }
+        let task = addTask(appState, deleteAfterRun: true)
+        appState.taskScheduler.runNow(task)
+        try await waitUntil(20, "the task to remove itself") {
+            !appState.taskScheduler.tasks.contains { $0.id == task.id }
+        }
+        let pid = try await backgroundPid(appState)
+        try await Task.sleep(nanoseconds: 1_000_000_000)
+        XCTAssertTrue(isRunning(pid))
     }
 
     // MARK: - Approvals in the chat window

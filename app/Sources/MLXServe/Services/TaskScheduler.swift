@@ -33,6 +33,10 @@ final class TaskScheduler: ObservableObject {
     /// engine goes idle so a user-stopped run finalizes as `.cancelled` instead of
     /// being clobbered with the `.completed`/`.failed` it would otherwise get.
     private var cancelledRunIds: Set<UUID> = []
+    /// The approved call a resume is running, which `runEngine.stop()` cannot reach.
+    private var approvedCall: Task<AgentEngine.ToolResult, Never>?
+    /// The sessions of this launch's runs, by task: the process registry files background commands under them.
+    private var runSessions: [UUID: [UUID]] = [:]
     /// Single coalescing timer armed to the soonest `nextFireAt` across enabled tasks.
     private var timer: DispatchSourceTimer?
     private var started = false
@@ -83,13 +87,24 @@ final class TaskScheduler: ObservableObject {
         armTimer()
     }
 
+    /// Its queued and in-flight work checks `hasTask` after every wait, so none of it writes the folder back.
     func deleteTask(_ id: UUID) {
         tasks.removeAll { $0.id == id }
         runsByTask[id] = nil
+        if activeRun?.taskId == id {
+            activeRun = nil
+            approvedCall?.cancel()
+            runEngine.stop()
+        }
+        for session in runSessions.removeValue(forKey: id) ?? [] {
+            killHostProcesses(sessionId: session)
+        }
         saveCatalog()
         armTimer()
         try? FileManager.default.removeItem(atPath: TaskPaths.taskDir(id))
     }
+
+    private func hasTask(_ id: UUID) -> Bool { tasks.contains { $0.id == id } }
 
     /// Derive a short title from a free-text goal (first line, ~48 chars).
     nonisolated static func deriveTitle(from goal: String) -> String {
@@ -241,6 +256,7 @@ final class TaskScheduler: ObservableObject {
     func cancelRun(taskId: UUID, runId: UUID) {
         if activeRun?.id == runId {
             cancelledRunIds.insert(runId)
+            approvedCall?.cancel()
             runEngine.stop()   // wakes driveRun's await; it finalizes as .cancelled
             return
         }
@@ -380,6 +396,7 @@ final class TaskScheduler: ObservableObject {
     }
 
     private func execute(_ task: ScheduledTask, reason: String) async {
+        guard hasTask(task.id) else { return }
         var run = TaskRun(taskId: task.id, status: .running, triggerReason: reason)
         activeRun = run
         appendRun(run, taskId: task.id)
@@ -388,7 +405,16 @@ final class TaskScheduler: ObservableObject {
         // directory, and every downstream step (server load, session, approval
         // confinement, the turn itself) has to agree on those.
         let resolved = resolvedSettings(for: task, runId: run.id)
-        guard await ensureServerReady(modelPath: resolved.modelPath) else {
+        let ready = await ensureServerReady(modelPath: resolved.modelPath)
+        guard hasTask(task.id) else { return }
+        if cancelledRunIds.remove(run.id) != nil {
+            run.status = .cancelled
+            run.finishedAt = Date()
+            run.summary = "Cancelled by user."
+            finalize(run, taskId: task.id)
+            return
+        }
+        guard ready else {
             run.status = .failed
             run.finishedAt = Date()
             run.summary = "No server/model available to run this task."
@@ -406,6 +432,7 @@ final class TaskScheduler: ObservableObject {
         session.agentId = task.agentId
         session.taskRunId = run.id
         appState.chatSessions.insert(session, at: 0)
+        runSessions[task.id, default: []].append(session.id)
 
         await driveRun(run: run, task: task, sessionId: session.id,
                        resolved: resolved, userText: task.goal)
@@ -433,21 +460,11 @@ final class TaskScheduler: ObservableObject {
             for await generating in runEngine.$isGenerating.values where !generating { break }
         }
 
+        guard hasTask(task.id) else { return discardDeletedSession(sessionId) }
+
         let messages = appState.chatSessions.first { $0.id == sessionId }?.messages ?? []
 
-        // Cancelled by the user mid-run? (cancelRun set the flag + stopped the
-        // engine, which is what woke the await above.) Cancel wins over a pending
-        // approval — finalize as `.cancelled` so it isn't overwritten as completed.
-        if cancelledRunIds.remove(run.id) != nil {
-            pendingForRun[run.id] = nil
-            saveTranscript(taskId: task.id, runId: run.id, messages: messages)
-            appState.chatSessions.removeAll { $0.id == sessionId }
-            run.status = .cancelled
-            run.finishedAt = Date()
-            run.summary = Self.lastAssistantText(messages) ?? "Cancelled by user."
-            finalize(run, taskId: task.id)
-            return
-        }
+        if finishCancelledRunIfNeeded(run, task: task, sessionId: sessionId, messages: messages) { return }
 
         // Paused for approval?
         if let pending = pendingForRun[run.id] {
@@ -470,6 +487,20 @@ final class TaskScheduler: ObservableObject {
         run.finishedAt = Date()
         run.summary = Self.lastAssistantText(messages) ?? (run.status == .failed ? "Run produced no output." : nil)
         finalize(run, taskId: task.id)
+    }
+
+    private func finishCancelledRunIfNeeded(_ run: TaskRun, task: ScheduledTask,
+                                            sessionId: UUID, messages: [ChatMessage]) -> Bool {
+        guard cancelledRunIds.remove(run.id) != nil else { return false }
+        pendingForRun[run.id] = nil
+        saveTranscript(taskId: task.id, runId: run.id, messages: messages)
+        appState.chatSessions.removeAll { $0.id == sessionId }
+        var run = run
+        run.status = .cancelled
+        run.finishedAt = Date()
+        run.summary = Self.lastAssistantText(messages) ?? "Cancelled by user."
+        finalize(run, taskId: task.id)
+        return true
     }
 
     /// The headless approval gate: auto-decide per the task's autonomy, and on
@@ -509,6 +540,10 @@ final class TaskScheduler: ObservableObject {
 
     private func performResume(task: ScheduledTask, run: TaskRun,
                                pending: PendingApproval, approved: Bool) async {
+        // Stopped, deleted or already resumed while it waited in the queue.
+        guard hasTask(task.id), runs(for: task.id).contains(where: {
+            $0.id == run.id && $0.status == .needsApproval && $0.pendingApproval == pending
+        }) else { return }
         var run = run
         run.status = .running
         run.pendingApproval = nil
@@ -516,7 +551,16 @@ final class TaskScheduler: ObservableObject {
         persistRun(run, taskId: task.id)
 
         let resolved = resolvedSettings(for: task, runId: run.id)
-        guard await ensureServerReady(modelPath: resolved.modelPath) else {
+        let ready = await ensureServerReady(modelPath: resolved.modelPath)
+        guard hasTask(task.id) else { return }
+        if cancelledRunIds.remove(run.id) != nil {
+            run.status = .cancelled
+            run.finishedAt = Date()
+            run.summary = "Cancelled by user."
+            finalize(run, taskId: task.id)
+            return
+        }
+        guard ready else {
             run.status = .failed; run.finishedAt = Date()
             run.summary = "No server/model available to resume this task."
             finalize(run, taskId: task.id)
@@ -532,6 +576,7 @@ final class TaskScheduler: ObservableObject {
         session.messages = transcript(taskId: task.id, runId: run.id)
         appState.chatSessions.insert(session, at: 0)
         let sessionId = session.id
+        runSessions[task.id, default: []].append(sessionId)
 
         // Apply the user's decision to the pending tool, feeding the result back as
         // if the loop had produced it, then continue.
@@ -542,14 +587,23 @@ final class TaskScheduler: ObservableObject {
         if approved, task.useMCP {
             await appState.mcpManager.startEnabled(in: .init(directory: dir))
         }
-        if approved {
-            var wd: String? = dir
-            let repetition = AgentEngine.RepetitionTracker()
-            let result = await AgentEngine.executeToolCall(
-                tc, workingDirectory: &wd, repetition: repetition, iteration: 0,
-                agentMemory: appState.agentMemory, mcpRouter: appState.mcpManager.router(for: dir),
-                mcpEnabled: task.useMCP,
-                allowedTools: ChatTurnEngine.TurnConfig.from(resolved).dispatchTools)
+        // Stopped while the model or MCP was starting: the command must not run.
+        if hasTask(task.id), finishCancelledRunIfNeeded(
+            run, task: task, sessionId: sessionId,
+            messages: appState.chatSessions.first { $0.id == sessionId }?.messages ?? []) { return }
+        if approved, hasTask(task.id) {
+            let call = Task {
+                var wd: String? = dir
+                return await AgentEngine.executeToolCall(
+                    tc, workingDirectory: &wd, repetition: AgentEngine.RepetitionTracker(), iteration: 0,
+                    agentMemory: appState.agentMemory, mcpRouter: appState.mcpManager.router(for: dir),
+                    mcpEnabled: task.useMCP,
+                    processRegistry: appState.processRegistry, sessionId: sessionId,
+                    allowedTools: ChatTurnEngine.TurnConfig.from(resolved).dispatchTools)
+            }
+            approvedCall = call
+            let result = await call.value
+            approvedCall = nil
             appendToolResult(sessionId: sessionId, id: result.id, name: result.name,
                              display: "**\(result.name)** → \(String(result.output.prefix(500)))",
                              content: AgentEngine.truncateWithOverflow(result.output, toolCallId: result.id, toolName: result.name))
@@ -559,7 +613,22 @@ final class TaskScheduler: ObservableObject {
                              content: "Error: user denied this tool call. Do not retry; try a different approach or stop.")
         }
 
+        guard hasTask(task.id) else { return discardDeletedSession(sessionId) }
+        let messages = appState.chatSessions.first { $0.id == sessionId }?.messages ?? []
+        if finishCancelledRunIfNeeded(run, task: task, sessionId: sessionId, messages: messages) { return }
         await driveRun(run: run, task: task, sessionId: sessionId, resolved: resolved, userText: nil)
+    }
+
+    /// Host only: after a sandbox restart an old guest pid can name another process.
+    private func killHostProcesses(sessionId: UUID) {
+        for process in appState.processRegistry.list(sessionId: sessionId) where !process.isSandboxed {
+            appState.processRegistry.kill(handle: process.handle)
+        }
+    }
+
+    private func discardDeletedSession(_ id: UUID) {
+        killHostProcesses(sessionId: id)
+        appState.chatSessions.removeAll { $0.id == id }
     }
 
     /// Append a tool result to a run session (display summary + tool-role message),
@@ -711,7 +780,10 @@ final class TaskScheduler: ObservableObject {
             // One-shot ("run now") tasks created by the agent clean themselves up so
             // they don't pile up as disabled entries in the Tasks list — the result
             // already went to Telegram + the desktop notification above.
-            if task.deleteAfterRun { deleteTask(taskId) }
+            if task.deleteAfterRun {
+                runSessions[taskId] = nil   // nobody asked for this: what the run left running stays up
+                deleteTask(taskId)
+            }
         }
     }
 

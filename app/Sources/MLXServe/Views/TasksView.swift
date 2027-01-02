@@ -136,6 +136,7 @@ private struct TaskDetailView: View {
     let task: ScheduledTask
 
     @State private var showEdit = false
+    @State private var pendingDelete: TaskDeletion?
 
     private var runs: [TaskRun] { scheduler.runs(for: task.id) }
     private var isRunning: Bool { scheduler.activeRun?.taskId == task.id }
@@ -186,7 +187,7 @@ private struct TaskDetailView: View {
                     .help("Edit task")
 
                     Button(role: .destructive) {
-                        scheduler.deleteTask(task.id)
+                        pendingDelete = .task(task)
                     } label: { Image(systemName: "trash") }
                     .help("Delete task")
                 }
@@ -205,7 +206,7 @@ private struct TaskDetailView: View {
                     Text(L10n.text("Runs")).font(.app(.headline))
                     Spacer()
                     if runs.contains(where: { $0.status.isTerminal && scheduler.activeRun?.id != $0.id }) {
-                        Button { scheduler.clearFinishedRuns(taskId: task.id) } label: { Text(L10n.text("Clear finished"))
+                        Button { pendingDelete = .finishedRuns(task.id) } label: { Text(L10n.text("Delete finished runs…"))
                             .font(.app(.body)) }
                             .buttonStyle(.link)
                             .font(.app(.caption))
@@ -217,7 +218,7 @@ private struct TaskDetailView: View {
                         .font(.app(.callout)).foregroundStyle(.secondary)
                 } else {
                     ForEach(runs) { run in
-                        RunRow(task: task, run: run)
+                        RunRow(task: task, run: run) { pendingDelete = .run(task.id, run.id) }
                     }
                 }
             }
@@ -230,6 +231,50 @@ private struct TaskDetailView: View {
                 scheduler.updateTask(updated)
             }
         }
+        .alert(item: $pendingDelete) { deletion in
+            Alert(title: Text(deletion.title), message: Text(deletion.message),
+                  primaryButton: .destructive(Text("Delete")) { delete(deletion) },
+                  secondaryButton: .cancel())
+        }
+    }
+
+    private func delete(_ deletion: TaskDeletion) {
+        switch deletion {
+        case .task(let task): scheduler.deleteTask(task.id)
+        case .finishedRuns(let taskId): scheduler.clearFinishedRuns(taskId: taskId)
+        case .run(let taskId, let runId): scheduler.deleteRun(taskId: taskId, runId: runId)
+        }
+    }
+}
+
+/// What a confirmation is about to delete.
+private enum TaskDeletion: Identifiable {
+    case task(ScheduledTask)
+    case finishedRuns(UUID)
+    case run(UUID, UUID)
+
+    var id: UUID {
+        switch self {
+        case .task(let task): task.id
+        case .finishedRuns(let taskId): taskId
+        case .run(_, let runId): runId
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .task(let task): L10n.format("Delete “%@”?", task.title)
+        case .finishedRuns: L10n.text("Delete finished runs?")
+        case .run: L10n.text("Delete this run?")
+        }
+    }
+
+    var message: String {
+        switch self {
+        case .task: L10n.text("This also deletes the task's runs and the files kept with them. This can't be undone.")
+        case .finishedRuns: L10n.text("This also deletes the files kept with these runs. This can't be undone.")
+        case .run: L10n.text("This also deletes the files kept with this run. This can't be undone.")
+        }
     }
 }
 
@@ -239,6 +284,7 @@ private struct RunRow: View {
     @EnvironmentObject var scheduler: TaskScheduler
     let task: ScheduledTask
     let run: TaskRun
+    let onDelete: () -> Void
 
     @State private var expanded = false
     @State private var transcript: [ChatMessage] = []
@@ -269,9 +315,9 @@ private struct RunRow: View {
                         } label: { Label("Stop", systemImage: "stop.circle") }
                         .buttonStyle(.link)
                     }
-                    Button(role: .destructive) {
-                        scheduler.deleteRun(taskId: task.id, runId: run.id)
-                    } label: { Label("Delete", systemImage: "trash") }
+                    Button(role: .destructive, action: onDelete) {
+                        Label("Delete", systemImage: "trash")
+                    }
                     .buttonStyle(.link)
                     .disabled(isLive)
                     .help(isLive ? "Stop the run before deleting it" : "Delete this run and its artifacts")
@@ -301,9 +347,9 @@ private struct RunRow: View {
                     scheduler.cancelRun(taskId: task.id, runId: run.id)
                 } label: { Label("Stop run", systemImage: "stop.circle").font(.app(.body)) }
             }
-            Button(role: .destructive) {
-                scheduler.deleteRun(taskId: task.id, runId: run.id)
-            } label: { Label("Delete run", systemImage: "trash").font(.app(.body)) }
+            Button(role: .destructive, action: onDelete) {
+                Label("Delete run", systemImage: "trash").font(.app(.body))
+            }
             .disabled(isLive)
         }
         .onChange(of: expanded) { _, now in
