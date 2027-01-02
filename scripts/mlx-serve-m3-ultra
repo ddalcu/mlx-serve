@@ -8,18 +8,19 @@
 #   mlx-serve-m3-ultra watch [port] [extra args]   run the restart loop in the foreground
 #
 # Environment:
-#   MLX_REPO (default ~/mlx-serve-m3), MLX_BIN (default $MLX_REPO/zig-out-m3/bin/mlx-serve)
-#   MLX_MODEL (default .../DeepSeek-V4.1-Flash-1214-MLX-256GB-v3), MLX_MODEL_DIR
+#   MLX_REPO (default: repository root of this script), MLX_BIN (default $MLX_REPO/zig-out-m3/bin/mlx-serve)
+#   MLX_MODEL (default .../ddalcu/DeepSeek-V4.1-Flash-1214-MLX-Serve-Lossless), MLX_MODEL_DIR
 #   MLX_PORT (default 8080), MLX_PIDFILE (default ~/.mlx-serve-m3.pid),
 #   MLX_LOG (default ~/mlx-serve-m3.log), MLX_RESTART_DELAY (default 3)
 #   MLX_KV_QUANT (default 8), MLX_MAX_CONCURRENT (default 4),
 #   MLX_PREFIX_CACHE_ENTRIES (default 32), MLX_PREFIX_CACHE_DISK (default 1),
 #   MLX_EXTRA_ARGS (optional extra flags), MLX_WARMUP_FULL=1 (adds --warmup-full)
+#   MLX_SERVE_DSV41_CPU_SHARED (default 1; CPU/Accelerate shared-expert prefill overlap)
 #   MLX_SERVE_DSV41_ENGRAM_LRU_MB is left to the profile default (16 GiB) unless the caller sets it.
 
-REPO=${MLX_REPO:-$HOME/mlx-serve-m3}
+REPO=${MLX_REPO:-$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)}
 BIN=${MLX_BIN:-$REPO/zig-out-m3/bin/mlx-serve}
-MODEL=${MLX_MODEL:-$HOME/.mlx-serve/models/botdevhq/DeepSeek-V4.1-Flash-1214-MLX-256GB-v3}
+MODEL=${MLX_MODEL:-$HOME/.mlx-serve/models/ddalcu/DeepSeek-V4.1-Flash-1214-MLX-Serve-Lossless}
 MODEL_DIR=${MLX_MODEL_DIR:-$HOME/.mlx-serve/models}
 PIDFILE=${MLX_PIDFILE:-$HOME/.mlx-serve-m3.pid}
 LOG=${MLX_LOG:-$HOME/mlx-serve-m3.log}
@@ -31,6 +32,7 @@ EXTRA=${MLX_EXTRA_ARGS:-}
 run_child() {
 	cd "$REPO" || exit 1
 	export PATH=/opt/homebrew/bin:/opt/homebrew/sbin:$PATH
+	export MLX_SERVE_DSV41_CPU_SHARED=${MLX_SERVE_DSV41_CPU_SHARED:-1}
 	if [ ! -x "$BIN" ]; then
 		echo "[mlx-serve-m3-ultra] binary not found: $BIN (build with: cd $REPO && zig build -Doptimize=ReleaseFast -Dtarget-m3ultra --prefix zig-out-m3)" >&2
 		return 1

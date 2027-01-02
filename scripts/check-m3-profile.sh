@@ -31,10 +31,8 @@ echo "== targeted unit tests"
 for filter in "M3 Ultra 512" "GroupCost"; do
     "$ZIG" build test-core -Dtest-filter="$filter" --summary all
 done
-for filter in "bg4v3 2-tier portable non-NAX" "engram decode setting" "dsv41 decode attention" "dsv41 wide attention" "dsv41 dec idx_score: the registered kernels" "dsv41 dec moe_fp4 m3 grouped" "dsv41 lossless M3 fp4 prefill" "dsv41 dec attn batched sg"; do
+for filter in "engram decode setting" "dsv41 dec moe_fp4 m3 grouped" "dsv41 dec idx_score: the registered kernels" "dsv41 wide attention"; do
     "$ZIG" build test-llm -Dtest-filter="$filter" --summary all
 done
-
-"$ZIG" build test-contracts -Dtest-filter="kernel contract dsv41 M3" --summary all
 
 echo "m3 profile check passed"

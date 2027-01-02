@@ -140,7 +140,7 @@ def bench(cfg):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--base", default="http://127.0.0.1:8080/v1")
-    ap.add_argument("--model", default="botdevhq/DeepSeek-V4.1-Flash-1214-MLX-256GB-v3")
+    ap.add_argument("--model", default="ddalcu/DeepSeek-V4.1-Flash-1214-MLX-Serve-Lossless")
     ap.add_argument("--api-key", default=os.environ.get("MLX_API_KEY", ""))
     ap.add_argument("--label", default=platform.node())
     ap.add_argument("--runs", type=int, default=4)
