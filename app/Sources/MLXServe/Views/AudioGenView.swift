@@ -695,7 +695,7 @@ struct VoiceGenView: View {
     /// A folder the app can see has to be finished; the server's word counts only for one it can't.
     static func isAvailable(_ preset: AudioModelPreset, downloads: DownloadManager, server: ServerManager) -> Bool {
         guard downloads.existingModelDir(for: preset.repo) != nil else {
-            return downloads.bundleReady(preset.bundle) || server.hasLocalModel(preset.id)
+            return downloads.bundleReady(preset.bundle) || server.hasLocalModel(preset.repo)
         }
         return downloads.bundleReady(preset.bundle) && !downloads.hasPartialDownload(preset.repo)
     }

@@ -93,13 +93,18 @@ final class VoicePaneModelPickTests: XCTestCase {
         }
         let downloads = DownloadManager(modelsRoot: root)
         let server = ServerManager()
-        server.allModels = [ModelInfo(name: unfinished.id, quantBits: 8, layers: 0, hiddenSize: 0, vocabSize: 0,
+        server.allModels = [ModelInfo(name: unfinished.repo, quantBits: 8, layers: 0, hiddenSize: 0, vocabSize: 0,
                                       contextLength: 0, modelMaxTokens: 0, architecture: "qwen3_tts",
                                       capabilities: ["audio"], modality: "speech")]
         let picked = AudioGenSettings().resolvedModel(models: server.allModels, roots: [root]) {
             VoiceGenView.isAvailable($0, downloads: downloads, server: server)
         }
         XCTAssertEqual(picked, .kokoro82M)
+
+        // Stopped between files: no partial is left, and only the codec has weights.
+        try FileManager.default.removeItem(atPath: root + "/" + unfinished.repo + "/model.safetensors.partial")
+        XCTAssertFalse(VoiceGenView.isAvailable(unfinished, downloads: DownloadManager(modelsRoot: root),
+                                                server: server))
         XCTAssertTrue(VoiceGenView.isAvailable(unfinished, downloads: DownloadManager(modelsRoot: root + "/none"),
                                                server: server), "a pack only the server can see still counts")
     }
