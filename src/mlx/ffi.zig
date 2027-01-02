@@ -2265,10 +2265,14 @@ test "device info queries free the device handle they take" {
     const MStats = extern struct { bytes_total: usize, chunks_used: usize, bytes_used: usize, chunks_free: usize, bytes_free: usize };
     const mstats = @extern(*const fn () callconv(.c) MStats, .{ .name = "mstats" });
     _ = maxRecommendedWorkingSet();
-    const before = mstats().bytes_used;
-    for (0..4096) |_| _ = maxRecommendedWorkingSet();
-    // Every admission bill reads it; a 16-byte handle per call is 64 KB here.
-    try std.testing.expect(mstats().bytes_used -| before < 16 << 10);
+    // `mstats` counts the whole process: what else is allocated meanwhile can fail a round, a leak fails all.
+    for (0..8) |_| {
+        const before = mstats().chunks_used;
+        for (0..4096) |_| _ = maxRecommendedWorkingSet();
+        // Every admission bill reads it. Blocks, not bytes: one large buffer freed meanwhile cannot hide 4,096 handles.
+        if (mstats().chunks_used -| before < 1024) return;
+    }
+    return error.DeviceHandleLeaked;
 }
 
 test "virtualGpu: an architecture that names no Apple GPU family is a virtual GPU" {
