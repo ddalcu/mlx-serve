@@ -19,14 +19,25 @@ final class AudioGenService: ObservableObject {
         case failed(String)
     }
 
-    @Published private(set) var phase: Phase = .idle
+    @Published private(set) var phase: Phase = .idle {
+        didSet {
+            switch phase {
+            case .running: longJob.running()
+            case .completed(let path): longJob.ended(.speech, file: path)
+            case .failed(let message): longJob.ended(.speech, failure: message)
+            case .idle: longJob.reset()
+            }
+        }
+    }
+    private var longJob = LongJob()
     @Published private(set) var recent: [String] = []
     @Published private(set) var log: [String] = []
 
     private var task: Task<Void, Never>?
     private let api = APIClient()
 
-    init() {
+    init(opens: NotificationRoute? = nil) {
+        longJob.opens = opens
         loadRecent()
     }
 
@@ -50,6 +61,7 @@ final class AudioGenService: ObservableObject {
         }
 
         task?.cancel()
+        longJob.prompt = request.text
         phase = .running(step: 0, total: 3, message: L10n.text("Loading model…"))
         log = []
 
@@ -80,7 +92,7 @@ final class AudioGenService: ObservableObject {
                     try Task.checkCancellation()
                 }
                 let (port, modelId, unloadId) = try await server.prepareGenModel(
-                    lanModelId: request.lanModelId, repo: request.model.repo)
+                    lanModelId: request.lanModelId, repo: request.model.repo, announce: false)
                 loadedId = unloadId
                 if Task.isCancelled { await releaseIfNeeded(); phase = .idle; return }
                 // SSE: audio length is model-determined, so `progress` events carry

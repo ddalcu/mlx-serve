@@ -16,7 +16,17 @@ final class SoundGenService: ObservableObject {
         case failed(String)
     }
 
-    @Published private(set) var phase: Phase = .idle
+    @Published private(set) var phase: Phase = .idle {
+        didSet {
+            switch phase {
+            case .running: longJob.running()
+            case .completed(let path): longJob.ended(.sound, file: path)
+            case .failed(let message): longJob.ended(.sound, failure: message)
+            case .idle: longJob.reset()
+            }
+        }
+    }
+    private var longJob = LongJob()
     @Published private(set) var recent: [String] = []
 
     private var task: Task<Void, Never>?
@@ -69,10 +79,11 @@ final class SoundGenService: ObservableObject {
             return
         }
         task?.cancel()
+        longJob.prompt = request.prompt
         phase = .running(step: 0, total: 0, message: L10n.text("Loading model…"))
         task = Task {
             do {
-                let path = try await render(request, server: server) { [weak self] p in
+                let path = try await render(request, server: server, announce: false) { [weak self] p in
                     self?.phase = .running(step: p.step, total: p.total, message: L10n.format("%@…", L10n.text(p.message)))
                 }
                 phase = .completed(path: path)
@@ -109,11 +120,11 @@ final class SoundGenService: ObservableObject {
     private struct Step { let step: Int; let total: Int; let message: String }
 
     /// Load → stream → write → unload. Returns the WAV path.
-    private func render(_ request: SoundGenRequest, server: ServerManager,
+    private func render(_ request: SoundGenRequest, server: ServerManager, announce: Bool = true,
                         report: (Step) -> Void) async throws -> String {
         report(Step(step: 0, total: 0, message: "Loading model"))
         let (port, modelId, unloadId) = try await server.prepareGenModel(
-            lanModelId: request.lanModelId, repo: request.model.repo)
+            lanModelId: request.lanModelId, repo: request.model.repo, announce: announce)
         let keep = request.keepResident
         func release() async {
             if !keep, let id = unloadId { try? await server.unloadModel(id: id) }

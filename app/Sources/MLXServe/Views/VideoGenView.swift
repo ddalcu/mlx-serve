@@ -94,7 +94,7 @@ struct VideoGenView: View {
     @State private var audioPlayer: AVAudioPlayer? = nil
     /// Local TTS runner — chains Qwen3-TTS (load → speak → unload) on the same
     /// server, then attaches the WAV as the a2vid clip.
-    @StateObject private var tts = AudioGenService()
+    @StateObject private var tts = AudioGenService(opens: .video)
     @State private var showRAMWarning: Bool = false
     @State private var ramWarningMessage: String = ""
     @State private var pendingRequest: VideoGenRequest? = nil

@@ -733,6 +733,116 @@ final class DownloadManagerTransferTests: XCTestCase {
         XCTAssertFalse(Self.exists(dir, sibling))
     }
 
+    private final class AnnouncingManager: DownloadManager {
+        var announced: [(repo: String, name: String, failure: String?)] = []
+        override func announceDownload(_ repo: String, _ name: String, since start: Date, failure: String?) {
+            announced.append((repo, name, failure))
+        }
+        override func showAlert(_ alert: NSAlert) {}
+    }
+
+    private func settle(_ start: (@escaping @MainActor () -> Void) -> Void) async {
+        let finished = expectation(description: "download settled")
+        start { finished.fulfill() }
+        await fulfillment(of: [finished], timeout: 30)
+    }
+
+    func testTheDownloadsAPersonStartsSayTheyArrived() async {
+        let file = "m-Q4_K_M.gguf"
+        HuggingFaceStubProtocol.serve(repos: [repoId: Self.fixtureFiles(),
+                                              "acme/quants": [(file, Self.pseudoRandom(bytes: 1 << 16))]])
+        let manager = AnnouncingManager(modelsRoot: tempRoot)
+        await settle { manager.start(repoId: repoId, onFinish: $0) }
+        await settle {
+            manager.startGguf(repoId: "acme/quants", quant: GgufQuant(filename: file, label: "Q4_K_M"), onFinish: $0)
+        }
+        XCTAssertEqual(manager.announced.map(\.repo), [repoId, "acme/quants"])
+        XCTAssertEqual(manager.announced.map(\.failure), [nil, nil])
+    }
+
+    func testAResumeAndItsRetrySayHowTheyEnded() async throws {
+        let model = try writeInterrupted(at: DownloadManager.newLayoutDir(rootDir: tempRoot, repoId: repoId))
+
+        let offline = AnnouncingManager(modelsRoot: tempRoot)
+        await settle { offline.resume(model, onFinish: $0) }
+        XCTAssertEqual(offline.announced.map(\.repo), [repoId], "a resume that cannot start")
+        XCTAssertNotNil(offline.announced.first?.failure)
+
+        HuggingFaceStubProtocol.serve(repo: repoId, files: Self.resumeFiles())
+        let full = AnnouncingManager(modelsRoot: tempRoot, availableDiskSpace: { _ in 0 })
+        await settle { full.resume(model, onFinish: $0) }
+        await settle { full.retry(repoId: repoId, onFinish: $0) }
+        XCTAssertEqual(full.announced.map(\.repo), [repoId, repoId], "the retry says how it ended too")
+        XCTAssertFalse(full.announced.contains { $0.failure == nil })
+
+        let roomy = AnnouncingManager(modelsRoot: tempRoot)
+        await settle { roomy.resume(model, onFinish: $0) }
+        XCTAssertEqual(roomy.announced.map(\.failure), [nil])
+    }
+
+    func testAnUpdateSaysHowItEnded() async throws {
+        let model = try writeInterrupted(at: DownloadManager.newLayoutDir(rootDir: tempRoot, repoId: repoId))
+        HuggingFaceStubProtocol.serve(repo: repoId, files: Self.resumeFiles())
+        let manager = AnnouncingManager(modelsRoot: tempRoot)
+        let check = await manager.checkForUpdate(model, drafterOff: false)
+        await settle { manager.applyUpdate(check, for: model, onFinish: $0) }
+        XCTAssertEqual(manager.announced.map(\.repo), [repoId])
+        XCTAssertEqual(manager.announced.map(\.failure), [nil])
+    }
+
+    func testABundleSaysHowItEndedOnceAndNothingForItsParts() async throws {
+        let installed = "acme/text-encoder"
+        _ = try writeModel(installed, Self.fixtureFiles())
+        HuggingFaceStubProtocol.serve(repo: repoId, files: Self.fixtureFiles())
+        let manager = AnnouncingManager(modelsRoot: tempRoot)
+        await settle { manager.startBundle(Self.bundle([repoId, installed]), onFinish: $0) }
+        manager.presentFailureAlert(repoId: installed, message: "an add-on failed")
+        manager.presentFailureAlert(repoId: repoId, message: "an add-on failed")
+        XCTAssertEqual(manager.announced.map(\.repo), [repoId])
+        XCTAssertEqual(manager.announced.map(\.failure), [nil])
+
+        let broken = AnnouncingManager(modelsRoot: tempRoot)
+        await settle { broken.startBundle(Self.bundle([repoId, "acme/missing-encoder"]), onFinish: $0) }
+        XCTAssertEqual(broken.announced.map(\.repo), [repoId], "one download, reported under one repo")
+        XCTAssertEqual(broken.announced.map(\.name), ["test"])
+        XCTAssertNotNil(broken.announced.first?.failure)
+    }
+
+    func testAnAddOnSaysNothing() async {
+        HuggingFaceStubProtocol.serve(repo: repoId, files: [("fsq.safetensors", Self.pseudoRandom(bytes: 1 << 16))])
+        let manager = AnnouncingManager(modelsRoot: tempRoot)
+        await settle { manager.startPackFile(repoId: repoId, fileName: "fsq.safetensors", onFinish: $0) }
+        let full = AnnouncingManager(modelsRoot: tempRoot, availableDiskSpace: { _ in 0 })
+        HuggingFaceStubProtocol.serve(repo: "acme/second-pack",
+                                      files: [("fsq.safetensors", Self.pseudoRandom(bytes: 1 << 16))])
+        await settle { full.startPackFile(repoId: "acme/second-pack", fileName: "fsq.safetensors", onFinish: $0) }
+        XCTAssertEqual(manager.announced.count + full.announced.count, 0)
+    }
+
+    func testTheFailureAlertDoesNotHoldUpOtherDownloads() async {
+        final class WaitingAlert: NSAlert {
+            var otherWorkRan = false
+            var closed: (() -> Void)?
+            override func runModal() -> NSApplication.ModalResponse {
+                Task { @MainActor in self.otherWorkRan = true }
+                let deadline = Date().addingTimeInterval(2)
+                while !otherWorkRan, Date() < deadline {
+                    _ = RunLoop.current.run(mode: .modalPanel, before: Date().addingTimeInterval(0.05))
+                }
+                closed?()
+                return .alertFirstButtonReturn
+            }
+        }
+        _ = NSApplication.shared
+        let alert = WaitingAlert()
+        let closed = expectation(description: "alert closed")
+        var ranWhileUp = false
+        alert.closed = { ranWhileUp = alert.otherWorkRan; closed.fulfill() }
+        DownloadManager(modelsRoot: tempRoot).showAlert(alert)
+        await fulfillment(of: [closed], timeout: 10)
+        XCTAssertTrue(ranWhileUp)
+    }
+
     /// Records failure alerts: a modal one would hang the run.
     private final class QuietManager: DownloadManager {
         var alerts: [String] = []

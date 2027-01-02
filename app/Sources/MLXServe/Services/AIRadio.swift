@@ -208,7 +208,7 @@ final class AIRadio: ObservableObject {
             next.seed = -1
             status = L10n.text("Composing…")
             progress = nil
-            service.generate(next, server: server, downloads: downloads)
+            service.generate(next, server: server, downloads: downloads, notifies: false)
             while service.isRunning, isOn {
                 if case .running(let step, let total, let message) = service.phase {
                     status = message

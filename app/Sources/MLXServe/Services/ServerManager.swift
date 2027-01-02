@@ -89,7 +89,7 @@ class ServerManager: ObservableObject {
     private var healthTimer: Timer?
     private var healthTask: Task<Void, Never>?
     private var pollSource: DispatchSourceTimer?
-    let api = APIClient()
+    let api: APIClient
     /// What this server serves, counted day by day for the dashboard: polled for as long as the process runs. The one
     /// reader of `/metrics.json`: the tray and the chat window's strip both show its rates.
     private(set) lazy var usage = UsageTracker { [weak self] in
@@ -317,7 +317,9 @@ class ServerManager: ObservableObject {
     /// The teardown belongs here rather than on a button or in the app
     /// delegate: this object spawned the process, and there is exactly one of
     /// it, so every quit route is covered by construction.
-    init(resolveModelDir: @escaping @MainActor (String) -> String? = ServerManager.resolveModelDir(repo:)) {
+    init(resolveModelDir: @escaping @MainActor (String) -> String? = ServerManager.resolveModelDir(repo:),
+         api: APIClient = APIClient()) {
+        self.api = api
         self.modelDirResolver = resolveModelDir
         quitObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.willTerminateNotification, object: nil, queue: nil
@@ -783,14 +785,12 @@ class ServerManager: ObservableObject {
     /// `setDefault` = a model SWITCH: the server re-points its default, so
     /// the refreshed list sorts the new model first (`modelInfo` follows) and
     /// aliased requests route to it — the parts a restart used to provide.
-    func loadModel(id: String, setDefault: Bool = false) async throws -> ModelInfo {
+    func loadModel(id: String, setDefault: Bool = false, announce: Bool = true) async throws -> ModelInfo {
         watchLoads(1)
         defer { watchLoads(-1) }
         let started = Date()
         let info = try await api.loadModel(port: port, id: id, setDefault: setDefault)
-        if LoadProgress.notifiesReady(after: Date().timeIntervalSince(started), appActive: NSApp?.isActive ?? true) {
-            TaskNotifier.shared.notifyModelReady(name: ModelDisplayName.pretty(info.name))
-        }
+        if announce { announceReady(ModelDisplayName.pretty(info.name), since: started) }
         // A switch moves what the process is serving without restarting it;
         // keep `currentModelPath` honest for the readers that gate on it
         // (TaskScheduler's pinned-model check, TestServer's status).
@@ -801,6 +801,13 @@ class ServerManager: ObservableObject {
         }
         await refreshModels()
         return info
+    }
+
+    /// Says a load someone may have walked away from has finished.
+    func announceReady(_ name: String, since started: Date) {
+        guard LoadProgress.notifiesReady(after: Date().timeIntervalSince(started), appActive: NSApp?.isActive ?? true)
+        else { return }
+        TaskNotifier.shared.notifyModelReady(name: name)
     }
 
     /// A load this app asks for reads progress from its first moment, not the next slow poll.
@@ -869,22 +876,22 @@ class ServerManager: ObservableObject {
     /// its own memory, so there is nothing to resolve, load, or unload here.
     /// A local preset repo resolves to its downloaded dir and hot-loads.
     /// Returns the id for the request body plus the id to unload afterward
-    /// (nil for LAN models).
-    func prepareGenModel(lanModelId: String?, repo: String) async throws -> (port: UInt16, modelId: String, unloadId: String?) {
+    /// (nil for LAN models). `announce: false` when the finished creation has its own notice.
+    func prepareGenModel(lanModelId: String?, repo: String, announce: Bool = true) async throws -> (port: UInt16, modelId: String, unloadId: String?) {
         if let lan = lanModelId {
             let port = try await ensureRunning(forGenModelDir: "")
             return (port, lan, nil)
         }
         if let dir = resolveModelDir(repo) {
             let port = try await ensureRunning(forGenModelDir: dir)
-            let info = try await loadModel(id: dir)  // registry id = dir basename
+            let info = try await loadModel(id: dir, announce: announce)  // registry id = dir basename
             return (port, info.name, info.name)
         }
         // A discovered local model (e.g. an external plugin's pack whose layout
         // differs from standard safetensors) loads directly by its registry id.
         if hasLocalModel(repo) {
             let port = try await ensureRunning(forGenModelDir: "")
-            let info = try await loadModel(id: repo)
+            let info = try await loadModel(id: repo, announce: announce)
             return (port, info.name, info.name)
         }
         throw GenServerError.modelMissing(repo)

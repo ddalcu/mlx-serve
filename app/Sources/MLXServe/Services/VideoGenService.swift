@@ -33,7 +33,17 @@ final class VideoGenService: ObservableObject {
         var gpuResidentBytes: Int64
     }
 
-    @Published private(set) var phase: Phase = .idle
+    @Published private(set) var phase: Phase = .idle {
+        didSet {
+            switch phase {
+            case .running: longJob.running()
+            case .completed(let path): longJob.ended(.video, file: path)
+            case .failed(let notice): longJob.ended(.video, failure: notice.displayMessage)
+            case .idle, .cancelled: longJob.reset()
+            }
+        }
+    }
+    private var longJob = LongJob()
     @Published private(set) var livePreview: NSImage? = nil
     /// When the current run started; read only while `phase` is `.running`.
     @Published private(set) var startedAt = Date()
@@ -127,6 +137,7 @@ final class VideoGenService: ObservableObject {
         let initialMessage = unloadFirst.isEmpty
             ? L10n.text("Loading model…")
             : L10n.text("Unloading other models…")
+        longJob.prompt = request.prompt
         phase = .running(step: 0, total: 3, message: initialMessage)
         log = []
 
@@ -190,7 +201,7 @@ final class VideoGenService: ObservableObject {
                     return
                 }
                 let (port, modelId, unloadId) = try await server.prepareGenModel(
-                    lanModelId: request.lanModelId, repo: request.model.repo)
+                    lanModelId: request.lanModelId, repo: request.model.repo, announce: false)
                 loadedId = unloadId
                 // Cancelled right after load: deliberately leave the model
                 // resident (an unload from a cancelled task can't run anyway,
@@ -380,6 +391,7 @@ final class VideoGenService: ObservableObject {
         let initialMessage = unloadFirst.isEmpty
             ? L10n.text("Loading model…")
             : L10n.text("Unloading other models…")
+        longJob.prompt = shots.first?.prompt ?? ""
         phase = .running(step: 0, total: 3, message: initialMessage)
         log = []
 
@@ -421,7 +433,7 @@ final class VideoGenService: ObservableObject {
                 }
                 shotIndex = 0
                 let (port, modelId, unloadId) = try await server.prepareGenModel(
-                    lanModelId: base.lanModelId, repo: base.model.repo)
+                    lanModelId: base.lanModelId, repo: base.model.repo, announce: false)
                 loadedId = unloadId
                 var shotURLs: [URL] = []
                 var settings: [String] = []

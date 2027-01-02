@@ -15,7 +15,19 @@ final class MusicGenService: ObservableObject {
         case failed(String)
     }
 
-    @Published private(set) var phase: Phase = .idle
+    @Published private(set) var phase: Phase = .idle {
+        didSet {
+            switch phase {
+            case .running: if notifies { longJob.running() }
+            case .completed(let path): longJob.ended(.song, file: path)
+            case .failed(let message): longJob.ended(.song, failure: message)
+            case .idle: longJob.reset()
+            }
+        }
+    }
+    private var longJob = LongJob()
+    /// False for AI Radio, whose tracks arrive by themselves.
+    private var notifies = true
     @Published private(set) var recent: [String] = []
     @Published private(set) var log: [String] = []
     /// The ABC score the last YuE2 song was rendered from, for the pane's
@@ -253,7 +265,9 @@ final class MusicGenService: ObservableObject {
     /// Generate through the ONE main server: ensure running (headless if
     /// needed), load the music model on demand, stream
     /// `/v1/audio/music-generations`, then unload unless "Keep loaded" is set.
-    func generate(_ request: MusicGenRequest, server: ServerManager, downloads: DownloadManager? = nil) {
+    func generate(_ request: MusicGenRequest, server: ServerManager, downloads: DownloadManager? = nil,
+                  notifies: Bool = true) {
+        self.notifies = notifies
         guard !request.prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             phase = .failed("Prompt is empty.")
             return
@@ -291,6 +305,7 @@ final class MusicGenService: ObservableObject {
         }
 
         task?.cancel()
+        longJob.prompt = request.prompt
         phase = .running(step: 0, total: 3, message: L10n.text("Loading model…"))
         log = []
         lastScore = nil
@@ -307,7 +322,7 @@ final class MusicGenService: ObservableObject {
             }
             do {
                 let (port, modelId, unloadId) = try await server.prepareGenModel(
-                    lanModelId: request.lanModelId, repo: request.model.repo)
+                    lanModelId: request.lanModelId, repo: request.model.repo, announce: false)
                 loadedId = unloadId
                 if Task.isCancelled { await releaseIfNeeded(); phase = .idle; return }
                 // SSE stages: encode (conditioning) → diffuse (8 turbo steps)

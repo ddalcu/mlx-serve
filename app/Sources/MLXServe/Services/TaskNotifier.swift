@@ -19,6 +19,10 @@ final class TaskNotifier: NSObject, UNUserNotificationCenterDelegate {
     private static let approvalCategory = "TASK_NEEDS_APPROVAL"
     private static let completedCategory = "TASK_COMPLETED"
     private static let failedCategory = "TASK_FAILED"
+    private static let jobCategory = "JOB"
+    private static let resultCategory = "JOB_RESULT"
+    private static let silenceAction = "DONT_SHOW_AGAIN"
+    private static let revealAction = "SHOW_IN_FINDER"
     private static let approveAction = "APPROVE"
     private static let denyAction = "DENY"
 
@@ -29,6 +33,9 @@ final class TaskNotifier: NSObject, UNUserNotificationCenterDelegate {
         guard available else { return }
         let center = UNUserNotificationCenter.current()
         center.delegate = self
+        // No .foreground: turning these off must not bring the app forward.
+        let silence = UNNotificationAction(identifier: Self.silenceAction,
+                                           title: L10n.text("Don't show these again"), options: [])
         center.setNotificationCategories([
             UNNotificationCategory(identifier: Self.approvalCategory, actions: [
                 UNNotificationAction(identifier: Self.approveAction,
@@ -42,6 +49,13 @@ final class TaskNotifier: NSObject, UNUserNotificationCenterDelegate {
                                    intentIdentifiers: [], options: []),
             UNNotificationCategory(identifier: Self.failedCategory, actions: [],
                                    intentIdentifiers: [], options: []),
+            UNNotificationCategory(identifier: Self.jobCategory, actions: [silence],
+                                   intentIdentifiers: [], options: []),
+            UNNotificationCategory(identifier: Self.resultCategory, actions: [
+                UNNotificationAction(identifier: Self.revealAction,
+                                     title: L10n.text("Show in Finder"), options: [.foreground]),
+                silence,
+            ], intentIdentifiers: [], options: []),
         ])
         center.requestAuthorization(options: [.alert, .sound]) { _, _ in }
     }
@@ -82,6 +96,28 @@ final class TaskNotifier: NSObject, UNUserNotificationCenterDelegate {
         postPlain(title: L10n.text("mlx-serve exited unexpectedly"), body: L10n.format("Restarting it: %@", reason))
     }
 
+    /// A generation or download ended (`JobNotification`).
+    func post(_ job: JobNotification) {
+        guard available, ServerOptions.load()[keyPath: job.route.setting] else { return }
+        Task {
+            let content = UNMutableNotificationContent()
+            content.title = job.title
+            content.body = job.body
+            content.sound = .default
+            content.userInfo = ["route": job.route.rawValue]
+            content.categoryIdentifier = Self.jobCategory
+            if let file = job.file {
+                content.userInfo["file"] = file
+                content.categoryIdentifier = Self.resultCategory
+                if let thumbnail = await JobNotification.attachment(for: URL(fileURLWithPath: file)) {
+                    content.attachments = [thumbnail]
+                }
+            }
+            try? await UNUserNotificationCenter.current().add(
+                UNNotificationRequest(identifier: job.identifier, content: content, trigger: nil))
+        }
+    }
+
     private func postPlain(title: String, body: String) {
         guard available else { return }
         let content = UNMutableNotificationContent()
@@ -120,6 +156,18 @@ final class TaskNotifier: NSObject, UNUserNotificationCenterDelegate {
         let action = response.actionIdentifier
         Task { @MainActor in
             guard let appState = self.appState else { completionHandler(); return }
+            if let route = (info["route"] as? String).flatMap(NotificationRoute.init) {
+                if action == Self.silenceAction {
+                    appState.serverOptions[keyPath: route.setting] = false
+                } else if action == Self.revealAction, let file = info["file"] as? String {
+                    NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: file)])
+                } else {
+                    route.open(in: appState)
+                    NSApplication.shared.activate(ignoringOtherApps: true)
+                }
+                completionHandler()
+                return
+            }
             switch action {
             case Self.approveAction:
                 if let runId { appState.taskScheduler.resume(runId: runId, approved: true) }

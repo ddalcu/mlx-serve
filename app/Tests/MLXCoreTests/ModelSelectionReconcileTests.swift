@@ -53,7 +53,7 @@ private final class SelectionServer: ServerManager {
         starts.append(modelPath)
     }
 
-    override func loadModel(id: String, setDefault: Bool = false) async throws -> ModelInfo {
+    override func loadModel(id: String, setDefault: Bool = false, announce: Bool = true) async throws -> ModelInfo {
         loads.append(id)
         duringLoad?()
         throw URLError(.cannotLoadFromNetwork)

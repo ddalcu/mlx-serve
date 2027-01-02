@@ -18,7 +18,17 @@ final class ImageGenService: ObservableObject {
         case failed(MediaErrorNotice)
     }
 
-    @Published private(set) var phase: Phase = .idle
+    @Published private(set) var phase: Phase = .idle {
+        didSet {
+            switch phase {
+            case .running: longJob.running()
+            case .completed(let path): longJob.ended(.image, file: path)
+            case .failed(let notice): longJob.ended(.image, failure: notice.displayMessage)
+            case .idle: longJob.reset()
+            }
+        }
+    }
+    private var longJob = LongJob()
     @Published private(set) var livePreview: NSImage? = nil
     @Published private(set) var recent: [String] = []  // recent output paths, newest first
     @Published private(set) var log: [String] = []
@@ -75,6 +85,7 @@ final class ImageGenService: ObservableObject {
         }
 
         lastRequest = request
+        longJob.prompt = request.prompt
         let initialMessage = unloadFirst.isEmpty
             ? L10n.text("Loading model…")
             : L10n.text("Unloading other models…")
@@ -110,7 +121,7 @@ final class ImageGenService: ObservableObject {
                     }
                 }
                 let (port, modelId, unloadId) = try await server.prepareGenModel(
-                    lanModelId: request.lanModelId, repo: request.model.repo)
+                    lanModelId: request.lanModelId, repo: request.model.repo, announce: false)
                 loadedId = unloadId
                 if Task.isCancelled { await releaseIfNeeded(); setPhase(.idle, for: gen); return }
                 // SSE: per-step `progress` events drive a determinate bar, then a
