@@ -33,6 +33,14 @@ fn toolParametersFor(tools: std.json.Value, name: []const u8) ?std.json.ObjectMa
     return null;
 }
 
+pub fn declaresString(tools: std.json.Value, name: []const u8, key: []const u8) bool {
+    const props = toolPropertiesFor(tools, name) orelse return false;
+    const prop = props.get(key) orelse return false;
+    if (prop != .object) return false;
+    const ty = prop.object.get("type") orelse return false;
+    return ty == .string and std.mem.eql(u8, ty.string, "string");
+}
+
 pub fn toolPropertiesFor(tools: std.json.Value, name: []const u8) ?std.json.ObjectMap {
     const params = toolParametersFor(tools, name) orelse return null;
     const props = params.get("properties") orelse return null;
