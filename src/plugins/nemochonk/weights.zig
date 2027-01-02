@@ -10,6 +10,7 @@ const params = @import("../../sdk/quant/params.zig");
 const qmatmulProjected = @import("../../sdk/blocks/linear/qmatmul.zig").qmatmulProjected;
 const takeContig = @import("../../mlx/array.zig").takeContig;
 const transposeBf16Weight = @import("../../mlx/array.zig").transposeBf16Weight;
+const Resident = @import("../../sdk/weights/resident.zig").Resident;
 const log = @import("../../sdk/util/log.zig");
 const isMtpWeightKey = @import("../../sdk/weights/load.zig").isMtpWeightKey;
 const config = @import("config.zig");
@@ -734,8 +735,9 @@ pub const Reader = struct {
                 try mlx.check(mlx.mlx_vector_array_append_value(s_vec, se));
                 if (packed_mxfp4 or self.rank.active()) {
                     // The vectors own these inputs through eval. Keeping the source handles pins a second bank per layer.
-                    _ = self.src.releaseTensor(.{ .ctx = we.ctx });
-                    _ = self.src.releaseTensor(.{ .ctx = se.ctx });
+                    inline for (.{ "weight", "weight_scale" }) |leaf| {
+                        _ = Resident.releaseNamed(self.src, try std.fmt.bufPrint(&kb, "{s}.{d}.{s}." ++ leaf, .{ ep, e, proj }));
+                    }
                 }
             } else if (has_mlx_scales) {
                 const se = self.raw(try std.fmt.bufPrint(&kb, "{s}.{d}.{s}.scales", .{ ep, e, proj }));
