@@ -156,7 +156,7 @@ struct SoundGenView: View {
                                     width: 52,
                                     help: "Sampler steps, \(model.stepsRange.lowerBound)–\(model.stepsRange.upperBound). The model is distilled for \(model.defaultSteps).")
                     }
-                    SeedField(label: "Seed", placeholder: "Random", range: -1...Int(UInt32.max), value: $seed)
+                    SeedField(label: "Seed", placeholder: "random", range: SeedText.range, value: $seed)
                 }
                 Text("Same seed + prompt + length reproduces the sound.")
                     .font(.app(.caption2)).foregroundStyle(.secondary)

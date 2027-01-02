@@ -2875,7 +2875,6 @@
 "The new track will be exactly as long as this clip." = "新曲目的时长将与该片段完全一致。";
 "10 seconds to 10 minutes. The new track will be the same length." = "10 秒至 10 分钟。新曲目将保持相同长度。";
 "Limit" = "上限";
-"Random" = "随机";
 "Candidates per step, 1–1000. Default 50." = "每步候选数，1–1000。默认 50。";
 "Best for editable songs (score + vocals)" = "最适合可编辑歌曲（乐谱 + 人声）";
 "Best for multilingual songs from tags (Apache-2.0)" = "最适合按标签生成多语言歌曲（Apache-2.0）";
@@ -3133,3 +3132,6 @@
 "DeepSeek's newest frontier model, packed to 2.7 bits per weight for the Sushi engine so its weights stay in memory on a Mac with 256 GB, for top-tier reasoning, coding and agent work. A 400 GB download, about half of it a lookup table read from disk as it runs. Text only: no image input on this engine yet." = "DeepSeek 最新的前沿模型，压缩到 2.7 比特供 Sushi 引擎运行，权重可常驻 256 GB 的 Mac，适合顶级推理、编程和智能体任务。下载 400 GB，约一半是运行时从磁盘读取的查找表。仅支持文本：此引擎暂不支持图像输入。";
 "The full weights, for 512 GB" = "完整权重，适合 512 GB";
 "DeepSeek's newest frontier model exactly as released, with nothing squeezed: the best answers this app can give. About 290 GB stays in memory and the download is 512 GB, so it wants a Mac with 512 GB of memory and a fast internal SSD." = "DeepSeek 最新的前沿模型，按发布原样提供，未做任何压缩：这是本应用能给出的最佳回答。约 290 GB 常驻内存，下载 512 GB，需要 512 GB 内存和高速内置 SSD 的 Mac。";
+
+"Same seed + same settings reproduces the clip. Paste one to rerun someone else's; leave it empty for a new one each time." = "相同种子 + 相同设置可复现该片段。粘贴别人的种子即可重跑；留空则每次生成新片段。";
+"Same seed + same settings reproduces the mesh. Paste one to rerun someone else's; leave it empty for a new one each time." = "相同种子 + 相同设置可复现该模型。粘贴别人的种子即可重跑；留空则每次生成新模型。";

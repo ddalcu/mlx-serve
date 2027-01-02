@@ -9,6 +9,18 @@ import SwiftUI
 /// three cannot drift.
 enum SeedText {
 
+    /// The ONE seed range the media panes offer: `-1` is the random sentinel
+    /// (`format` hides it, `emptyValue` restores it) and the top is the 32-bit
+    /// range seeds are shared in.
+    static let range = -1...Int(UInt32.max)
+
+    /// The concrete seed a request carries: the value itself, or a fresh draw
+    /// for the random sentinel. The media backends read only digits, so a
+    /// negative seed would silently run their own default instead.
+    static func resolved(_ seed: Int) -> Int {
+        seed >= 0 ? seed : randomSeed(in: range)
+    }
+
     /// Read a seed out of arbitrary pasted text, or nil when there is nothing
     /// readable in it.
     ///
