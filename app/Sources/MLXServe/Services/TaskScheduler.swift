@@ -1,6 +1,8 @@
 import Foundation
 import Combine
 
+enum TaskAttention: Equatable { case waiting, failed }
+
 /// Runs agentic tasks unattended, reusing the same `ChatTurnEngine` agent loop as
 /// interactive chat but with no chat window. v1 (Phase 1) supports on-demand runs
 /// ("Run now") with `yolo`/`fullAuto` autonomy auto-approved; recurrence and the
@@ -238,6 +240,18 @@ final class TaskScheduler: ObservableObject {
         guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
               let msgs = try? decoder.decode([ChatMessage].self, from: data) else { return [] }
         return msgs
+    }
+
+    /// Whether a task needs the user, from its history (newest first): a paused run
+    /// however old, else a failure of the latest run only.
+    nonisolated static func attention(for runs: [TaskRun]) -> TaskAttention? {
+        if runs.contains(where: { $0.status == .needsApproval }) { return .waiting }
+        return runs.first?.status == .failed ? .failed : nil
+    }
+
+    /// Tasks holding a paused run. Reads the loaded history only, so a view body can call it.
+    var waitingTaskCount: Int {
+        tasks.filter { Self.attention(for: runsByTask[$0.id] ?? []) == .waiting }.count
     }
 
     // MARK: - Run management (stop / delete)

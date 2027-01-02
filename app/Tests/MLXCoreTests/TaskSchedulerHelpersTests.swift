@@ -63,6 +63,15 @@ final class TaskSchedulerHelpersTests: XCTestCase {
         XCTAssertNil(TaskScheduler.fullLastAssistantText([ChatMessage(role: .user, content: "hi")]))
     }
 
+    // MARK: - Needs-you marker
+
+    func testAttentionKeepsAnOldPauseAndJudgesFailureByTheLatestRun() {
+        func run(_ status: RunStatus) -> TaskRun { TaskRun(taskId: UUID(), status: status) }
+        XCTAssertEqual(TaskScheduler.attention(for: [run(.completed), run(.needsApproval)]), .waiting)
+        XCTAssertEqual(TaskScheduler.attention(for: [run(.failed), run(.completed)]), .failed)
+        XCTAssertNil(TaskScheduler.attention(for: [run(.completed), run(.failed)]))
+    }
+
     // MARK: - Stale-run reconciliation (startup heal)
 
     func testReconcileStaleRunsFailsOrphanedRunningRuns() {

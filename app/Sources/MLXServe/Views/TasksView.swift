@@ -61,7 +61,8 @@ struct TaskListPane: View {
                         .listRowSeparator(.hidden)
                 }
                 ForEach(scheduler.tasks) { task in
-                    TaskRow(task: task, isRunning: scheduler.activeRun?.taskId == task.id)
+                    TaskRow(task: task, isRunning: scheduler.activeRun?.taskId == task.id,
+                            attention: TaskScheduler.attention(for: scheduler.runsByTask[task.id] ?? []))
                         .tag(task.id)
                 }
             }
@@ -89,6 +90,7 @@ struct TaskDetailPane: View {
 private struct TaskRow: View {
     let task: ScheduledTask
     let isRunning: Bool
+    let attention: TaskAttention?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
@@ -112,6 +114,12 @@ private struct TaskRow: View {
             }
             .foregroundStyle(.secondary)
             .lineLimit(1)
+            if let attention {
+                let status: RunStatus = attention == .waiting ? .needsApproval : .failed
+                Label(L10n.text(status.label), systemImage: status.iconName)
+                    .font(.app(.caption))
+                    .foregroundStyle(status.tint)
+            }
         }
         .padding(.vertical, 2)
     }
