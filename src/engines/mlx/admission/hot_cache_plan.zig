@@ -40,6 +40,16 @@ const GLM5_HOT_CACHE_BYTES = @import("glm5_bill.zig").GLM5_HOT_CACHE_BYTES;
 
 const PREFIX_CACHE_MEM_DEFAULT = http_server.PREFIX_CACHE_MEM_DEFAULT;
 
+/// M3 Ultra 512 GiB profile: a larger hot prefix cache budget than the generic 2 GiB default.
+pub const M3_ULTRA_512_PREFIX_CACHE_MEM: u64 = 16 << 30;
+
+/// The hot prefix cache ask after the machine profile: 16 GiB on the M3 Ultra 512 GiB profile when nobody named a
+/// budget, otherwise the requested bytes unchanged (an explicit `--prefix-cache-mem` always stands).
+pub fn profilePrefixCacheMem(m3_ultra_512: bool, requested: u64, explicit: bool) u64 {
+    if (!m3_ultra_512 or explicit or requested != PREFIX_CACHE_MEM_DEFAULT) return requested;
+    return M3_ULTRA_512_PREFIX_CACHE_MEM;
+}
+
 /// The hot-cache ask when nobody named one: one session at the working context, never under
 /// 2 GB. Below one session the cache keeps only a prefix of the longest conversations, the
 /// ones whose reuse saves the most prefill. Any other ask (an operator's, an embedder's) stands.
@@ -915,6 +925,15 @@ test "ungatedHotCacheAsk: an unstreamed GLM or Ling keeps one session" {
     table.bill = &StreamedProbe.priced;
     ling.plugin = &binding;
     try t.expectEqual(oneSessionEntryBytes(&ling, 16, 32_768, 1024), ungatedHotCacheAsk(&ling, PREFIX_CACHE_MEM_DEFAULT, false, 16, 32_768, 1024));
+}
+
+test "hot-cache profile: M3 Ultra 512 GiB raises the unset default to 16 GiB, an explicit ask stands" {
+    const t = std.testing;
+    try t.expectEqual(M3_ULTRA_512_PREFIX_CACHE_MEM, profilePrefixCacheMem(true, PREFIX_CACHE_MEM_DEFAULT, false));
+    try t.expectEqual(PREFIX_CACHE_MEM_DEFAULT, profilePrefixCacheMem(false, PREFIX_CACHE_MEM_DEFAULT, false));
+    try t.expectEqual(@as(u64, 4 << 30), profilePrefixCacheMem(true, 4 << 30, true));
+    try t.expectEqual(@as(u64, 2 << 30), profilePrefixCacheMem(true, 2 << 30, true));
+    try t.expectEqual(@as(u64, 0), profilePrefixCacheMem(true, 0, true));
 }
 
 test "a streamed GLM's load-time hot-cache budget fits the bill's hot-cache term; an unstreamed one keeps one session" {

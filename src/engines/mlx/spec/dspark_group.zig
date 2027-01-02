@@ -235,7 +235,11 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
         p[k] = probs[k][0..avail];
     }
     const cost = &xfm.dspark_group_cost;
-    const costs = cost.costs(n);
+    if (@import("../../../sdk/ane/offload.zig").isM3Ultra()) cost.seedFromPlain(xfm.dspark_plain.ms);
+    var costs = cost.costs(n);
+    if (n_stage > 0) for (n..costs.len) |rr| {
+        costs[rr] += draft_ms;
+    };
     var rows_k: [MAX_SLOTS]u32 = undefined;
     _ = dflash_policy.chooseGroupRows(p[0..n], &costs, rows_k[0..n]);
     var chunks: [MAX_SLOTS][]const u32 = undefined;

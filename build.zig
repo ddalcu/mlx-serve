@@ -38,6 +38,9 @@ pub fn build(b: *std.Build) void {
         } else .{},
     });
     const optimize = b.standardOptimizeOption(.{});
+    // M3 Ultra 512 GiB single-model profile: trim llama.cpp, ANE sources and non-DeepSeek plugin units from the
+    // server binary (generic builds keep every path). Tests keep the full plugin registry; use without the flag.
+    const m3_ultra = b.option(bool, "target-m3ultra", "Build the M3 Ultra 512 GiB profile binary (llama.cpp/ANE/non-DeepSeek plugins excluded)") orelse false;
 
     // `-Dunits` (the macOS default): the host, the MLX engine and every plugin group compile as their own objects, in
     // parallel, none of them needing the whole tree's compiler memory. `-Dunits=false` builds one unit.
@@ -45,7 +48,7 @@ pub fn build(b: *std.Build) void {
     const units = units_opt orelse (builtin.os.tag == .macos);
     // A plugin registers by its folder: the scan writes src/plugins/registry.zig, every graph compiles it.
     const linux_or_windows = target.result.os.tag == .linux or target.result.os.tag == .windows;
-    const plugin_names = plugins.generate(b, if (linux_or_windows) units_opt orelse false else units);
+    const plugin_names = plugins.generate(b, if (linux_or_windows) units_opt orelse false else units, m3_ultra);
 
     // `lint`, `lint-test`, `unit-closure`, `routes-json`.
     lint.add(b);
@@ -61,9 +64,10 @@ pub fn build(b: *std.Build) void {
     if (linux_or_windows) return linux.add(b, target, optimize, units_opt orelse false, plugin_names);
     if (builtin.os.tag != .macos) return;
 
-    const graph: macos.Graph = .init(b, target, optimize, host, units);
+    const graph: macos.Graph = .init(b, target, optimize, host, units, m3_ultra);
     // `install`, `units`, `units-check`, `run`.
-    macos.addServer(&graph, plugin_names);
+    const server_plugins = if (m3_ultra) plugins.m3ProfileNames(b.allocator, plugin_names) else plugin_names;
+    macos.addServer(&graph, server_plugins);
     // `test-build`, `test`.
     const tests = macos.addUnitTests(&graph, plugin_names);
     // `kit`, and the kit's example plugins built from it as dylibs the unit tests load; its closure's tests join `test`.

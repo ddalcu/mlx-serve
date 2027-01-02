@@ -72,6 +72,7 @@ fn preloadTextCpuState(allocator: std.mem.Allocator, io: std.Io, model_dir: []co
     errdefer allocator.destroy(config);
     // An engine plugin's model is never a built-in plugin's to refuse.
     config.* = if (@import("../plugins/loader.zig").engineServes(model_dir)) try model_mod.parseConfigLegacy(io, allocator, model_dir) else try model_mod.parseConfig(io, allocator, model_dir);
+    config.applyMachineProfile(@import("../../sdk/ane/offload.zig").isM3Ultra512());
 
     const tok = try allocator.create(Tokenizer);
     errdefer allocator.destroy(tok);

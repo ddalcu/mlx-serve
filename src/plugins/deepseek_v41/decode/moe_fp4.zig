@@ -14,7 +14,10 @@ const A = mlx.mlx_array;
 
 pub const UP_SOURCE = kernelSource("plugins/deepseek_v41/kernels/dec_moe_fp4_up.metal");
 pub const DOWN_SOURCE = kernelSource("plugins/deepseek_v41/kernels/dec_moe_fp4_down.metal");
+pub const UP_SOURCE_M3 = kernelSource("plugins/deepseek_v41/kernels/dec_moe_fp4_up_m3.metal");
+pub const DOWN_SOURCE_M3 = kernelSource("plugins/deepseek_v41/kernels/dec_moe_fp4_down_m3.metal");
 pub const HEADER = moe_up.HEADER ++ kernelSource("plugins/deepseek_v41/kernels/dec_moe_fp4_header.metal");
+pub const HEADER_M3 = HEADER ++ kernelSource("plugins/deepseek_v41/kernels/dec_moe_fp4_m3_header.metal");
 /// Rows the two launches take: a tensor rank's whole decode batch (`region_rows`, `moeFused`, its group's cap); one Mac
 /// stops at a verify block (`decode.max_rows`, `ffnDecode`), where its chain runs compiled.
 pub const max_rows = dsv41.region_rows;
@@ -30,19 +33,36 @@ pub const Kernels = struct {
     up: mlx.mlx_fast_metal_kernel,
     down: mlx.mlx_fast_metal_kernel,
     lim: A,
+    /// M3 Ultra (non-NAX) grouped kernels: every expert a verify block picks is read once.
+    up_m3: ?mlx.mlx_fast_metal_kernel = null,
+    down_m3: ?mlx.mlx_fast_metal_kernel = null,
 
     pub fn deinit(self: Kernels) void {
         _ = mlx.mlx_fast_metal_kernel_free(self.up);
         _ = mlx.mlx_fast_metal_kernel_free(self.down);
+        if (self.up_m3) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
+        if (self.down_m3) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
         _ = mlx.mlx_array_free(self.lim);
     }
 };
 
 pub fn build(limit: f32) !Kernels {
+    return buildWith(limit, false);
+}
+
+/// `m3` also builds the grouped kernels used only on M3 Ultra (no NAX); every other GPU keeps `build`.
+pub fn buildWith(limit: f32, m3: bool) !Kernels {
     const up = try dsv41.buildKernel("dsv41_dec_moe_fp4_up", &UP_INS, &.{"out"}, UP_SOURCE, HEADER);
     errdefer _ = mlx.mlx_fast_metal_kernel_free(up);
     const down = try dsv41.buildKernel("dsv41_dec_moe_fp4_down", &DOWN_INS, &.{"out"}, DOWN_SOURCE, HEADER);
-    return .{ .up = up, .down = down, .lim = mlx.mlx_array_new_data(&[_]f32{limit}, &[_]c_int{1}, 1, .float32) };
+    errdefer _ = mlx.mlx_fast_metal_kernel_free(down);
+    var out: Kernels = .{ .up = up, .down = down, .lim = mlx.mlx_array_new_data(&[_]f32{limit}, &[_]c_int{1}, 1, .float32) };
+    errdefer out.deinit();
+    if (m3) {
+        out.up_m3 = try dsv41.buildKernel("dsv41_dec_moe_fp4_up_m3", &UP_INS, &.{"out"}, UP_SOURCE_M3, HEADER_M3);
+        out.down_m3 = try dsv41.buildKernel("dsv41_dec_moe_fp4_down_m3", &DOWN_INS, &.{"out"}, DOWN_SOURCE_M3, HEADER_M3);
+    }
+    return out;
 }
 
 fn ci(v: usize) c_int {
@@ -96,7 +116,8 @@ pub fn runUp(sc: *dsv41.Scope, kern: Kernels, rows: usize, k: usize, n: usize, t
     defer _ = mlx.mlx_vector_array_free(iv);
     var ov = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(ov);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kern.up, iv, cfg, sc.s));
+    const upk = if (kern.up_m3 != null and rows * topk <= 64) kern.up_m3.? else kern.up;
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, upk, iv, cfg, sc.s));
     var o = mlx.mlx_array_new();
     return sc.res(mlx.mlx_vector_array_get(&o, ov, 0), &o);
 }
@@ -145,16 +166,22 @@ pub fn runDown(sc: *dsv41.Scope, kern: Kernels, R: usize, K: usize, N: usize, hc
     const shape = [_]c_int{ ci(R), ci(hc), ci(N) };
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &shape, shape.len, .bfloat16));
     const tg = 32 * (topk + 1);
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, ci(N / nc * tg), ci(R), 1));
+    const use_m3 = kern.down_m3 != null and R <= 8 and R * topk <= 64;
+    if (use_m3) {
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, ci(N / nc * tg), 1, 1));
+    } else {
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, ci(N / nc * tg), ci(R), 1));
+    }
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, ci(tg), 1, 1));
     inline for (.{ .{ "K", K }, .{ "N", N }, .{ "TOPK", topk }, .{ "HC", hc }, .{ "NC", nc } }) |t| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, t[0], ci(t[1])));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", .bfloat16));
+    if (use_m3) try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "ROWS", ci(R)));
     const ins = [_]A{ act, w, scales, sw, sscales, idx, x1, post, comb };
     const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
     defer _ = mlx.mlx_vector_array_free(iv);
     var ov = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(ov);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kern.down, iv, cfg, sc.s));
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, if (use_m3) kern.down_m3.? else kern.down, iv, cfg, sc.s));
     var o = mlx.mlx_array_new();
     return sc.res(mlx.mlx_vector_array_get(&o, ov, 0), &o);
 }
@@ -810,6 +837,52 @@ test "dsv41 dec moe_fp4: down over mxfp4 experts, rows 1 to a decode batch, agai
             defer gpa.free(ob);
             try testing.expectEqualSlices(u16, ob, gb[row * per ..][0..per]);
         }
+    };
+}
+
+test "dsv41 dec moe_fp4 m3 grouped: rows 1 to 8 match the portable launches bit for bit" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.device().isM3Ultra()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const fx = try fp4Fixture(gpa);
+    defer fx.deinit();
+    const m = fx.m;
+    const ly = fx.layer(20);
+    const old = try build(m.cfg.dsv4_swiglu_limit);
+    defer old.deinit();
+    const m3 = try buildWith(m.cfg.dsv4_swiglu_limit, true);
+    defer m3.deinit();
+    try testing.expect(m3.up_m3 != null and m3.down_m3 != null);
+    var prng = std.Random.DefaultPrng.init(0x6d33);
+    const topk = ly.top_k;
+    const k = m.cfg.hidden_size;
+    const inter = m.cfg.moe_intermediate_size;
+    const hc = m.cfg.dsv4_hc_mult;
+    for ([_]usize{ 1, 2, 3, 4, 5, 6, 7, 8 }) |rows| for ([_]moe_up.Routing{ .random, .shared_all, .disjoint }) |how| {
+        var sc = dsv41.Scope.init(gpa, mlx.gpuStream());
+        defer sc.deinit();
+        const h2 = try sc.keep(try fx.normal(&.{ ci(rows), ci(k) }, .bfloat16, 0, 1));
+        var ids: [16 * 16]u32 = undefined;
+        var ws: [16 * 16]f32 = undefined;
+        moe_up.route(prng.random(), how, rows, topk, 16, &ids, &ws);
+        const idx = try sc.keep(mlx.mlx_array_new_data(&ids, &[_]c_int{ ci(rows), ci(topk) }, 2, .uint32));
+        const wts = try sc.keep(mlx.mlx_array_new_data(&ws, &[_]c_int{ ci(rows), ci(topk) }, 2, .float32));
+        const up_old = (try moeUp(&sc, m, old, ly, h2, idx, wts)).?;
+        const up_m3 = (try moeUp(&sc, m, m3, ly, h2, idx, wts)).?;
+        const ub_o = try moe_up.bitsOf(up_old);
+        defer gpa.free(ub_o);
+        const ub_n = try moe_up.bitsOf(up_m3);
+        defer gpa.free(ub_n);
+        try testing.expectEqualSlices(u16, ub_o, ub_n);
+        const act = try sc.keep(try fx.normal(&.{ ci(rows), ci(topk + 1), ci(inter) }, .bfloat16, 0, 0.5));
+        const x1 = try sc.keep(try fx.stream(rows));
+        const sp: dsv41.Split = .{ .pre = none, .post = try sc.keep(try fx.uniform(&.{ ci(rows), ci(hc) }, 0.05, 1.5)), .comb = try sc.keep(try fx.uniform(&.{ ci(rows), ci(hc), ci(hc) }, -0.5, 0.5)) };
+        const dn_old = (try moeDown(&sc, old, ly, act, idx, x1, &sp)).?;
+        const dn_m3 = (try moeDown(&sc, m3, ly, act, idx, x1, &sp)).?;
+        const db_o = try moe_up.bitsOf(dn_old);
+        defer gpa.free(db_o);
+        const db_n = try moe_up.bitsOf(dn_m3);
+        defer gpa.free(db_n);
+        try testing.expectEqualSlices(u16, db_o, db_n);
     };
 }
 
