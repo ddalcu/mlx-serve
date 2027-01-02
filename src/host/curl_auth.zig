@@ -1,4 +1,4 @@
-//! An `Authorization` header for a curl we spawn. Argv is in the process table every user can
+//! An authentication header for a curl we spawn. Argv is in the process table every user can
 //! read, so the token goes into a pipe that curl inherits and reads as a header file.
 
 const std = @import("std");
@@ -10,6 +10,14 @@ pub const AuthHeader = struct {
     /// The pipe's read end. Windows shows a command line only to its owner and administrators, so
     /// the header rides argv there.
     fd: ?std.posix.fd_t = null,
+
+    /// For curl --config - with a request body following the header on stdin.
+    pub fn writeConfig(w: *std.Io.Writer, scheme: enum { bearer, api_key }, token: []const u8) !void {
+        if (std.mem.indexOfAny(u8, token, "\r\n\x00") != null) return error.InvalidKey;
+        try w.writeAll(if (scheme == .api_key) "header = \"x-api-key: " else "header = \"Authorization: Bearer ");
+        try std.json.Stringify.encodeJsonStringChars(token, .{}, w);
+        try w.writeAll("\"\n");
+    }
 
     pub fn init(alloc: std.mem.Allocator, token: []const u8) !AuthHeader {
         if (builtin.os.tag == .windows) return .{ .arg = try std.fmt.allocPrint(alloc, "Authorization: Bearer {s}", .{token}) };

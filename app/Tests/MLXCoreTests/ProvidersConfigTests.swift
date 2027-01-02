@@ -6,6 +6,85 @@ import XCTest
 /// group rather than under "On Your Network".
 final class ProvidersConfigTests: XCTestCase {
 
+    func testAnthropicProtocolIsEditableAndRoundTrips() throws {
+        let data = Data(#"[{"name":"claude","url":"https://api.anthropic.com/v1","protocol":"anthropic"}]"#.utf8)
+        let entry = try XCTUnwrap(ProvidersFile.decode(data).first)
+        XCTAssertEqual(entry.apiProtocol, "anthropic")
+        let url = try XCTUnwrap(URL(string: entry.url + "/models"))
+        let req = try XCTUnwrap(entry.modelsRequest(url: url, key: "k"))
+        XCTAssertEqual(req.value(forHTTPHeaderField: "x-api-key"), "k")
+        XCTAssertEqual(req.value(forHTTPHeaderField: "anthropic-version"), "2023-06-01")
+        XCTAssertNil(req.value(forHTTPHeaderField: "Authorization"))
+        let legacy = try XCTUnwrap(ProviderEntry().modelsRequest(url: url, key: "k"))
+        XCTAssertEqual(legacy.value(forHTTPHeaderField: "Authorization"), "Bearer k")
+        XCTAssertNil(legacy.value(forHTTPHeaderField: "x-api-key"))
+        let saved = try ProvidersFile.encode([entry])
+        let rows = try XCTUnwrap(JSONSerialization.jsonObject(with: saved) as? [[String: Any]])
+        XCTAssertEqual(rows.first?["protocol"] as? String, "anthropic")
+    }
+
+    func testAnthropicRedirectDelegateRefusesEveryRedirect() async throws {
+        let delegate = ProviderNoRedirect()
+        XCTAssertTrue(delegate.responds(to: NSSelectorFromString("URLSession:task:willPerformHTTPRedirection:newRequest:completionHandler:")))
+        let url = try XCTUnwrap(URL(string: "https://example.org/models"))
+        let task = URLSession.shared.dataTask(with: url)
+        let target = URLRequest(url: try XCTUnwrap(URL(string: "https://example.net/models")))
+        for status in [301, 302, 307, 308] {
+            let response = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil))
+            let result = await delegate.urlSession(.shared, task: task, willPerformHTTPRedirection: response, newRequest: target)
+            XCTAssertNil(result)
+        }
+    }
+
+    func testInvalidProtocolDoesNotHideOrRewriteOtherProviders() throws {
+        for raw in ["123", "null", #""Anthropic""#] {
+            let data = Data("""
+            [{"name":"oa","url":"https://example.org"},{"name":"bad","url":"https://example.net","protocol":\(raw)}]
+            """.utf8)
+            let rows = ProvidersFile.decode(data)
+            XCTAssertEqual(rows.map(\.name), ["oa", "bad"])
+            var bad = try XCTUnwrap(rows.last)
+            XCTAssertNotNil(bad.problem())
+            let url = try XCTUnwrap(URL(string: bad.url))
+            let request: URLRequest? = bad.modelsRequest(url: url, key: "dummy")
+            XCTAssertNil(request)
+            let back = try JSONDecoder().decode([JSONValue].self, from: ProvidersFile.encode(rows))
+            XCTAssertEqual(back, try JSONDecoder().decode([JSONValue].self, from: data))
+            bad.apiProtocol = "anthropic"
+            XCTAssertNil(bad.problem())
+        }
+    }
+
+    func testMalformedRowDoesNotHideValidProvidersOrAllowDestructiveSave() throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let data = Data(#"{"providers":[{"name":"oa","url":"https://example.org"},{"models":42}]}"#.utf8)
+        try data.write(to: file)
+        XCTAssertEqual(ProvidersFile.load(path: file.path).map(\.name), ["oa"])
+        XCTAssertThrowsError(try ProvidersFile.save([], path: file.path))
+        XCTAssertEqual(try Data(contentsOf: file), data)
+    }
+
+    func testAutomaticPromptCachingIsOptIn() throws {
+        var entry = ProviderEntry(name: "a", url: "https://example.org")
+        entry.apiProtocol = "anthropic"
+        XCTAssertFalse(entry.promptCaching)
+        entry.promptCaching = true
+        let data = try ProvidersFile.encode([entry])
+        XCTAssertTrue(try XCTUnwrap(ProvidersFile.decode(data).first).promptCaching)
+        entry.apiProtocol = "openai"
+        XCTAssertFalse(entry.promptCaching)
+    }
+
+    func testSaveProtectsUnreadableProviders() throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let original = Data("[{".utf8)
+        try original.write(to: file)
+        XCTAssertThrowsError(try ProvidersFile.save([], path: file.path))
+        XCTAssertEqual(try Data(contentsOf: file), original)
+    }
+
     func testFileRoundTripsInTheServersKeys() throws {
         let entries = [
             ProviderEntry(name: "openai", url: "https://api.openai.com/v1", apiKeyEnv: "OPENAI_API_KEY"),
