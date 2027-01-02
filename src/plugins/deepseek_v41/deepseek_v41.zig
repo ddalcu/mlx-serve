@@ -401,6 +401,11 @@ pub const Comp = struct { wkv: Lin, norm: A, wgate: ?Lin = null };
 pub const Idx = struct { wq_b: Lin, weights_proj: Lin, wk: ?Lin, k_norm: A };
 
 /// Stacked routed experts `[E, out, in]`; `gather_qmm` reads them by index.
+pub const M3_FP4_MMA = kernelSource("plugins/deepseek_v41/kernels/m3_fp4_mma.metal");
+pub const LOSSLESS_BUNDLE = kernelSource("plugins/deepseek_v41/kernels/lossless_mlx_serve.metal");
+const lossless = @import("lossless_dispatch.zig").Backend(mlx, @This(), LOSSLESS_BUNDLE);
+const cpu_shared = @import("cpu_shared.zig");
+
 pub const Bank = struct {
     w: A,
     s: A = none,
@@ -557,6 +562,8 @@ pub const Dsv41Model = struct {
     moe_dn_kernel: mlx.mlx_fast_metal_kernel,
     moe_act_kernel: mlx.mlx_fast_metal_kernel,
     moe_combine_kernel: mlx.mlx_fast_metal_kernel,
+    /// Bot.dev 512 GiB Lossless kernels (native MXFP4 prefill/decode helpers); null off the Lossless geometry.
+    lossless: ?lossless.Kernels = null,
     /// The fused decode kernels (`decode/`).
     dec: Dec = .{},
     /// One-token decode's routed-gather input indices (what `gather_qmm` builds
@@ -679,6 +686,7 @@ pub const Dsv41Model = struct {
         _ = mlx.mlx_fast_metal_kernel_free(self.moe_dn_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(self.moe_act_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(self.moe_combine_kernel);
+        if (self.lossless) |k| k.deinit();
         _ = mlx.mlx_fast_metal_kernel_free(self.rope_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(self.rope_tail_only_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(self.kv_row_kernel);
@@ -2226,6 +2234,10 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     m.streamed_experts = opts.streamed_experts;
     m.quant = opts.quant;
     defer m.quant = null;
+    if (!opts.streamed_experts and opts.tp == null and opts.pair == null and opts.quant == null and m.act == .bfloat16 and cfg.hidden_size >= 2048 and cfg.num_attention_heads == 64 and cfg.head_dim == 512 and cfg.num_experts >= 64 and mlx.streamIsGpu(m.s) and mlx.metalKernelsAvailable()) {
+        const mma = device.device().isM3Ultra() and env.one(.MLX_SERVE_DSV41_PREFILL_M3);
+        m.lossless = try lossless.Kernels.init(device.naxAvailable(), mma);
+    }
     if (mlx.metalKernelsAvailable() and (device.naxAvailable() or device.device().isM3Ultra())) m.attn_gather = try GatherAttn.init(device.naxAvailable());
     const tp_worker = if (opts.tp) |t| t.rank != 0 else false;
     const worker = if (opts.pair) |p| p.worker else false;
@@ -2269,6 +2281,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         _ = mlx.mlx_fast_metal_kernel_free(m.moe_dn_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(m.moe_act_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(m.moe_combine_kernel);
+        if (m.lossless) |k| k.deinit();
     }
     if (flashShape(cfg)) {
         m.hc_eps = try m.own(newHcEps(cfg));
@@ -4395,6 +4408,7 @@ fn compressFrom(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, cw: *const Co
 /// the lower index); `Scope.topk` off the GPU.
 pub fn topkRows(sc: *Scope, m: *const Dsv41Model, x: A, k: usize) !A {
     if (!mlx.streamIsGpu(sc.s) or mlx.mlx_array_ndim(x) != 2) return sc.astype(try sc.topk(x, k), .int32);
+    if (m.lossless != null) if (try lossless.topkFast(sc, m, x, k)) |fast| return fast;
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(dim(x, 0)), ci(k) }, 2, .int32));
@@ -4993,13 +5007,17 @@ fn slotWide(sc: *Scope, m: *const Dsv41Model, src: streamed.Routed, li: usize, x
 
 /// The fused gate/up bank's weighted products with clamped SwiGLU in one NAX kernel (`[n, 1, inter]`), or null
 /// where it does not serve (no fused bank, a limit that is not a whole number).
+pub fn sortedGateUpPaired(sc: *Scope, m: *const Dsv41Model, gu: *const Bank, x3: A, rows: A, sidx: A, w_sorted: A) !?A {
+    const lim = m.cfg.dsv4_swiglu_limit;
+    if (!(gu.qp.mode == .affine or gu.qp.mode.isFp4()) or gu.s.ctx == null or lim < 0 or lim != @floor(lim) or !verify_qmm_nax.verifyQmmNaxAvailable()) return null;
+    const sigtab = try @import("../../sdk/blocks/hc/hc_prefill.zig").sigmoidTable(sc.s);
+    const y = (try gather_nax.sortedGateUpFusedWeighted(x3, rows, gu.w, gu.s, gu.b, sidx, sigtab, w_sorted, @intFromFloat(lim), gu.qp.bits, gu.qp.group_size, gu.qp.mode.isFp4(), true, sc.s)) orelse return null;
+    return try sc.keep(y);
+}
+
 fn gateUpPaired(sc: *Scope, m: *const Dsv41Model, e: *const Experts, x3: A, rows: A, sidx: A, w_sorted: A) !?A {
     const gu = e.gu orelse return null;
-    const lim = m.cfg.dsv4_swiglu_limit;
-    if (gu.qp.mode != .affine or gu.s.ctx == null or lim < 0 or lim != @floor(lim) or !verify_qmm_nax.verifyQmmNaxAvailable()) return null;
-    const sigtab = try @import("../../sdk/blocks/hc/hc_prefill.zig").sigmoidTable(sc.s);
-    const y = (try gather_nax.sortedGateUpFusedWeighted(x3, rows, gu.w, gu.s, gu.b, sidx, sigtab, w_sorted, @intFromFloat(lim), gu.qp.bits, gu.qp.group_size, false, true, sc.s)) orelse return null;
-    return try sc.keep(y);
+    return sortedGateUpPaired(sc, m, &gu, x3, rows, sidx, w_sorted);
 }
 
 /// A sorted gather of `b` for rows `idx` (one run per expert) on the NAX port where it serves the bank
@@ -5015,7 +5033,7 @@ fn ggufGateUp(sc: *Scope, m: *const Dsv41Model, e: *const Experts, x3: A, rows: 
     return try sc.reshape(try sc.keep(a), &.{ ci(dim(sidx, 0)), 1, ci(dim(e.gate.w, 1)) });
 }
 
-fn sortedBank(sc: *Scope, x: A, row_map: ?A, b: *const Bank, idx: A) !A {
+pub fn sortedBank(sc: *Scope, x: A, row_map: ?A, b: *const Bank, idx: A) !A {
     if (verify_qmm_nax.verifyQmmNaxAvailable() and b.s.ctx != null and (b.qp.mode == .affine or b.qp.mode.isFp4())) {
         const nax = if (row_map) |map|
             try gather_nax.sortedGatherMappedPrompt(x, map, b.w, b.s, b.b, idx, b.qp.bits, b.qp.group_size, b.qp.mode.isFp4(), true, sc.s)
@@ -5303,6 +5321,46 @@ fn moeLast(sc: *Scope, m: *const Dsv41Model, li: usize, x: A, img: A) !A {
     const rest = try sc.zeros(&.{ ci(n - 1), ci(dim(one, 1)) }, mlx.mlx_array_dtype(one));
     return sc.astype(try sc.concat(&.{ rest, one }, 0), m.act);
 }
+/// CPU/Accelerate shared expert overlapped with the GPU's routed wide MoE: the GPU runs the routed banks, the CPU
+/// computes the dense shared expert in f32, then the shared sum and hc expand run on the GPU. Null unless
+/// `MLX_SERVE_DSV41_CPU_SHARED` is set and the layer has the native mxfp4 experts and mxfp8 shared geometry.
+fn cpuSharedWide(sc: *Scope, m: *const Dsv41Model, li: usize, x: A, idx: A, wts: A, x1: A, sf: *const Split) !?A {
+    if (!cpu_shared.enabled() or m.lossless == null or m.act != .bfloat16 or !mlx.streamIsGpu(sc.s)) return null;
+    const ly = &m.layers[li];
+    const e = &ly.experts;
+    if (e.gu == null or e.down.qp.mode != .mxfp4 or e.down.s.ctx == null) return null;
+    const gu = if (ly.shared_gu) |*g| g else return null;
+    const w2 = &ly.shared[2];
+    if (gu.ext != null or w2.ext != null or gu.qp.mode != .mxfp8 or w2.qp.mode != .mxfp8) return null;
+    if (gu.b.ctx != null or w2.b.ctx != null) return null;
+    if (gu.s.ctx == null or w2.s.ctx == null) return null;
+    const rows = dim(x, 0);
+    if (rows < cpu_shared.minRows() or rows > cpu_shared.max_rows) return null;
+    const d = m.cfg.hidden_size;
+    const inter = m.cfg.moe_intermediate_size;
+    if (dim(x, 1) != ci(d) or dim(gu.w, 0) != ci(2 * inter) or dim(w2.w, 0) != ci(d)) return null;
+    const key = @intFromPtr(m);
+    if (!cpu_shared.hasWeights(key, li)) {
+        const dgu = try gu.dense(sc, .float32);
+        const d2 = try w2.dense(sc, .float32);
+        try evalAll(&.{ dgu, d2 });
+        const pgu = mlx.mlx_array_data_float32(dgu) orelse return error.Dsv41CpuShared;
+        const p2 = mlx.mlx_array_data_float32(d2) orelse return error.Dsv41CpuShared;
+        try cpu_shared.putWeights(key, li, pgu, 2 * inter, d, inter, p2, d, inter);
+    }
+    // Host copy of the normed FFN rows before the routed GPU work is launched, so the read never waits behind it.
+    const xf = try sc.astype(x, .float32);
+    try evalAll(&.{xf});
+    const xp = mlx.mlx_array_data_float32(xf) orelse return error.Dsv41CpuShared;
+    // Routed MoE graph down to the sorted down rows, launched asynchronously; the CPU computes the shared
+    // expert while the GPU runs the routed experts, and the fused reduce/shared/HC tail joins them.
+    const rr = (try lossless.moeWideRouted(sc, m, ly, x, idx, wts)) orelse return null;
+    try asyncEvalAll(&.{rr.dn});
+    const sy = try sc.keep(try cpu_shared.run(key, li, xp, rows, m.cfg.dsv4_swiglu_limit));
+    const syb = try sc.astype(sy, .bfloat16);
+    return try lossless.wideReduce1Hc(sc, m, rr.dn, rr.inv, syb, x1, sf, rr.topk);
+}
+
 /// a wide call's `moe` and `hcExpand` of `x1` with `sf` as one source
 /// call (`source_expand`: the joinless combine and the hc expand in one kernel, the same words), the new streams; null
 /// where the source does not offer it or the call is not a joinless wide one (the caller runs the two).
@@ -5312,6 +5370,15 @@ fn moeLast(sc: *Scope, m: *const Dsv41Model, li: usize, x: A, img: A) !A {
 /// place (the kernel's write-into twin) and returned as its published alias.
 fn moeExpand(sc: *Scope, m: *const Dsv41Model, li: usize, x: A, img: A, x1: A, sf: *const Split, early: Early, into: bool) !?A {
     if (li >= m.n_layers) return null;
+    if (m.streamed == null and m.tp == null and m.lossless != null and m.ablation == null and dim(x, 0) > region_rows) {
+        const ly = &m.layers[li];
+        if (ly.experts.gu != null and ly.experts.down.qp.mode == .mxfp4 and ly.experts.down.s.ctx != null) {
+            const r = try route(sc, m, ly, x, img);
+            if (try cpuSharedWide(sc, m, li, x, r.idx, r.wts, x1, sf)) |v| return v;
+            const sy = try shared(sc, m, ly, x);
+            if (try lossless.moeWideNativeHc(sc, m, ly, x, r.idx, r.wts, sy, x1, sf)) |v| return v;
+        }
+    }
     const src = m.streamed orelse return null;
     const f = src.source_expand orelse return null;
     const ly = &m.layers[li];
