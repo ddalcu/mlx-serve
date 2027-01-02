@@ -2,8 +2,9 @@
 // Ported from oMLX (jundot/omlx) omlx/patches/m5_gather_qmm_nax.py @ d6b2b92.
 // Copyright © 2025 Apple Inc. Adapted from MLX steel/gemm/nax.h.
 #ifndef MLXSERVE_TILE_SCAN_ONLY
-#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 #define STEEL_CONST static constant constexpr const
+#ifndef MLXSERVE_FP4_PACKED_Q_ONLY
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 #define STEEL_PRAGMA_UNROLL _Pragma("clang loop unroll(full)")
 #define STEEL_PRAGMA_NO_UNROLL _Pragma("clang loop unroll(disable)")
 namespace mlx { namespace steel {
@@ -124,11 +125,14 @@ void tile_matmad_nax(thread C& d,thread A& a,metal::bool_constant<ta>,thread B& 
 template<typename F> void dispatch_bool(bool v,F f){if(v)f(metal::true_type{});else f(metal::false_type{});}
 }}
 
-using namespace metal;
 using namespace mlx::steel;
+#endif
+
+using namespace metal;
 
 namespace omlx_gqmm {
 
+#ifndef MLXSERVE_FP4_PACKED_Q_ONLY
 STEEL_CONST int kBN = 64;
 STEEL_CONST int kWN = 2;
 STEEL_CONST short kSM = 32;
@@ -167,6 +171,7 @@ METAL_FUNC void db_barrier() {
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 }
+#endif
 
 // Affine: w = scale * q + bias computed in fp32 and rounded once to T, as
 // mlx's dequantize() does (scale * q is exact in fp32).
@@ -183,6 +188,9 @@ struct AffineQ {
     float b;
   };
 
+  METAL_FUNC void advance_tile(uint32_t expert, int col, int N, int K_g) thread {
+    advance((size_t(expert) * size_t(N) + size_t(col)) * size_t(K_g));
+  }
   METAL_FUNC void advance(const size_t n) thread {
     scales += n;
     biases += n;
@@ -210,6 +218,9 @@ struct Fp4Q {
     float s;
   };
 
+  METAL_FUNC void advance_tile(uint32_t expert, int col, int N, int K_g) thread {
+    advance((size_t(expert) * size_t(N) + size_t(col)) * size_t(K_g));
+  }
   METAL_FUNC void advance(const size_t n) thread {
     scales += n;
   }
@@ -221,6 +232,74 @@ struct Fp4Q {
   }
 };
 
+// Packed 2-mode (direct-4 / raw) MXFP4 E8M0 scales: meta[e] bit 31 = raw flag; direct-4 stores
+// 2-bit deltas above min_e = meta[e] & 0xff at 4 scales/byte in codes, else uncompressed in raw.
+template <typename T, int GS>
+struct Fp4PackedQ {
+  using WT = T;
+  STEEL_CONST int kBits = 4;
+  STEEL_CONST int kGroup = GS;
+  const device uint8_t* codes;
+  const device uint8_t* raw;
+  const device uint32_t* meta;
+  const device uint8_t* ptr;
+  size_t idx;
+  uint32_t min_e;
+  bool is_raw;
+
+  struct P {
+    float s;
+  };
+
+  METAL_FUNC void advance_tile(uint32_t expert, int col, int N, int K_g) thread {
+    const uint32_t m = meta[expert];
+    const size_t expert_scales = size_t(N) * size_t(K_g);
+    is_raw = (m & 0x80000000u) != 0u;
+    if (is_raw) {
+      ptr = raw + size_t(m & 0x7fffffffu) * expert_scales;
+    } else {
+      const size_t expert_code_bytes = (expert_scales + 3u) >> 2;
+      ptr = codes + size_t(m >> 8) * expert_code_bytes;
+      min_e = m & 0xffu;
+    }
+    idx = size_t(col) * size_t(K_g);
+  }
+  METAL_FUNC void advance(const size_t n) thread {
+    idx += n;
+  }
+  METAL_FUNC P params(const int g) const thread {
+    const size_t pos = idx + size_t(g);
+    uint e;
+    if (is_raw) {
+      e = uint(ptr[pos]);
+    } else {
+      e = min_e + ((uint(ptr[pos >> 2]) >> ((pos & 3u) * 2u)) & 3u);
+    }
+    return P{mlxserve_fp4_scale_of<GS>(e)};
+  }
+  METAL_FUNC static WT dq(thread const P& p, const uint32_t q) {
+    return static_cast<WT>(p.s * mlxserve_fp4_e2m1_value(q));
+  }
+};
+
+template <typename T, int GS, int BITS, int MX> struct QSel { using type = AffineQ<T, GS, BITS>; };
+template <typename T, int GS, int BITS> struct QSel<T, GS, BITS, 1> { using type = Fp4Q<T, GS>; };
+template <typename T, int GS, int BITS> struct QSel<T, GS, BITS, 2> { using type = Fp4PackedQ<T, GS>; };
+
+template <int MX, typename T, int GS, int BITS, typename S, typename B>
+METAL_FUNC typename QSel<T, GS, BITS, MX>::type make_q(
+    const device S* sc,
+    const device B* bi,
+    const device uint8_t* raw,
+    const device uint32_t* meta) {
+  if constexpr (MX == 2) {
+    return Fp4PackedQ<T, GS>{sc, raw, meta, nullptr, 0, 0, false};
+  } else {
+    return typename QSel<T, GS, BITS, MX>::type{sc, bi};
+  }
+}
+
+#ifndef MLXSERVE_FP4_PACKED_Q_ONLY
 // Weight-tile loader: loader thread lid owns row lid / kTPR of the
 // kBN x BK tile and the kVPT values from column (lid % kTPR) * kVPT, in
 // kNG chunks that each lie in one quantization group. fetch() reads the
@@ -465,7 +544,7 @@ METAL_FUNC void gather_seg(
   const int w_col = y_col;
 
   const size_t w_row = size_t(expert) * N + w_col;
-  q.advance(w_row * K_g);
+  q.advance_tile(expert, w_col, N, K_g);
   TileLoader<Q, G> loader(
       w + w_row * K_w, K, q, sgid * 32 + lane);
   const bool loads = G::kLT == G::kThreads || sgid * 32 + lane < uint(G::kLT);
@@ -731,7 +810,7 @@ METAL_FUNC void gather_db(
   const int w_col = y_col;
 
   const size_t w_row = size_t(expert) * N + w_col;
-  q.advance(w_row * K_g);
+  q.advance_tile(expert, w_col, N, K_g);
   const short2 sc = BaseNAXFrag::get_coord();
   const uint lid = sparse ? (sgid % kWN) * kSN + sc.y + 2 * sc.x : sgid * 32 + lane;
   TileLoader<Q, LoadG> loader(
@@ -790,6 +869,7 @@ METAL_FUNC bool tile_of(
   y_col = int(c) * kBN;
   return true;
 }
+#endif
 
 } // namespace omlx_gqmm
 #endif

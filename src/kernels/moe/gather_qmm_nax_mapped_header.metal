@@ -138,9 +138,12 @@ METAL_FUNC void gather_mapped_seg(
   const int y_out_col = (kPair || kInter) ? (y_col / 2) : y_col;
 
   // `up_off`: a gate/up bank fused along its rows (gate rows then up rows an expert) passes the up rows' offset.
-  const size_t w_row = size_t(expert) * (kPair ? half_n + up_off : N) + w_col;
-  q.advance(w_row * K_g);
-  up_q.advance((w_row + up_off) * K_g);
+  const int bank_n = kPair ? half_n + up_off : N;
+  const size_t w_row = size_t(expert) * bank_n + w_col;
+  q.advance_tile(expert, w_col, bank_n, K_g);
+  if constexpr (kPair) {
+    up_q.advance_tile(expert, w_col + up_off, bank_n, K_g);
+  }
   TileLoader<Q, G, kPair> loader(
       w + w_row * K_w, up_w + (w_row + up_off) * K_w, K, q, up_q, sgid * 32 + lane);
   const bool loads = G::kLT == G::kThreads || sgid * 32 + lane < uint(G::kLT);
@@ -277,9 +280,12 @@ METAL_FUNC void gather_mapped_db(
   const int w_col = kPair ? y_col / 2 : y_col;
 
   // `up_off`: a gate/up bank fused along its rows (gate rows then up rows an expert) passes the up rows' offset.
-  const size_t w_row = size_t(expert) * (kPair ? half_n + up_off : N) + w_col;
-  q.advance(w_row * K_g);
-  up_q.advance((w_row + up_off) * K_g);
+  const int bank_n = kPair ? half_n + up_off : N;
+  const size_t w_row = size_t(expert) * bank_n + w_col;
+  q.advance_tile(expert, w_col, bank_n, K_g);
+  if constexpr (kPair) {
+    up_q.advance_tile(expert, w_col + up_off, bank_n, K_g);
+  }
   const short2 sc = BaseNAXFrag::get_coord();
   const uint lid = sparse ? (sgid % kWN) * kSN + sc.y + 2 * sc.x : sgid * 32 + lane;
   TileLoader<Q, LoadG, kPair> loader(
