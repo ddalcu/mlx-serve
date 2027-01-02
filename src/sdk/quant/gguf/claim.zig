@@ -9,6 +9,7 @@ const gguf = @import("root.zig");
 const log = @import("../../util/log.zig");
 const mlx = @import("../../../mlx/ffi.zig");
 const gguf_files = @import("files.zig");
+const weight_load = @import("../../weights/load.zig");
 
 pub const kernels = gguf.kernels;
 
@@ -44,6 +45,53 @@ pub fn servablePath(io: std.Io, allocator: std.mem.Allocator, model_dir: []const
     return path;
 }
 
+/// The Qwen3.8 vision Safetensors sidecar beside its GGUF model.
+fn qwenVisionSidecarPath(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8) ?[]u8 {
+    if (model_dir.len == 0 or !std.fs.path.isAbsolute(model_dir)) return null;
+
+    var dir = std.Io.Dir.openDirAbsolute(io, model_dir, .{}) catch return null;
+    defer dir.close(io);
+
+    const stat = dir.statFile(io, "model-vision.safetensors", .{}) catch return null;
+    if (stat.kind != .file) return null;
+
+    return std.fs.path.join(allocator, &.{ model_dir, "model-vision.safetensors" }) catch null;
+}
+
+/// Find special-token IDs in the GGUF tokenizer instead of assuming fixed vocabulary positions.
+fn qwenVisionTokenId(f: *const gguf.gguf.File, wanted: []const u8) ?u32 {
+    const tokens = f.getArray("tokenizer.ggml.tokens") orelse return null;
+    var iter = tokens.strings();
+    var index: u32 = 0;
+
+    while (iter.next()) |token| : (index += 1) {
+        if (std.mem.eql(u8, token, wanted)) return index;
+    }
+    return null;
+}
+
+/// Read a model-local Jinja template for a GGUF served by the in-tree MLX engine.
+fn readGgufExternalChatTemplate(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    model_dir: []const u8,
+) !?[]u8 {
+    const path = try std.fmt.allocPrint(allocator, "{s}/chat_template.jinja", .{model_dir});
+    defer allocator.free(path);
+
+    const file = std.Io.Dir.openFileAbsolute(io, path, .{}) catch return null;
+    defer file.close(io);
+
+    var read_buf: [4096]u8 = undefined;
+    var reader = file.reader(io, &read_buf);
+    const contents = try reader.interface.allocRemaining(allocator, .limited(1024 * 1024));
+    if (contents.len == 0) {
+        allocator.free(contents);
+        return null;
+    }
+    return contents;
+}
+
 pub const Sidecar = enum { config, tokenizer, tokenizer_config, generation_config };
 
 /// The JSON a model dir would hold in `<which>.json`, null when `model_dir`
@@ -57,7 +105,14 @@ pub fn sidecar(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, 
     return switch (which) {
         .config => try configJson(io, allocator, &f, path),
         .tokenizer => try gguf.meta.tokenizerJson(allocator, &f),
-        .tokenizer_config => try gguf.meta.tokenizerConfigJson(allocator, &f),
+        .tokenizer_config => blk: {
+            const template = readGgufExternalChatTemplate(io, allocator, model_dir) catch null;
+            defer if (template) |contents| allocator.free(contents);
+            if (template != null) {
+                log.info("[gguf] mlx engine: using model-local chat_template.jinja override\n", .{});
+            }
+            break :blk try gguf.meta.tokenizerConfigJsonWithTemplate(allocator, &f, template);
+        },
         .generation_config => try gguf.meta.generationConfigJson(allocator, &f),
     };
 }
@@ -66,6 +121,19 @@ pub fn sidecar(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, 
 /// vision GGUF beside it.
 fn configJson(io: std.Io, allocator: std.mem.Allocator, f: *const gguf.gguf.File, path: []const u8) ![]u8 {
     const arch = try gguf.gguf_arch.Arch.read(f);
+    if (arch == .qwen4exp) {
+        const model_dir = std.fs.path.dirname(path) orelse return gguf.meta.configJson(allocator, f);
+        if (qwenVisionSidecarPath(io, allocator, model_dir)) |vision_path| {
+            defer allocator.free(vision_path);
+            const vision_tokens = gguf.gguf_arch.qwen4exp.VisionTokens{
+                .video_token_id = qwenVisionTokenId(f, "<|video_pad|>") orelse return error.MissingMetadata,
+                .vision_start_token_id = qwenVisionTokenId(f, "<|vision_start|>") orelse return error.MissingMetadata,
+                .vision_end_token_id = qwenVisionTokenId(f, "<|vision_end|>") orelse return error.MissingMetadata,
+            };
+            return gguf.gguf_arch.qwen4exp.configJsonWithVision(allocator, arch.qwen4exp, vision_tokens);
+        }
+        return gguf.meta.configJson(allocator, f);
+    }
     if (arch == .inkling2) {
         var ds: ?gguf.gguf_arch.inkling2.Dspark = null;
         if (mtpHead(io, allocator, f, path)) |head| {
@@ -122,6 +190,13 @@ pub fn weightBytes(io: std.Io, model_dir: []const u8) ?u64 {
         defer v.deinit();
         bytes += gguf.weights.visionResidentBytes(&v, (gguf.gguf_arch.Arch.read(&f) catch return bytes).deepseek41) catch 0;
     }
+    if (qwenVisionSidecarPath(io, allocator, model_dir)) |vision_path| {
+        defer allocator.free(vision_path);
+        var dir = std.Io.Dir.openDirAbsolute(io, model_dir, .{}) catch return bytes;
+        defer dir.close(io);
+        const stat = dir.statFile(io, "model-vision.safetensors", .{}) catch return bytes;
+        bytes += @intCast(stat.size);
+    }
     return bytes;
 }
 
@@ -136,8 +211,7 @@ fn visionTower(io: std.Io, allocator: std.mem.Allocator, f: *const gguf.gguf.Fil
         return null;
     };
     defer v.deinit();
-    if (gguf.gguf_arch.deepseek41.Vision.read(&v, trunk.deepseek41, f.getString("general.source.revision"))) |_| return tower else |e|
-        log.info("[gguf] mlx engine: {s} is not this set's vision tower ({s})\n", .{ std.fs.path.basename(tower), @errorName(e) });
+    if (gguf.gguf_arch.deepseek41.Vision.read(&v, trunk.deepseek41, f.getString("general.source.revision"))) |_| return tower else |e| log.info("[gguf] mlx engine: {s} is not this set's vision tower ({s})\n", .{ std.fs.path.basename(tower), @errorName(e) });
     allocator.free(tower);
     return null;
 }
@@ -205,13 +279,30 @@ pub fn loadVision(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u
     defer allocator.free(path);
     var f = try gguf.gguf.File.open(allocator, path);
     defer f.deinit();
-    const tower = visionTower(io, allocator, &f, path) orelse return false;
-    defer allocator.free(tower);
-    var v = try gguf.gguf.File.open(allocator, tower);
-    defer v.deinit();
-    try gguf.weights.loadVision(allocator, &v, (try gguf.gguf_arch.Arch.read(&f)).deepseek41, out, mlx.gpuStream());
-    log.info("[gguf] mlx engine: vision {s}\n", .{std.fs.path.basename(tower)});
-    return true;
+
+    switch (try gguf.gguf_arch.Arch.read(&f)) {
+        .qwen4exp => {
+            const vision_path = qwenVisionSidecarPath(io, allocator, model_dir) orelse return false;
+            defer allocator.free(vision_path);
+            const count = try weight_load.loadVisionSidecarInto(allocator, vision_path, out);
+            if (count == 0) return false;
+            log.info("[gguf] mlx engine: vision {s} ({d} tensors)\n", .{
+                std.fs.path.basename(vision_path),
+                count,
+            });
+            return true;
+        },
+        .deepseek41 => |hp| {
+            const tower = visionTower(io, allocator, &f, path) orelse return false;
+            defer allocator.free(tower);
+            var v = try gguf.gguf.File.open(allocator, tower);
+            defer v.deinit();
+            try gguf.weights.loadVision(allocator, &v, hp, out, mlx.gpuStream());
+            log.info("[gguf] mlx engine: vision {s}\n", .{std.fs.path.basename(tower)});
+            return true;
+        },
+        else => return false,
+    }
 }
 
 test "declines everything that is not a servable GGUF" {

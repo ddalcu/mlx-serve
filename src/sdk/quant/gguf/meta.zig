@@ -188,10 +188,18 @@ fn addedSpecial(kind: TokenizerKind, tok: []const u8, ty: i64) ?bool {
 
 /// The tokenizer_config.json fields mlx-serve reads: template + named special tokens.
 pub fn tokenizerConfigJson(allocator: std.mem.Allocator, f: *const gguf.File) ![]u8 {
+    return tokenizerConfigJsonWithTemplate(allocator, f, null);
+}
+
+pub fn tokenizerConfigJsonWithTemplate(
+    allocator: std.mem.Allocator,
+    f: *const gguf.File,
+    template: ?[]const u8,
+) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
     try out.appendSlice(allocator, "{\"chat_template\":");
-    try appendJsonString(allocator, &out, f.getString("tokenizer.chat_template") orelse "");
+    try appendJsonString(allocator, &out, template orelse f.getString("tokenizer.chat_template") orelse "");
     const named = [_]struct { []const u8, []const u8 }{
         .{ "eos_token", "tokenizer.ggml.eos_token_id" },
         .{ "bos_token", "tokenizer.ggml.bos_token_id" },
