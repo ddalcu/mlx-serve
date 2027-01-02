@@ -4,6 +4,7 @@
 const std = @import("std");
 const media_abi = @import("../../abi/media.zig");
 const fixture = @import("fixture.zig");
+const lora = @import("../weights/lora.zig");
 const mlx = @import("../../mlx/ffi.zig");
 
 const testing = std.testing;
@@ -177,6 +178,46 @@ pub fn MediaPack(comptime M: type) type {
             _ = (try self.runInputsWithPreview(body, &.{}, .{ .enabled = false, .max_side = 128 }, &cap_off)).ok;
             try testing.expectEqual(@as(u32, 0), cap_off.count);
             try testing.expectEqual(cap_on.count, cap_off.plain_count);
+        }
+
+        /// A rank-1 adapter on the square `module` (`dim` wide), in the pack's folder. `a` is the pack's arena.
+        pub fn writeAdapter(self: *@This(), a: std.mem.Allocator, comptime module: []const u8, comptime dim: c_int) ![]const u8 {
+            const row: [dim]f32 = @splat(0.3);
+            var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+            const path = try std.fs.path.join(a, &.{ pbuf[0..try self.tmp.dir.realPath(testing.io, &pbuf)], "adapter.safetensors" });
+            try lora.writeTestAdapter(a, path, &.{
+                .{ .key = module ++ ".lora_A.weight", .vals = &row, .shape = &.{ 1, dim } },
+                .{ .key = module ++ ".lora_B.weight", .vals = &row, .shape = &.{ dim, 1 } },
+            });
+            return path;
+        }
+
+        /// `lora_start_steps` on the fixture's two-step job, with an adapter on `module`.
+        pub fn expectLoraStarts(self: *@This(), a: std.mem.Allocator, comptime module: []const u8, comptime dim: c_int) !void {
+            const path = try self.writeAdapter(a, module, dim);
+            const Job = struct {
+                fn body(al: std.mem.Allocator, base: []const u8, p: []const u8, start: u32) ![]const u8 {
+                    return std.fmt.allocPrint(al, "{s},\"lora_paths\":[\"{s}\"],\"lora_start_steps\":[{d}]}}", .{ base[0 .. base.len - 1], p, start });
+                }
+            };
+            const set: []const media_abi.Lora = &.{.{ .path = .of(path), .scale = 1 }};
+            const off = try a.dupe(u8, (try self.run(self.fx.body)).ok);
+            try testing.expect(M.table.set_loras.?(self.engine, .of(set)).isOk());
+            const on = try a.dupe(u8, (try self.run(self.fx.body)).ok);
+            try testing.expect(!std.mem.eql(u8, off, on));
+            try testing.expectEqualSlices(u8, on, (try self.run(try Job.body(a, self.fx.body, path, 0))).ok);
+
+            const late_body = try Job.body(a, self.fx.body, path, 1);
+            const late = try a.dupe(u8, (try self.run(late_body)).ok);
+            try testing.expect(!std.mem.eql(u8, late, off) and !std.mem.eql(u8, late, on));
+            try testing.expect((try self.run(try Job.body(a, self.fx.body, path, 2))).refused.code == .unsupported);
+
+            // The host's next `set_loras` reuses the stack, so a job that ends early must leave it attached.
+            try self.expectLeaves(late_body, &.{}, "Generating", 0);
+            try testing.expect(M.table.set_loras.?(self.engine, .of(set)).isOk());
+            try testing.expectEqualSlices(u8, on, (try self.run(self.fx.body)).ok);
+            try testing.expect(M.table.set_loras.?(self.engine, .{}).isOk());
+            try testing.expectEqualSlices(u8, off, (try self.run(self.fx.body)).ok);
         }
 
         pub fn runWithProgress(self: *@This(), body: []const u8, inputs: []const media_abi.Str, progress: *const media_abi.Progress) !Outcome {

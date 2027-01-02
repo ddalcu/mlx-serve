@@ -230,6 +230,13 @@ pub const MediaTable = extern struct {
     /// the verdict and `encode`'s result (empty when the audio went through `progress.pcm`), valid only during that
     /// call. False = the job needs the inference thread; nothing was started and `finish` was not called.
     beside: ?*const fn (e: *anyopaque, req: *const Request, progress: *const Progress, ctx: *anyopaque, finish: *const fn (ctx: *anyopaque, v: Verdict, result: Str) callconv(.c) void) callconv(.c) bool = null,
+    /// `step` reads `lora_start_steps` from the body; unset, the host refuses a request that carries it.
+    lora_start_steps: bool = false,
+
+    /// `lora_start_steps`, false for a table built before it.
+    pub fn takesLoraStarts(t: *const MediaTable) bool {
+        return t.size >= @offsetOf(MediaTable, "lora_start_steps") + @sizeOf(bool) and t.lora_start_steps;
+    }
     pub const min_size = @offsetOf(MediaTable, "pcm_tick");
 };
 

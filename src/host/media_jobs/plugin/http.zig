@@ -52,6 +52,8 @@ fn admitted(allocator: std.mem.Allocator, conn: *Conn, body: []const u8, e: *Eng
     const live = route == .speech and e.caps.pcm_stream and sse.bodyWantsTrue(body, "stream");
     if (pcm and !live and sse.bodyWantsTrue(body, "stream")) return refuse(conn, 400, "a streamed answer is WAV: 'response_format' must be \"wav\"");
 
+    if (!t.takesLoraStarts() and gen.jsonFieldSet(body, "lora_start_steps"))
+        return refuse(conn, 400, "this model does not support 'lora_start_steps'");
     var path_bufs: [lora_mod.MAX_LORAS][]u8 = undefined;
     var scales: [lora_mod.MAX_LORAS]f32 = undefined;
     const n = gen.parseLoraFields(allocator, body, &path_bufs, &scales, server_mod.peerIsThisMachine(conn)) catch |err| switch (err) {
@@ -1350,6 +1352,28 @@ test "plugin arm: 'lora_path' is refused for a client behind a same-host proxy" 
     const reply = try capture(a, proxiedImageRoute, .{ a, "{\"lora_path\":\"/tmp/a.safetensors\"}", e });
     defer a.free(reply);
     try testing.expect(std.mem.startsWith(u8, reply, "HTTP/1.1 403 "));
+}
+
+test "plugin arm: 'lora_start_steps' is a named 400 on a table that does not take it, or was built before it" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var t = Fake.table(.image, false);
+    const e = try fakeEngine(&tmp, &t);
+    defer e.deinit();
+    const Case = struct { takes: bool, size: u32, status: []const u8 };
+    for ([_]Case{
+        .{ .takes = false, .size = @sizeOf(abi.MediaTable), .status = "HTTP/1.1 400 " },
+        .{ .takes = true, .size = @offsetOf(abi.MediaTable, "lora_start_steps"), .status = "HTTP/1.1 400 " },
+        .{ .takes = true, .size = @sizeOf(abi.MediaTable), .status = "HTTP/1.1 200 " },
+    }) |c| {
+        t.lora_start_steps = c.takes;
+        t.size = c.size;
+        const got = try capture(a, imageRoute, .{ a, "{\"lora_start_steps\":[1]}", e });
+        defer a.free(got);
+        try testing.expect(std.mem.startsWith(u8, got, c.status));
+        try testing.expectEqual(c.status[9] == '4', std.mem.indexOf(u8, got, "'lora_start_steps'") != null);
+    }
 }
 
 // Uploads past what the model takes are counted, so its own refusal names them, and never decoded.

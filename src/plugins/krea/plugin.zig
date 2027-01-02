@@ -28,6 +28,7 @@ pub const table = abi.MediaTable{
     .unload = &unload,
     .set_loras = &setLoras,
     .step = &step,
+    .lora_start_steps = true,
     .encode = &encode,
 };
 
@@ -107,11 +108,15 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
     const w = image_request.clamp16(j.req_w);
     const h = image_request.clamp16(j.req_h);
     const steps = if (j.steps != 0) j.steps else d.steps;
+    if (j.loraStartRefusal(req, steps)) |v| return v;
+    var sched = e.loras.schedule(j.loraStarts());
+    defer if (sched != null) e.loras.reattach(e.dit());
     var opts: krea.GenOpts = .{
         .cond_gain = j.cond_gain,
         .cond_weights = j.condWeights(),
         .guidance_scale = j.guidance_scale,
         .negative_prompt = j.negative_prompt,
+        .loras = if (sched) |*l| l else null,
     };
     // Variation shares the output's latent grid: the source is cover-cropped to it, never stretched.
     const init = if (j.mode == .variation)
@@ -408,4 +413,33 @@ test "krea: live preview emits one JPEG per denoise step when opted in" {
     var pack = try MediaPack(@This()).open(arena.allocator());
     defer pack.close();
     try pack.expectLivePreview(pack.fx.body);
+}
+
+test "krea: an adapter with a start step runs from that step only" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var pack = try MediaPack(@This()).open(arena.allocator());
+    defer pack.close();
+    try pack.expectLoraStarts(arena.allocator(), "txtfusion.layerwise_blocks.0.attn.wq", 64);
+}
+
+test "krea: an adapter that joins at a later start reaches the negative prompt's text fusion" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var pack = try MediaPack(@This()).openFixture(a, try rawFixture(a));
+    defer pack.close();
+    const e: *Engine = @ptrCast(@alignCast(pack.engine));
+    const path = try pack.writeAdapter(a, "txtfusion.layerwise_blocks.0.attn.wq", 64);
+    try testing.expect(setLoras(pack.engine, .of(&.{.{ .path = .of(path), .scale = 1 }})).isOk());
+    // CFG against the prompt itself is the prompt's own run.
+    var out: [2]mlx.mlx_array = undefined;
+    for (&out, [_]f32{ 1, 3 }) |*o, scale| {
+        var sched = e.loras.schedule(&.{1}).?;
+        o.* = try e.k.generateImageOpts(a, "a red cat", 256, 256, 3, 2, .{ .guidance_scale = scale, .negative_prompt = "a red cat", .loras = &sched }, null);
+    }
+    defer for (out) |o| {
+        _ = mlx.mlx_array_free(o);
+    };
+    try ops.expectBitEqual(out[1], out[0]);
 }
