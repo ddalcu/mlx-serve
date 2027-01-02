@@ -207,6 +207,16 @@ pub const Device = struct {
     pub fn osAtLeast(self: Device, major: u16, minor: u16) bool {
         return self.os[0] > major or (self.os[0] == major and self.os[1] >= minor);
     }
+
+    /// Apple M3 Ultra: dual-die generation 15 (applegpu_g15d).
+    pub fn isM3Ultra(self: Device) bool {
+        return self.gen == 15 and self.dies == 2 and !self.phone;
+    }
+
+    /// The 512 GiB M3 Ultra profile this fork tunes for (hw.memsize = 512 GiB).
+    pub fn isM3Ultra512(self: Device) bool {
+        return self.isM3Ultra() and self.ram_bytes >= 512 << 30;
+    }
 };
 
 pub const Probes = struct {
@@ -359,6 +369,14 @@ test "deviceFrom: generation, dies, phone and the OS version from the probes" {
     try testing.expect(deviceFrom(.{ .arch = "applegpu_g18p", .os_ver = "" }).phone);
     const vm = deviceFrom(.{ .arch = "air64_v27", .os_ver = "26.2" });
     try testing.expect(vm.gen == 0 and vm.dies == 1);
+
+    const m3_ultra = deviceFrom(.{ .arch = "applegpu_g15d", .os_ver = "27.2", .nax = false, .ram_bytes = 512 << 30, .gpu_cores = 80 });
+    try testing.expectEqual(@as(u32, 15), m3_ultra.gen);
+    try testing.expectEqual(@as(u8, 2), m3_ultra.dies);
+    try testing.expect(m3_ultra.isM3Ultra() and m3_ultra.isM3Ultra512());
+    try testing.expect(!ultra.isM3Ultra());
+    try testing.expect(!deviceFrom(.{ .arch = "applegpu_g15d", .os_ver = "27.2", .ram_bytes = 256 << 30 }).isM3Ultra512());
+    try testing.expect(!deviceFrom(.{ .arch = "applegpu_g15s", .os_ver = "27.2", .ram_bytes = 512 << 30 }).isM3Ultra512());
 
     try testing.expectEqual([2]u16{ 26, 0 }, deviceFrom(.{ .arch = "", .os_ver = "26" }).os);
     try testing.expectEqual([2]u16{ 26, 2 }, deviceFrom(.{ .arch = "", .os_ver = "26.2.1" }).os);

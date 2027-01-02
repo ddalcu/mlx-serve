@@ -1,4 +1,4 @@
-//! Keeps one CPU core busy while a single request decodes with long steps on an M5 Ultra.
+//! Keeps one CPU core busy while a single request decodes with long steps on an M5 Ultra or M3 Ultra.
 //! When all cores sleep during the GPU work, macOS lowers the memory speed and a long step runs at about half speed.
 //! A short step never lets the cores sleep, and two or more decoding requests keep the memory fast on their own.
 const std = @import("std");
@@ -20,14 +20,15 @@ var spawned = std.atomic.Value(bool).init(false);
 var last_tick: ?std.Io.Timestamp = null;
 var step_ns: u64 = 0;
 
-/// True for a single decoding row with long steps on an M5 Ultra, the one chip measured. `step` is the recent step
-/// time (0 = not yet timed). `MLX_SERVE_KEEP_AWAKE=1` turns it on for every single row, `=0` turns it off.
+/// True for a single decoding row with long steps on an M5 Ultra or M3 Ultra, the chips measured. `step` is the
+/// recent step time (0 = not yet timed). `MLX_SERVE_KEEP_AWAKE=1` turns it on for every single row, `=0` turns it off.
 pub fn wanted(rows: usize, step: u64, spinning: bool, chip: []const u8, setting: ?[]const u8) bool {
     if (rows != 1) return false;
     const s = setting orelse "auto";
     if (std.mem.eql(u8, s, "0")) return false;
     if (std.mem.eql(u8, s, "1")) return true;
-    if (std.mem.indexOf(u8, chip, "M5 Ultra") == null) return false;
+    const auto_chip = std.mem.indexOf(u8, chip, "M5 Ultra") != null or std.mem.indexOf(u8, chip, "M3 Ultra") != null;
+    if (!auto_chip) return false;
     return step >= if (spinning) OFF_STEP_NS else ON_STEP_NS;
 }
 
@@ -73,11 +74,15 @@ fn spin(io: std.Io) void {
     }
 }
 
-test "keep-awake spins for one long-step row on an M5 Ultra and follows MLX_SERVE_KEEP_AWAKE" {
+test "keep-awake spins for one long-step row on an M5 Ultra or M3 Ultra and follows MLX_SERVE_KEEP_AWAKE" {
     const t = std.testing;
     const long = 45 * std.time.ns_per_ms;
     try t.expect(wanted(1, long, false, "Apple M5 Ultra", null));
     try t.expect(wanted(1, long, false, "Apple M5 Ultra", "auto"));
+    try t.expect(wanted(1, long, false, "Apple M3 Ultra", null));
+    try t.expect(wanted(1, long, false, "Apple M3 Ultra", "auto"));
+    try t.expect(!wanted(1, long, false, "Apple M3 Max", null));
+    try t.expect(!wanted(1, long, false, "Apple M3", null));
     try t.expect(!wanted(1, long, false, "Apple M5 Max", null));
     try t.expect(!wanted(1, long, false, "Apple M5", null));
     try t.expect(!wanted(1, long, false, "Apple M4 Ultra", null));

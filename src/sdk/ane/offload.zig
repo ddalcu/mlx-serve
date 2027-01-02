@@ -149,6 +149,26 @@ pub fn chipBrandString(buf: []u8) []const u8 {
     return buf[0..len];
 }
 
+/// Pure M3 Ultra predicate from the CPU brand ("Apple M3 Ultra").
+pub fn isM3UltraFrom(chip: []const u8) bool {
+    return std.mem.indexOf(u8, chip, "M3 Ultra") != null;
+}
+
+/// Whether this process runs on an M3 Ultra (sysctl only: safe on any thread, no MLX calls).
+pub fn isM3Ultra() bool {
+    return isM3UltraFrom(chipBrand());
+}
+
+/// Pure M3 Ultra 512 GiB profile predicate (chip brand + hw.memsize >= 512 GiB).
+pub fn isM3Ultra512From(chip: []const u8, mem_bytes: u64) bool {
+    return isM3UltraFrom(chip) and mem_bytes >= 512 << 30;
+}
+
+/// Whether this process runs on the M3 Ultra 512 GiB profile (sysctl only; no MLX calls).
+pub fn isM3Ultra512() bool {
+    return isM3Ultra512From(chipBrand(), totalMemBytes());
+}
+
 /// Per-silicon default share. Every row is a MEASURED optimum of its own sweep, never interpolated (a share change
 /// needs its own A/B):
 ///   M4 Max: 0.45 (Qwen3.8-27B oQ4e: 0.40/0.45/0.50 ranked 305/311/297 at 16k — rollover at 0.50).
@@ -1882,6 +1902,15 @@ test "quantizeRowsInt8: round-trip, per-row scales, zero row" {
             try testing.expect(@abs(deq - w[i * 4 + j]) <= rq.s[i] * 0.5 + 1e-9);
         }
     }
+}
+
+test "isM3UltraFrom/isM3Ultra512From: M3 Ultra 512 GiB only" {
+    try std.testing.expect(isM3UltraFrom("Apple M3 Ultra"));
+    try std.testing.expect(isM3Ultra512From("Apple M3 Ultra", 512 << 30));
+    try std.testing.expect(!isM3Ultra512From("Apple M3 Ultra", 256 << 30));
+    try std.testing.expect(!isM3Ultra512From("Apple M3 Max", 512 << 30));
+    try std.testing.expect(!isM3Ultra512From("Apple M5 Ultra", 512 << 30));
+    try std.testing.expect(!isM3Ultra512From("", 512 << 30));
 }
 
 test "solveShare: lands on the four measured optima, clamps, degenerate probe = default" {

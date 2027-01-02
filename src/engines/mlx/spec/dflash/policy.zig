@@ -9,6 +9,14 @@
 const std = @import("std");
 
 const spec_rounds = @import("../../../../sdk/spec/rounds.zig");
+const offload = @import("../../../../sdk/ane/offload.zig");
+
+fn envF32(name: [*:0]const u8, def: f32) f32 {
+    if (std.c.getenv(name)) |v| {
+        if (std.fmt.parseFloat(f32, std.mem.span(v))) |f| return f else |_| {}
+    }
+    return def;
+}
 
 pub const MAX_ROWS = spec_rounds.MAX_ROWS;
 pub const MAX_DRAFTS = spec_rounds.MAX_DRAFTS;
@@ -282,18 +290,57 @@ pub fn chooseGroupRows(p: []const []const f32, costs: *const GroupCosts, drafts:
     return tokens[chosen];
 }
 
+/// Pure GroupCost linear shape: `base + per_state * states + per_row * (rows - states)` ms.
+pub fn priorCostMs(states: usize, rows: usize, base_ms: f32, per_state_ms: f32, per_row_ms: f32) f32 {
+    return base_ms + per_state_ms * @as(f32, @floatFromInt(states)) + per_row_ms * @as(f32, @floatFromInt(rows -| states));
+}
+
 /// What a DSpark group round's verify costs: `base + per_state * states + per_row * (rows - states)` ms, one row a slot
-/// being the group's plain step. Fitted on an M5 Ultra (`DSV41_GROUP`), scaled by what this machine's rounds took: slowly,
-/// and by at most a quarter per sample (`PlainCost`'s rule).
+/// being the group's plain step. Fitted on an M5 Ultra (`DSV41_GROUP`); the M3 Ultra profile starts from the same shape
+/// and the initial scale is seeded from the machine's measured plain step (`seedFromPlain`), then refined by verify
+/// samples (slowly, at most a quarter per sample). `MLX_DSPARK_GROUP_BASE_MS`, `MLX_DSPARK_GROUP_PER_STATE_MS` and
+/// `MLX_DSPARK_PER_ROW` override the fitted coefficients after a quiet-machine calibration
+/// (`scripts/calibrate-dspark-cost.py`).
 pub const GroupCost = struct {
     const BASE: f32 = 12;
     const PER_STATE: f32 = 4.6;
     const PER_ROW: f32 = 4.4;
+    const M3_ULTRA_BASE: f32 = 18.0;
+    const M3_ULTRA_PER_STATE: f32 = 5.0;
+    const M3_ULTRA_PER_ROW: f32 = 1.40;
 
     scale: f32 = 1,
+    /// True once seeded from a measured plain step or a verify sample; later seeds never overwrite learned scale.
+    seeded: bool = false,
+
+    fn base() f32 {
+        const d: f32 = if (offload.isM3Ultra()) M3_ULTRA_BASE else BASE;
+        return envF32("MLX_DSPARK_GROUP_BASE_MS", d);
+    }
+
+    fn perState() f32 {
+        const d: f32 = if (offload.isM3Ultra()) M3_ULTRA_PER_STATE else PER_STATE;
+        return envF32("MLX_DSPARK_GROUP_PER_STATE_MS", d);
+    }
+
+    fn perRow() f32 {
+        const d: f32 = if (offload.isM3Ultra()) M3_ULTRA_PER_ROW else PER_ROW;
+        return envF32("MLX_DSPARK_PER_ROW", d);
+    }
 
     fn prior(states: usize, rows: usize) f32 {
-        return BASE + PER_STATE * @as(f32, @floatFromInt(states)) + PER_ROW * @as(f32, @floatFromInt(rows -| states));
+        return priorCostMs(states, rows, base(), perState(), perRow());
+    }
+
+    /// Seed the prior's machine scale from the model's measured plain step (the DSpark solo ladder's normalizer).
+    /// A value still equal to the unmeasured prior leaves the seed open, so the first group tick before any plain
+    /// sample does not lock the generic scale; once a real measurement seeds it (or `sample` runs), it stays.
+    pub fn seedFromPlain(self: *GroupCost, plain_ms: f32) void {
+        if (self.seeded) return;
+        if (!std.math.isFinite(plain_ms) or plain_ms <= 0) return;
+        if (plain_ms == PRIOR_PLAIN_MS) return;
+        self.scale = std.math.clamp(plain_ms / PRIOR_PLAIN_MS, 0.25, 4.0);
+        self.seeded = true;
     }
 
     pub fn ms(self: *const GroupCost, states: usize, rows: usize) f32 {
@@ -315,6 +362,7 @@ pub const GroupCost = struct {
     /// A verify of `rows` rows over `states` slots took `took` ms.
     pub fn sample(self: *GroupCost, states: usize, rows: usize, took: f32) void {
         if (!std.math.isFinite(took) or took <= 0) return;
+        self.seeded = true;
         const want = took / prior(states, rows);
         self.scale += 0.1 * (std.math.clamp(want, self.scale * 0.8, self.scale * 1.25) - self.scale);
     }
@@ -712,6 +760,23 @@ test "GroupCost: rows and states cost more, and a slower machine's rounds scale 
     cost.sample(2, 4, std.math.nan(f32));
     cost.sample(2, 4, 1e9);
     try testing.expect(cost.scale <= 2.5);
+}
+
+test "GroupCost: seeds its prior scale from the measured plain step once, then verify samples own it" {
+    var c: GroupCost = .{};
+    c.seedFromPlain(8.85);
+    try testing.expectApproxEqAbs(@as(f32, 0.5), c.scale, 1e-4);
+    c.seedFromPlain(40.0);
+    try testing.expectApproxEqAbs(@as(f32, 0.5), c.scale, 1e-4);
+    var nan: GroupCost = .{};
+    nan.seedFromPlain(std.math.nan(f32));
+    try testing.expectEqual(@as(f32, 1), nan.scale);
+    var later: GroupCost = .{};
+    later.seedFromPlain(PRIOR_PLAIN_MS);
+    later.seedFromPlain(8.85);
+    try testing.expectApproxEqAbs(@as(f32, 0.5), later.scale, 1e-4);
+    try testing.expectApproxEqAbs(@as(f32, 18.0 + 5.0 * 2 + 1.4 * 2), priorCostMs(2, 4, 18.0, 5.0, 1.4), 1e-4);
+    try testing.expectApproxEqAbs(@as(f32, 18.0 + 5.0 * 3), priorCostMs(3, 3, 18.0, 5.0, 1.4), 1e-4);
 }
 
 const WARM: f32 = 10;

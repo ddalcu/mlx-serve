@@ -584,6 +584,9 @@ pub const ModelConfig = struct {
     /// `generate.effectivePrefillChunk` all read THIS field, so the bill and the
     /// forward can never disagree. Explicit `--prefill-chunk` still wins.
     pinned_prefill_chunk: u32 = 0,
+    /// Machine-profile override for the prompt chunk cap (`prefillChunkMax`); 0 = the arch default. Stamped at
+    /// parse/load for the M3 Ultra 512 GiB profile (DeepSeek-V4.1's 8192 -> 16384).
+    prefill_chunk_max_override: u32 = 0,
     /// The widest prompt pass a model that sizes its own passes pinned (`ModelTable.passes`, `passWidest`), from the same
     /// share as `pinned_prefill_chunk` (which it then is); `cappedPrefillChunk` returns it uncapped and each prompt is
     /// cut as the model says (`passPrefillChunk`). 0 = the engine's ladder and its cap.
@@ -1052,7 +1055,19 @@ pub const ModelConfig = struct {
     /// chunk replays a window through its decoder layers, reading their whole expert banks, and fuller expert tiles
     /// pay; past 8192 its per-row costs grow).
     pub fn prefillChunkMax(self: *const ModelConfig) u32 {
+        if (self.prefill_chunk_max_override != 0) return self.prefill_chunk_max_override;
         return if (self.isDsv41()) 8192 else 0;
+    }
+
+    /// DeepSeek-V4.1's prompt-chunk cap: 8192 on the generic profile; the M3 Ultra 512 GiB profile opens the
+    /// 16384 rung (`WIDE_PREFILL_CHUNK`) so the 512 GiB box can amortize per-chunk overhead when memory allows.
+    pub fn dsv41PrefillChunkMaxFor(m3_ultra_512: bool) u32 {
+        return if (m3_ultra_512) 16384 else 8192;
+    }
+
+    /// Stamp machine-profile defaults after parse/load. Generic machines keep every arch default.
+    pub fn applyMachineProfile(self: *ModelConfig, m3_ultra_512: bool) void {
+        if (m3_ultra_512 and self.isDsv41()) self.prefill_chunk_max_override = dsv41PrefillChunkMaxFor(true);
     }
 
     /// `width` no wider than `prefillChunkMax`, an explicit `--prefill-chunk` included. A model that sizes its own
@@ -9700,6 +9715,20 @@ test "parseConfigFromJson: --config-overrides replaces scalars and arrays, creat
     try testing.expectEqual(@as(u32, 3), clean.ngram_size);
     try testing.expectEqual([3]u32{ 11, 11, 10 }, clean.mrope_section);
     try testing.expect(!clean.rope_yarn);
+}
+
+test "ModelConfig.applyMachineProfile: M3 Ultra 512 opens DeepSeek-V4.1's 16384 chunk rung, others keep 8192" {
+    const t = std.testing;
+    var c: ModelConfig = .{ .model_type = "deepseek_v41" };
+    try t.expectEqual(@as(u32, 8192), c.prefillChunkMax());
+    c.applyMachineProfile(false);
+    try t.expectEqual(@as(u32, 8192), c.prefillChunkMax());
+    c.applyMachineProfile(true);
+    try t.expectEqual(@as(u32, 16384), c.prefillChunkMax());
+    try t.expectEqual(@as(usize, 16384), c.cappedPrefillChunk(32768));
+    var other: ModelConfig = .{ .model_type = "qwen4_exp" };
+    other.applyMachineProfile(true);
+    try t.expectEqual(@as(u32, 0), other.prefillChunkMax());
 }
 
 test "ModelConfig.longCtxGated: the long-context blast radius is ONE predicate, qwen4_exp only" {

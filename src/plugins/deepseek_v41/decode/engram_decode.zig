@@ -17,6 +17,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const offload = @import("../../../sdk/ane/offload.zig");
 
 /// The LRU's bytes in MiB (`MLX_SERVE_DSV41_ENGRAM_LRU_MB`), set at load.
 /// This file's process state, one copy across `-Dunits` units.
@@ -32,7 +33,15 @@ pub inline fn ps() *State {
     return shared_state.get();
 }
 pub const default_mb: u32 = 256;
-pub const max_mb: u32 = 16384;
+/// The M3 Ultra 512 GiB profile keeps 16 GiB of Engram rows in RAM by default (512 GiB headroom allows it).
+pub const m3_ultra_default_mb: u32 = 16384;
+/// Raised from 16 GiB so a 512 GiB machine can pin up to 128 GiB of Engram rows when configured.
+pub const max_mb: u32 = 131072;
+
+/// The default LRU size for this machine: 16 GiB on the M3 Ultra 512 GiB profile, otherwise `default_mb`.
+pub fn defaultMb() u32 {
+    return if (offload.isM3Ultra512()) m3_ultra_default_mb else default_mb;
+}
 /// The decode reads' pool (the caller reads beside it).
 pub const pool_threads = 64;
 /// The most ids one early read takes (engram.zig's `MAX_COLS`), and the tables it may serve.
@@ -43,10 +52,10 @@ pub const max_part = 512;
 
 pub const Error = error{EngramLruSetting};
 
-/// `value`: null or empty `default_mb`; a whole number of MiB in [1, `max_mb`]; anything else refused by name.
+/// `value`: null or empty `defaultMb()`; a whole number of MiB in [1, `max_mb`]; anything else refused by name.
 pub fn parseMb(value: ?[]const u8) Error!u32 {
-    const v = value orelse return default_mb;
-    if (v.len == 0) return default_mb;
+    const v = value orelse return defaultMb();
+    if (v.len == 0) return defaultMb();
     const n = std.fmt.parseInt(u32, v, 10) catch return error.EngramLruSetting;
     if (n == 0 or n > max_mb) return error.EngramLruSetting;
     return n;
@@ -56,7 +65,7 @@ pub fn parseMb(value: ?[]const u8) Error!u32 {
 /// names, read here because the bill runs before the load sets `lru_mb`; a refused value bills the default (the load
 /// refuses it by name).
 pub fn billBytes(setting: ?[]const u8) u64 {
-    return @as(u64, parseMb(setting) catch default_mb) << 20;
+    return @as(u64, parseMb(setting) catch defaultMb()) << 20;
 }
 
 /// A pthread mutex: the LRU's users are the prefetch threads, GCD workers and the model's thread, with no `Io` among them.
@@ -444,15 +453,18 @@ fn resetForTest() void {
     if (ps().lru.ready) _ = ps().lru.drop();
 }
 
-test "engram decode setting: the LRU's MiB (unset 256; 1 to 16384), anything else refused by name" {
-    try testing.expectEqual(@as(u32, 256), try parseMb(null));
-    try testing.expectEqual(@as(u32, 256), try parseMb(""));
+test "engram decode setting: the LRU's MiB (unset 256, or 16384 on M3 Ultra 512 GiB; 1 to 131072), anything else refused by name" {
+    const want_default = if (offload.isM3Ultra512()) m3_ultra_default_mb else default_mb;
+    try testing.expectEqual(want_default, try parseMb(null));
+    try testing.expectEqual(want_default, try parseMb(""));
     try testing.expectEqual(@as(u32, 1), try parseMb("1"));
     try testing.expectEqual(@as(u32, 16384), try parseMb("16384"));
-    for ([_][]const u8{ "0", "16385", "-1", "256M", " 256", "1.5" }) |v| try testing.expectError(error.EngramLruSetting, parseMb(v));
+    try testing.expectEqual(@as(u32, 65536), try parseMb("65536"));
+    try testing.expectEqual(@as(u32, 131072), try parseMb("131072"));
+    for ([_][]const u8{ "0", "131073", "-1", "256M", " 256", "1.5" }) |v| try testing.expectError(error.EngramLruSetting, parseMb(v));
     // Billed at the size its setting names, before a load sets `lru_mb`; a refused value bills the default.
     try testing.expectEqual(@as(u64, 300 << 20), billBytes("300"));
-    try testing.expectEqual(@as(u64, default_mb) << 20, billBytes("lots"));
+    try testing.expectEqual(@as(u64, want_default) << 20, billBytes("lots"));
 }
 
 test "engram decode LRU: a grid's rows taken by id across tables, the least recently used giving way, a used row kept" {

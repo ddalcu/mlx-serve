@@ -27,6 +27,7 @@ const server_mod = @import("host/http/server.zig");
 const memory_ceiling = @import("host/registry/memory_ceiling.zig");
 const ablation_api = @import("host/api/ablation.zig");
 const launchSsmCheckpointStride = @import("engines/mlx/admission/hot_cache_plan.zig").launchSsmCheckpointStride;
+const profilePrefixCacheMem = @import("engines/mlx/admission/hot_cache_plan.zig").profilePrefixCacheMem;
 const ane_lm = @import("engines/ane/lm.zig");
 const status = @import("host/status.zig");
 const model_settings_mod = @import("host/registry/model_settings.zig");
@@ -1873,6 +1874,25 @@ pub fn main(init: std.process.Init) !void {
         const gpu_dev = mlx.mlx_device_new_type(.gpu, 0);
         defer _ = mlx.mlx_device_free(gpu_dev);
         try mlx.check(mlx.mlx_set_default_device(gpu_dev));
+        const dev = @import("mlx/device.zig").device();
+        if (dev.isM3Ultra()) {
+            log.info("Device profile: {s} (gen {d}, dies {d}, {d} GPU cores, {d} GiB RAM, nax={})\n", .{
+                if (dev.isM3Ultra512()) "m3-ultra-512" else "m3-ultra",
+                dev.gen,
+                dev.dies,
+                dev.gpu_cores,
+                dev.ram_bytes >> 30,
+                dev.nax,
+            });
+            if (dev.isM3Ultra512()) {
+                const before = server_mod.launch().prefix_cache_mem_bytes;
+                const after = profilePrefixCacheMem(true, before, server_mod.launch().prefix_cache_mem_explicit);
+                if (after != before) {
+                    server_mod.launch().prefix_cache_mem_bytes = after;
+                    log.info("[hot-cache] m3-ultra-512 profile: prefix cache budget {d} -> {d} MB (--prefix-cache-mem overrides)\n", .{ before >> 20, after >> 20 });
+                }
+            }
+        }
     }
 
     // Seed MLX RNG with current wall-clock time for non-deterministic sampling
@@ -1939,6 +1959,7 @@ pub fn main(init: std.process.Init) !void {
     };
     const external_engine = @import("host/plugins/loader.zig").engineServes(model_dir);
     config_storage.* = if (external_engine) try model_mod.parseConfigLegacy(io, allocator, model_dir) else try model_mod.parseConfig(io, allocator, model_dir);
+    config_storage.applyMachineProfile(@import("mlx/device.zig").device().isM3Ultra512());
     const config = config_storage;
     if (external_engine) {
         // Legacy defaults can differ from the geometry the engine reads from the pack.
