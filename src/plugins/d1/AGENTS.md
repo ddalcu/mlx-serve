@@ -1,8 +1,8 @@
 # d1
 
 LiquidAI d1 typed decisions on `POST /v1/decisions`: the answer is a softmax over each option's token group at its
-answer slot; no new weights. D1-3B (bf16, the card's own layout, an LFM2-VL trunk) and d1-2B / d1-Omni-2B (MLX packs
-in mlx-vlm's layout, an LFM3 trunk, `d1_attention: set`). Oracles: `tests/dump_d1_fixtures.py` (D1-3B),
+answer slot; no new weights. D1-3B (bf16 in the card's own layout, fp16 and 8-bit MLX packs; an LFM2-VL trunk) and
+d1-2B / d1-Omni-2B (MLX packs in mlx-vlm's layout, an LFM3 trunk, `d1_attention: set`). Oracles: `tests/dump_d1_fixtures.py` (D1-3B),
 `tests/dump_d1_set_fixtures.py` (set attention on lfm3's tiny pack), mlx-vlm's `d1_lfm3_vl` (d1-2B's prompt).
 
 ## Files
@@ -11,16 +11,21 @@ in mlx-vlm's layout, an LFM3 trunk, `d1_attention: set`). Oracles: `tests/dump_d
   `DownloadManager.markerModelType`), bills.
 - `d1.zig`: the questions, the prompt (state block, question text, option codes), the readout groups, the answers,
   the engine (both variants).
+- `pictures.zig`: D1-3B's pictures (cap, tiles, markup) and its tower, `../lfm2/vision.zig`.
 - `set.zig`: d1-2B's set mask and row forward, calibration, number grids, `plain` escaping, slot markers.
 
 ## Request contract
 `{"state", "questions": {id: {"type", "instructions", "criteria"}}}` (`sdk/decision/job.zig`); noul, choice, score on
 both; d1-2B adds `"multiple": true` on a choice and `number` with a `range` (estimate). `text`, `date`, `box(es)`, a
-number read without a range, `audio`/`video(s)`, and `images` on D1-3B are refused by name. d1-2B takes up to 16
-`images` (base64 or data URIs).
+number read without a range and `audio`/`video(s)` are refused by name. Both take up to 16 `images` (base64 or data
+URIs); a pack whose weights hold no tower refuses them. Their headers are checked before any pixel is decoded
+(200:1, 64 MP each, 128 MP a request); LiquidAI's reference has no such bound.
 
 ## Rules
 - D1-3B: the state runs once (`dtrunk.scoreBranches`); each question from its snapshot, read at the LM head.
+- D1-3B's pictures head the user turn, in the prefix every question shares. Their processor resamples BICUBIC
+  (`processor_config.json` `resample: 3`) after a 1024x1024-pixel cap; LFM2-VL chat stays bilinear, so its
+  `appendLfm2Tiles` is not reused. A null state beside pictures writes no `QUESTION:` header.
 - d1-2B: the state and up to `d1_set_size` questions share ONE row. `mask_add` reaches the full layers only
   (`Forward.mask_add_global_only`): sliding layers keep their causal band, conv layers stay causal. A lone question
   gets no mask (bidirectional), as the reference does. The state reads the questions, so nothing is cached across rows.
@@ -36,4 +41,5 @@ number read without a range, `audio`/`video(s)`, and `images` on D1-3B are refus
 ## Fixtures
 - `conformanceFixture`: two LFM2 layers (gated conv, attention) at 128 under an LFM2-VL config with D1-3B's
   `auto_map`, byte tokenizer; choice and score questions (bytes hold no single-token "yes").
+- `visionFixture`: the same trunk with a one-layer f16 tower, the projector and the picture markers.
 - `fixtures/set/`: a packed and a lone row's hidden states from mlx-vlm's set masks over lfm3's tiny pack.

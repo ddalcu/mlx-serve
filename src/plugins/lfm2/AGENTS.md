@@ -10,7 +10,8 @@ Owns every `lfm2*` model_type (the engine's prefix rule): `lfm2` (LFM2 / LFM2.5 
 - `reader.zig`, `json.zig`: the load's tensor reader and the config reader (shared with the other misc plugins).
 - `proof.zig` (+ `proof_test.zig`): the proof harness (`Twin`, `hostLogits`, the `Gguf` file writer); the lfm2 proofs
   replay frozen tapes (`fixtures/`).
-- `vision.zig`, `media.zig`: the engine's tower and its rows (behind media hooks).
+- `vision.zig`, `media.zig`: the engine's tower and its rows (behind media hooks); `d1` runs the tower on its own
+  pictures through `Geometry`, so `vision.zig` may not import `sdk/config/model.zig` (it reaches the engine).
 
 ## Facts the table declares
 - `trunk_weight` hands drafters the table and head.
