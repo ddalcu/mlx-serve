@@ -235,7 +235,7 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
         p[k] = probs[k][0..avail];
     }
     const cost = &xfm.dspark_group_cost;
-    cost.seedFromPlain(xfm.dspark_plain.ms);
+    if (@import("../../../sdk/ane/offload.zig").isM3Ultra()) cost.seedFromPlain(xfm.dspark_plain.ms);
     var costs = cost.costs(n);
     if (n_stage > 0) for (n..costs.len) |rr| {
         costs[rr] += draft_ms;

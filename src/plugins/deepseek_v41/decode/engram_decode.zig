@@ -36,7 +36,9 @@ pub const default_mb: u32 = 256;
 /// The M3 Ultra 512 GiB profile keeps 16 GiB of Engram rows in RAM by default (512 GiB headroom allows it).
 pub const m3_ultra_default_mb: u32 = 16384;
 /// Raised from 16 GiB so a 512 GiB machine can pin up to 128 GiB of Engram rows when configured.
-pub const max_mb: u32 = 131072;
+fn maxMb(m3_512: bool) u32 {
+    return if (m3_512) 131072 else 16384;
+}
 
 /// The default LRU size for this machine: 16 GiB on the M3 Ultra 512 GiB profile, otherwise `default_mb`.
 pub fn defaultMb() u32 {
@@ -52,12 +54,12 @@ pub const max_part = 512;
 
 pub const Error = error{EngramLruSetting};
 
-/// `value`: null or empty `defaultMb()`; a whole number of MiB in [1, `max_mb`]; anything else refused by name.
+/// `value`: null or empty `defaultMb()`; a whole number of MiB in [1, `maxMb`]; anything else refused by name.
 pub fn parseMb(value: ?[]const u8) Error!u32 {
     const v = value orelse return defaultMb();
     if (v.len == 0) return defaultMb();
     const n = std.fmt.parseInt(u32, v, 10) catch return error.EngramLruSetting;
-    if (n == 0 or n > max_mb) return error.EngramLruSetting;
+    if (n == 0 or n > maxMb(offload.isM3Ultra512())) return error.EngramLruSetting;
     return n;
 }
 
@@ -459,8 +461,11 @@ test "engram decode setting: the LRU's MiB (unset 256, or 16384 on M3 Ultra 512 
     try testing.expectEqual(want_default, try parseMb(""));
     try testing.expectEqual(@as(u32, 1), try parseMb("1"));
     try testing.expectEqual(@as(u32, 16384), try parseMb("16384"));
-    try testing.expectEqual(@as(u32, 65536), try parseMb("65536"));
-    try testing.expectEqual(@as(u32, 131072), try parseMb("131072"));
+    try testing.expectEqual(@as(u32, 16384), maxMb(false));
+    try testing.expectEqual(@as(u32, 131072), maxMb(true));
+    if (offload.isM3Ultra512()) {
+        try testing.expectEqual(@as(u32, 131072), try parseMb("131072"));
+    } else try testing.expectError(error.EngramLruSetting, parseMb("16385"));
     for ([_][]const u8{ "0", "131073", "-1", "256M", " 256", "1.5" }) |v| try testing.expectError(error.EngramLruSetting, parseMb(v));
     // Billed at the size its setting names, before a load sets `lru_mb`; a refused value bills the default.
     try testing.expectEqual(@as(u64, 300 << 20), billBytes("300"));

@@ -3346,7 +3346,7 @@ const AttnSoftmax = struct {
 /// [0, wp + L)) then its picks (absent below 0); window [wp + L, HD], compressed rows [nc, HD], picks [L, K]
 /// (a 9-int `meta` stands in at K = 0), meta (wp, W, wp + L, K, H, HD, p0, L, o_groups).
 const Gathered = struct {
-    pub const Params = struct { wp: usize = 100, nc: usize = 700, p0: usize = 40, grouped: bool = false, og: usize = 8 };
+    pub const Params = struct { wp: usize = 100, nc: usize = 700, p0: usize = 40, sg: bool = false, grouped: bool = false, og: usize = 8 };
 
     fn ok(s: Shape) bool {
         return s.rows > 0 and s.n == HEADS and s.k % 64 == 0 and WINDOW + s.k <= 1024;
@@ -3488,7 +3488,7 @@ const AttnQkT = struct {
         var args: [5]A = undefined;
         args[0] = try r2.input(act, k.ins[0].dims[0..3], qr);
         for (args[1..], k.ins[1..5]) |*x, in| x.* = try r2.input(in.dt, in.dims[0..in.nd], in.v);
-        try r2.launch(&qk_l, AttnQk.geometry(.{}, k.shape).?, &args);
+        try r2.launch(if (k.p.sg) &qk_sg_l else &qk_l, AttnQk.geometry(.{}, k.shape).?, &args);
         return k.arena.allocator().dupe(u8, r2.outputBytes());
     }
 };
@@ -3562,13 +3562,13 @@ const AttnPv = struct {
 
     pub fn geometry(p: Params, s: Shape) ?metal.Geometry {
         if (!Gathered.ok(s) or (p.grouped and s.n % p.og != 0)) return null;
-        var g = metal.Geometry{ .grid = .{ HD / 128 * 128, ci(s.rows), 1 }, .tg = .{ 128, 1, 1 } };
+        var g = metal.Geometry{ .grid = .{ if (p.sg) HD / 64 * 128 else HD / 128 * 128, ci(s.rows), 1 }, .tg = .{ 128, 1, 1 } };
         if (p.grouped) g.out(&.{ ci(p.og), ci(s.rows), ci(s.n / p.og * HD) }, act) else g.out(&.{ ci(s.rows), ci(s.n), HD }, act);
         g.int("HS", s.n / 4);
         g.int("GROUPED", @intFromBool(p.grouped));
         g.int("RD", RD);
         g.dtype("T", act);
-        g.dtype("PT", .float16);
+        g.dtype("PT", if (p.sg) act else .float16);
         g.dtype("OT", act);
         return g;
     }
@@ -3577,7 +3577,7 @@ const AttnPv = struct {
         const L = k.shape.rows;
         const H = k.shape.n;
         const NK = WINDOW + k.shape.k;
-        const p = try k.add(.float16, &.{ L, H, NK });
+        const p = try k.add(if (k.p.sg) act else .float16, &.{ L, H, NK });
         kit.uniform(rng, p, 0, 2.0 / @as(f64, @floatFromInt(NK)));
         try Gathered.addKeys(k, rng);
         const periods = try k.add(.float32, &.{RD / 2});
@@ -4421,6 +4421,9 @@ const softmax_l = launch("dsv41_attn_softmax", &.{ "lw", "lc", "topk", "sink", "
 const qk_l = metal.Launch{ .name = "dsv41_attn_qk", .inputs = &.{ "q", "kw", "comp", "picks", "meta" }, .outputs = &.{"s"}, .source = v41.ATTN_QK_SOURCE, .header = v41.MPP_HEADER, .tg_bytes = 2 * 64 * 64 * 2, .offline = false, .min_gen = 17 };
 const sm_l = metal.Launch{ .name = "dsv41_attn_sm", .inputs = &.{ "s", "picks", "sink", "meta", "scal" }, .outputs = &.{"p"}, .source = v41.ATTN_SM_SOURCE, .tg_bytes = 0, .offline = false, .min_gen = 17 };
 const pv_l = metal.Launch{ .name = "dsv41_attn_pv", .inputs = &.{ "p", "kw", "comp", "picks", "meta", "periods" }, .outputs = &.{"o"}, .source = v41.ATTN_PV_SOURCE, .header = v41.MPP_HEADER, .tg_bytes = 2 * 32 * 128 * 2, .offline = false, .min_gen = 17 };
+const qk_sg_l = launch("dsv41_attn_qk_sg", qk_l.inputs, qk_l.outputs, v41.ATTN_QK_SG_SOURCE, "", 17408, 1024, false);
+const qk_t_sg_l = launch("dsv41_attn_qk_t_sg", qk_t_l.inputs, qk_t_l.outputs, v41.ATTN_QK_T_SG_SOURCE, "", 17408, 1024, false);
+const pv_sg_l = launch("dsv41_attn_pv64_sg", pv_l.inputs, pv_l.outputs, v41.ATTN_PV64_SG_SOURCE, "", 9216, 1024, false);
 const gu_l = launch("dsv41_moe_gu", moe_gu_ins, &.{"out"}, v41.MOE_GU_SOURCE, v41.MOE_HEADER, 0, 1024, false);
 
 /// The GGUF decode MoE kernels at a routed type, as `gguf.pluginKernel` builds them.
@@ -5178,6 +5181,32 @@ fn registerStreamed(set: *kc.Set) !void {
         .replaces = "attn_qk over the whole roped heads",
         .served = gather_served,
     });
+    try kit.add(set, AttnQk, &qk_sg_l, .{ .sg = true }, .{
+        .name = "dsv41 attn_qk_sg",
+        .accum = .f32,
+        .depth = depthHd,
+        .out = .f32,
+        .served = gather_served,
+    });
+    try kit.add(set, AttnQkT, &qk_t_sg_l, .{ .sg = true }, .{
+        .name = "dsv41 attn_qk_t_sg",
+        .accum = .f32,
+        .depth = depthHd,
+        .out = .f32,
+        .served = gather_served,
+        .replaces = "attn_qk_sg over the whole roped heads",
+    });
+    inline for (.{ false, true }) |grouped| {
+        try kit.add(set, AttnPv, &pv_sg_l, .{ .sg = true, .grouped = grouped }, .{
+            .name = if (grouped) "dsv41 attn_pv64_sg grouped" else "dsv41 attn_pv64_sg",
+            .accum = .f32,
+            .depth = depthGather,
+            .out = .bf16,
+            .served = gather_served,
+            .ops = if (grouped) 4 else 0,
+            .sums = if (grouped) .{ .f16 = 0, .bf16 = 0, .exact = false, .why = "the rotation after the sums rounds in f32; the plain arm proves the sums" } else .{},
+        });
+    }
     const expand_served: []const Shape = &.{ .{ .rows = 17, .n = DIM, .k = HC }, .{ .rows = 64, .n = DIM, .k = HC } };
     try kit.add(set, ExpandInto, &expand_into_l, .{}, .{
         .name = "dsv41 hc_expand_into (the new stream into a region)",

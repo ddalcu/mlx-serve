@@ -443,7 +443,8 @@ fn slice(sc: *dsv41.Scope, x: A, axis: usize, lo: usize, hi: usize) !A {
 /// The shipped rope + QAT kernel (the contract's launch of it) on the rows of `x`.
 fn rope(sc: *dsv41.Scope, rig: *metal.Rig, x: A, p: c41.RopeTail.Params, periods: A) !A {
     const shape: Shape = .{ .rows = dim(x, 0), .n = 1, .k = dim(x, 1) };
-    const off = try sc.ints(&.{p.off}, &.{});
+    // The kernel indexes off[0] even when PER_ROW is false.
+    const off = try sc.ints(&.{p.off}, &.{1});
     const scal = try sc.keep(mlx.mlx_array_new_data(&[_]f32{@floatCast(p.scal)}, &[_]c_int{1}, 1, .float32));
     try rig.launch(&c41.rope_l, c41.RopeTail.geometry(p, shape).?, &.{ x, periods, off, scal });
     return sc.keep(sc.out(rig.output(0)));

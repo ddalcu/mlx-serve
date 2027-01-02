@@ -28,20 +28,6 @@ RESTART_DELAY=${MLX_RESTART_DELAY:-3}
 KV=${MLX_KV_QUANT:-8}
 EXTRA=${MLX_EXTRA_ARGS:-}
 
-args() {
-	printf "%s\n" \
-		--model "$MODEL" --serve --port "$PORT" --host 0.0.0.0 \
-		--log-level info --model-dir "$MODEL_DIR" --metrics \
-		--pld --pld-draft-len 5 --pld-key-len 3 --dspark --no-w8a8 \
-		--max-concurrent "${MLX_MAX_CONCURRENT:-4}" \
-		--kv-quant "$KV" \
-		--prefix-cache-entries "${MLX_PREFIX_CACHE_ENTRIES:-32}" \
-		--prefix-cache-disk "${MLX_PREFIX_CACHE_DISK:-1}" \
-		$EXTRA \
-		${MLX_WARMUP_FULL:+--warmup-full} \
-		"$@"
-}
-
 run_child() {
 	cd "$REPO" || exit 1
 	export PATH=/opt/homebrew/bin:/opt/homebrew/sbin:$PATH
@@ -49,8 +35,19 @@ run_child() {
 		echo "[mlx-serve-m3-ultra] binary not found: $BIN (build with: cd $REPO && zig build -Doptimize=ReleaseFast -Dtarget-m3ultra --prefix zig-out-m3)" >&2
 		return 1
 	fi
-	# shellcheck disable=SC2046
-	exec "$BIN" $(args "$@")
+	set -f
+	if [ "${MLX_WARMUP_FULL:-0}" = 1 ]; then set -- --warmup-full "$@"; fi
+	# Only EXTRA is a whitespace-separated list of flags.
+	# shellcheck disable=SC2086
+	exec "$BIN" \
+		--model "$MODEL" --serve --port "$PORT" --host 0.0.0.0 \
+		--log-level info --model-dir "$MODEL_DIR" --metrics \
+		--pld --pld-draft-len 5 --pld-key-len 3 --dspark --no-w8a8 \
+		--max-concurrent "${MLX_MAX_CONCURRENT:-4}" \
+		--kv-quant "$KV" \
+		--prefix-cache-entries "${MLX_PREFIX_CACHE_ENTRIES:-32}" \
+		--prefix-cache-disk "${MLX_PREFIX_CACHE_DISK:-1}" \
+		$EXTRA "$@"
 }
 
 running() { [ -s "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null; }

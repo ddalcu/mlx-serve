@@ -314,14 +314,18 @@ pub const GroupCost = struct {
     /// True once seeded from a measured plain step or a verify sample; later seeds never overwrite learned scale.
     seeded: bool = false,
 
+    fn coefficient(comptime name: @EnumLiteral(), fallback: f32) f32 {
+        const str = @import("../../../../env.zig").span(name) orelse return fallback;
+        const v = std.fmt.parseFloat(f32, str) catch return fallback;
+        return if (std.math.isFinite(v) and v > 0) v else fallback;
+    }
+
     fn base() f32 {
-        const d: f32 = if (offload.isM3Ultra()) M3_ULTRA_BASE else BASE;
-        return envF32("MLX_DSPARK_GROUP_BASE_MS", d);
+        return if (offload.isM3Ultra()) coefficient(.MLX_DSPARK_GROUP_BASE_MS, M3_ULTRA_BASE) else BASE;
     }
 
     fn perState() f32 {
-        const d: f32 = if (offload.isM3Ultra()) M3_ULTRA_PER_STATE else PER_STATE;
-        return envF32("MLX_DSPARK_GROUP_PER_STATE_MS", d);
+        return if (offload.isM3Ultra()) coefficient(.MLX_DSPARK_GROUP_PER_STATE_MS, M3_ULTRA_PER_STATE) else PER_STATE;
     }
 
     fn perRow() f32 {
@@ -356,7 +360,10 @@ pub const GroupCost = struct {
     /// The verify's ms by rows for a group of `states` slots (index = rows, below `states` unused).
     pub fn costs(self: *const GroupCost, states: usize) GroupCosts {
         var out: GroupCosts = @splat(0);
-        for (states..MAX_GROUP_ROWS + 1) |r| out[r] = self.ms(states, r);
+        const fixed = base();
+        const state_ms = perState();
+        const row_ms = perRow();
+        for (states..MAX_GROUP_ROWS + 1) |r| out[r] = self.scale * priorCostMs(states, r, fixed, state_ms, row_ms);
         return out;
     }
 

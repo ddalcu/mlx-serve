@@ -13,6 +13,7 @@ import json
 import os
 import platform
 import statistics
+import subprocess
 import sys
 import time
 import urllib.request
@@ -51,10 +52,10 @@ def ask(cfg, prompt, max_tokens, temperature=0, timeout=3600):
     if cfg.api_key:
         headers["Authorization"] = "Bearer " + cfg.api_key
     req = urllib.request.Request(cfg.base + "/chat/completions", data=json.dumps(body).encode(), headers=headers)
-    t0 = time.time()
+    t0 = time.perf_counter()
     with urllib.request.urlopen(req, timeout=timeout) as r:
         d = json.load(r)
-    wall = time.time() - t0
+    wall = time.perf_counter() - t0
     ti = d.get("timings") or {}
     usage = d.get("usage") or {}
     content = ((d.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
@@ -74,6 +75,12 @@ def prefill_prompt(lines):
     return "session=" + nonce() + "\n" + filler(lines) + "\n\n質問: L0427 の value は？数字だけ。"
 
 
+def snapshot():
+    return {"load": os.getloadavg(),
+            "swap": subprocess.check_output(["sysctl", "vm.swapusage"], text=True).strip(),
+            "vm_stat": subprocess.check_output(["vm_stat"], text=True)}
+
+
 def bench(cfg):
     res = {
         "label": cfg.label,
@@ -81,6 +88,9 @@ def bench(cfg):
         "base": cfg.base,
         "runs": cfg.runs,
         "host": platform.node(),
+        "before": snapshot(),
+        "server_build": cfg.server_build,
+        "server_flags": cfg.server_flags,
     }
     ask(cfg, "2+2は？数字だけ。", 16, 0)
     ask(cfg, "ref %s\n%s" % (nonce(), TEXT), 200, 0)
@@ -99,29 +109,31 @@ def bench(cfg):
     res["code_comp"] = res["code0"]["comp"]
 
     for lines, key in ((560, "prefill_10k"), (2240, "prefill_42k")):
-        r = ask(cfg, prefill_prompt(lines), 8, 0)
-        r["needle_ok"] = r["answer"] == str(value_for(427))
-        res[key] = r
+        samples = [ask(cfg, prefill_prompt(lines), 8, 0) for _ in range(cfg.runs)]
+        for r in samples:
+            r["needle_ok"] = r["answer"] == str(value_for(427))
+        res[key] = {"samples": samples, "prefill_tps": statistics.median(r["prefill_tps"] for r in samples),
+                    "needle_ok": all(r["needle_ok"] for r in samples)}
 
     def one(_):
         return ask(cfg, "ref %s\n%s" % (nonce(), CODE), 256, 0)
 
-    t0 = time.time()
-    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
-        rs = list(ex.map(one, range(4)))
-    wall = round(time.time() - t0, 2)
-    total = sum((r["comp"] or 0) for r in rs)
-    res["parallel4"] = {
-        "wall": wall,
-        "total_tokens": total,
-        "agg_tok_s": round(total / wall, 1) if wall > 0 else 0,
-        "per_stream_decode": round(statistics.mean(r["decode_tps"] for r in rs), 1),
-    }
+    samples = []
+    for _ in range(cfg.runs):
+        t0 = time.perf_counter()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+            rs = list(ex.map(one, range(4)))
+        wall = time.perf_counter() - t0
+        total = sum(r["comp"] for r in rs)
+        samples.append({"wall": wall, "total_tokens": total, "agg_tok_s": round(total / wall, 1),
+                        "per_stream_decode": round(statistics.mean(r["decode_tps"] for r in rs), 1)})
+    res["parallel4"] = {"samples": samples, "agg_tok_s": statistics.median(r["agg_tok_s"] for r in samples)}
 
     if cfg.needle:
         r = ask(cfg, prefill_prompt(6880), 8, 0)
         r["needle_ok"] = r["answer"] == str(value_for(427))
         res["needle_129k"] = r
+    res["after"] = snapshot()
     return res
 
 
@@ -134,7 +146,11 @@ def main():
     ap.add_argument("--runs", type=int, default=4)
     ap.add_argument("--needle", action="store_true", help="also run the ~129k-token needle pass")
     ap.add_argument("--out", default="")
+    ap.add_argument("--server-build", help="server commit or binary digest")
+    ap.add_argument("--server-flags", help="server tuning flags without credentials")
     cfg = ap.parse_args()
+    if cfg.runs < 1:
+        ap.error("--runs must be positive")
     result = bench(cfg)
     text = json.dumps(result, ensure_ascii=False, indent=2)
     print(text, flush=True)

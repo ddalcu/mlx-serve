@@ -1059,10 +1059,11 @@ pub const ModelConfig = struct {
         return if (self.isDsv41()) 8192 else 0;
     }
 
-    /// DeepSeek-V4.1's prompt-chunk cap: 8192 on the generic profile; the M3 Ultra 512 GiB profile opens the
-    /// 16384 rung (`WIDE_PREFILL_CHUNK`) so the 512 GiB box can amortize per-chunk overhead when memory allows.
+    /// DeepSeek-V4.1's prompt-chunk cap stays 8192 on every profile, M3 Ultra 512 GiB included: the 16384 rung
+    /// measured 4.5% slower on a 10K prompt and neutral at 42K, and the 8192 rung avoids wide-reserve misses.
     pub fn dsv41PrefillChunkMaxFor(m3_ultra_512: bool) u32 {
-        return if (m3_ultra_512) 16384 else 8192;
+        _ = m3_ultra_512;
+        return 8192;
     }
 
     /// Stamp machine-profile defaults after parse/load. Generic machines keep every arch default.
@@ -9717,15 +9718,15 @@ test "parseConfigFromJson: --config-overrides replaces scalars and arrays, creat
     try testing.expect(!clean.rope_yarn);
 }
 
-test "ModelConfig.applyMachineProfile: M3 Ultra 512 opens DeepSeek-V4.1's 16384 chunk rung, others keep 8192" {
+test "ModelConfig.applyMachineProfile: DeepSeek-V4.1 keeps its 8192 chunk rung on M3 Ultra 512" {
     const t = std.testing;
     var c: ModelConfig = .{ .model_type = "deepseek_v41" };
     try t.expectEqual(@as(u32, 8192), c.prefillChunkMax());
     c.applyMachineProfile(false);
     try t.expectEqual(@as(u32, 8192), c.prefillChunkMax());
     c.applyMachineProfile(true);
-    try t.expectEqual(@as(u32, 16384), c.prefillChunkMax());
-    try t.expectEqual(@as(usize, 16384), c.cappedPrefillChunk(32768));
+    try t.expectEqual(@as(u32, 8192), c.prefillChunkMax());
+    try t.expectEqual(@as(usize, 8192), c.cappedPrefillChunk(32768));
     var other: ModelConfig = .{ .model_type = "qwen4_exp" };
     other.applyMachineProfile(true);
     try t.expectEqual(@as(u32, 0), other.prefillChunkMax());
