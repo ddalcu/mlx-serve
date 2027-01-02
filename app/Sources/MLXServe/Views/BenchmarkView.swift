@@ -245,9 +245,9 @@ struct BenchmarkView: View {
                             if loadingModel { ProgressView().controlSize(.small) }
                             Picker("Model", selection: modelSelection) {
                                 ForEach(pickableModels) { model in
-                                    Text(model.name).font(.app(.body)).tag(model.path)
+                                    Text(model.displayLabel).font(.app(.body)).tag(model.path)
                                     if let variant = model.glpVariant(in: server.allModels) {
-                                        Text(verbatim: model.name + "+glp").font(.app(.body)).tag(variant.tag)
+                                        Text(verbatim: model.displayLabel + "+glp").font(.app(.body)).tag(variant.tag)
                                     }
                                 }
                             }
