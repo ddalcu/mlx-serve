@@ -483,9 +483,10 @@ pub const Slot = struct {
         self.allocator.destroy(self);
     }
 
+    /// Whether a tensor group looks for this prompt and keeps it. Pictures need their rows and the key of their pixels.
     pub fn tensorPrefixEligible(self: *const Slot) bool {
         return !self.skip_prefix_cache and self.full_prompt.len > 1 and self.cache_variant == 0 and
-            self.media.len == 0 and self.vision_embeddings == null and self.mrope_pos == null;
+            (self.media.len == 0) == (self.vision_embeddings == null) and self.mrope_pos == null;
     }
 
     /// What this request will ask its prefix cache for once it runs; null when it will not look there.

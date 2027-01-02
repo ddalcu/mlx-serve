@@ -107,10 +107,9 @@ pub const Worker = struct {
         var retained = false;
         defer if (!retained) driver.auxFree(w.xfm, snap);
         var info: abi.AuxSnapshotInfo = .{};
+        // A step's picture rows are gone once it ran: only the key of a plugin's own state can name them.
         if (!driver.auxDescribe(w.xfm, snap, &info).isOk() or info.size < @sizeOf(abi.AuxSnapshotInfo) or
             info.n != n or info.prefix_key != key or !std.mem.eql(u32, info.ids.slice(), st.prompt.items[0..n])) return null;
-        var actual: u64 = 0;
-        if (!driver.auxPrefixKey(w.xfm, info.ids.slice(), null, &actual).isOk() or actual != key) return null;
         const bytes = driver.auxBytes(w.xfm, snap);
         if (bytes == 0 or bytes > std.math.maxInt(i63) or mlx.errorPending()) return null;
         if (bytes > room) {

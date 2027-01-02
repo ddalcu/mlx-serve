@@ -273,8 +273,8 @@ const Hooks = struct {
         return .ok;
     }
 
-    fn prefixKey(_: *anyopaque, ids: abi.Span(u32), media: abi.Array, out: *u64) callconv(.c) Verdict {
-        if (media.ctx != null) return .refuse(.unsupported, "a prompt with media is not kept");
+    /// Of the tokens alone: the cache compares the pictures itself, by place and pixels (`Entry.media`).
+    fn prefixKey(_: *anyopaque, ids: abi.Span(u32), _: abi.Array, out: *u64) callconv(.c) Verdict {
         out.* = keyOf(ids.slice());
         return .ok;
     }

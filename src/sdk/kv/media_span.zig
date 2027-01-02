@@ -20,6 +20,11 @@ pub fn mediaSharedBound(a: []const MediaSpan, b: []const MediaSpan) usize {
     return std.math.maxInt(usize);
 }
 
+/// The rows in front of the first item, which are text; maxInt without one.
+pub fn textLen(spans: []const MediaSpan) usize {
+    return if (spans.len > 0) spans[0].start else std.math.maxInt(usize);
+}
+
 /// The spans whose rows lie inside `[0, len)`.
 pub fn spansBelow(spans: []const MediaSpan, len: usize) []const MediaSpan {
     var n: usize = 0;

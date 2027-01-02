@@ -1,4 +1,4 @@
-"""Make a nine-sublayer text benchmark from the raw NemoChonk Nano preview.
+"""Make a nine-sublayer benchmark from the raw NemoChonk Nano preview: text only, or with its vision tower (VISION=1).
 
 SRC=/path/to/NemoChonk-Nano-95B-A7B-Preview CUT=/tmp/nano-cut python3 tests/nemochonk_cut.py
 """
@@ -10,10 +10,14 @@ import shutil
 import struct
 
 
+VISION = os.environ.get("VISION") == "1"
+TOWER = ("vision_encoder.", "patch_merger.", "pre_mm_projector_norm.", "vision_language_adapter.")
+
+
 def keep(name):
     if name.startswith("layers."):
         return int(name.split(".")[1]) < 9
-    return name.startswith(("tok_embeddings.", "wide_residual_readout.", "norm.", "output."))
+    return name.startswith(("tok_embeddings.", "wide_residual_readout.", "norm.", "output.") + (TOWER if VISION else ()))
 
 
 def copy_shard(source, dest):
@@ -56,7 +60,7 @@ def main(src, cut):
     if pattern != "M-M-M*EME":
         raise ValueError("Expected the NemoChonk Nano preview layer pattern")
     params.update(hybrid_layer_pattern=pattern, n_layers=len(pattern))
-    for key in ("vision_encoder", "multimodal", "mtp"):
+    for key in ("mtp",) if VISION else ("vision_encoder", "multimodal", "mtp"):
         params.pop(key, None)
     if "sharing" in params["dsa"]:
         params["dsa"]["sharing"] = ",".join(params["dsa"]["sharing"].split(",")[:9])

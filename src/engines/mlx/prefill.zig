@@ -9,6 +9,7 @@ const model_mod = @import("../../sdk/config/model.zig");
 const prefix_cache_mod = @import("cache/prefix_cache.zig");
 const restore_dump = @import("cache/restore_dump.zig");
 const kv_disk_cache = @import("cache/ssd/disk_tier.zig");
+const media_span = @import("../../sdk/kv/media_span.zig");
 const log = @import("../../sdk/util/log.zig");
 const io_util = @import("../../sdk/util/io_util.zig");
 const plugin_driver = @import("plugin/driver.zig");
@@ -122,21 +123,21 @@ pub fn sharedCut(sch: *Scheduler, slot: *Slot, binding: prefix_cache_mod.ModuleB
     if (binding.peer == null or !startsServe(slot, binding) or !slot.tensorPrefixEligible()) return null;
     const hc = slot.prefix_cache orelse return null;
     if (!hc.ram_enabled or hc.max_entries == 0 or hc.whole_prompts) return null;
-    var shared = hc.sharedModuleStart(binding, slot.full_prompt, slot.has_tools, slot.cache.config);
+    var shared = hc.sharedModuleStart(binding, slot.full_prompt, slot.media, slot.has_tools, slot.cache.config);
     {
         sch.queue_mu.lockUncancelable(sch.io);
         defer sch.queue_mu.unlock(sch.io);
         for ([_][]const *Slot{ sch.pending.items, sch.prefilling[sch.prefilling_from..sch.n_prefilling] }) |queued| for (queued) |s| {
             if (s == slot or s.model != slot.model or s.cache_variant != slot.cache_variant or s.has_tools != slot.has_tools) continue;
-            if (s.skip_prefix_cache or s.media.len > 0 or s.vision_embeddings != null or !std.meta.eql(s.cache.config, slot.cache.config)) continue;
-            shared = @max(shared, prefix_cache_mod.sharedStart(s.full_prompt, slot.full_prompt));
+            if (!s.tensorPrefixEligible() or !std.meta.eql(s.cache.config, slot.cache.config)) continue;
+            shared = @max(shared, prefix_cache_mod.sharedStart(s.full_prompt, slot.full_prompt, media_span.mediaSharedBound(s.media, slot.media)));
         };
     }
     // The host saves this prompt that far itself.
     if (binding.xfm.plugin.?.host_prefix != null and shared >= HostPrefix.target(slot.full_prompt.len)) return null;
-    // Where the cache declines the start, the state stands one token past it, and the prompt's own boundary needs
-    // another before its last.
-    const cut = @min(shared, slot.full_prompt.len -| 3) / SHARED_GRID * SHARED_GRID;
+    // The start is read as text. Where the cache declines it, the state stands one token past it, and the prompt's own
+    // boundary needs another before its last.
+    const cut = @min(shared, media_span.textLen(slot.media), slot.full_prompt.len -| 3) / SHARED_GRID * SHARED_GRID;
     return if (cut >= restored + SHARED_MIN and fitsBesideStart(slot, cut)) cut else null;
 }
 
@@ -1018,16 +1019,20 @@ test "sumInflightGeneratedTokens sums active slots, excludes finished/cancelled/
     try testing.expectEqual(@as(u64, 0), sumInflightGeneratedTokens(active[0..]));
 }
 
-/// One rank's model for the shared-start test: it holds the prompt it was handed and how far it read it.
+/// One rank's model for the shared-start tests: it holds the prompt it was handed and how far it read it.
 const SharedFake = struct {
     const Self = @This();
-    const Snap = struct { ids: []u32 };
+    const Snap = struct { ids: []u32, pictures: u64 };
+    /// A picture's place among the tokens.
+    const picture = 9_999_999;
     const a = testing.allocator;
     prompt: []const u32 = &.{},
     capture: bool = false,
     ready: ?*Snap = null,
     n: usize = 0,
     read: usize = 0,
+    /// The picture rows it ran, hashed in their order.
+    pictures: u64 = 0,
     /// Refuses to go on inside a prompt, as a plugin in its exact mode does.
     whole: bool = false,
     /// Fails once to go on inside a prompt.
@@ -1039,10 +1044,20 @@ const SharedFake = struct {
     fn snapOf(h: plugin_abi.Handle) *Snap {
         return @ptrCast(@alignCast(h.?));
     }
-    fn make(ids: []const u32) *Snap {
+    fn make(ids: []const u32, pictures: u64) *Snap {
         const s = a.create(Snap) catch unreachable;
-        s.* = .{ .ids = a.dupe(u32, ids) catch unreachable };
+        s.* = .{ .ids = a.dupe(u32, ids) catch unreachable, .pictures = pictures };
         return s;
+    }
+    /// `from` and the rows of `media` that the pictures in `ids` take; null where there are fewer.
+    fn see(from: u64, ids: []const u32, media: plugin_abi.Array) ?u64 {
+        const k = std.mem.count(u32, ids, &.{picture});
+        if (k == 0) return from;
+        const rows = mlx.mlx_array_data_float32(.{ .ctx = media.ctx orelse return null }).?[0..mlx.mlx_array_size(.{ .ctx = media.ctx })];
+        if (rows.len < 2 * k) return null;
+        var key = from;
+        for (0..k) |i| key = std.hash.Wyhash.hash(key, std.mem.sliceAsBytes(rows[2 * i ..][0..2]));
+        return key;
     }
     fn on(_: *anyopaque) callconv(.c) bool {
         return true;
@@ -1057,6 +1072,7 @@ const SharedFake = struct {
         }
         f.prompt = prompt.slice();
         f.n = @intCast(pos);
+        if (pos == 0) f.pictures = 0;
         f.capture = capture;
         return .ok;
     }
@@ -1064,7 +1080,9 @@ const SharedFake = struct {
         const self = get(m);
         const ids = f.tokens.slice();
         if (f.positions.slice()[0] != self.n or !std.mem.eql(u32, ids, self.prompt[self.n..])) return .refuse(.failed, "wrong rows");
-        if (self.capture) self.ready = make(self.prompt[0 .. self.prompt.len - 1]);
+        const pictures = see(self.pictures, ids, f.media) orelse return .refuse(.failed, "a picture without its rows");
+        if (self.capture) self.ready = make(self.prompt[0 .. self.prompt.len - 1], see(self.pictures, ids[0 .. ids.len - 1], f.media).?);
+        self.pictures = pictures;
         self.n += ids.len;
         self.read += ids.len;
         return .ok;
@@ -1075,15 +1093,16 @@ const SharedFake = struct {
         return .ok;
     }
     fn describe(_: *anyopaque, h: plugin_abi.Handle, out: *plugin_abi.AuxSnapshotInfo) callconv(.c) plugin_abi.Verdict {
-        out.* = .{ .n = snapOf(h).ids.len, .ids = .of(snapOf(h).ids), .prefix_key = 7 };
+        out.* = .{ .n = snapOf(h).ids.len, .ids = .of(snapOf(h).ids), .prefix_key = 7 ^ snapOf(h).pictures };
         return .ok;
     }
-    fn prefixKey(_: *anyopaque, _: plugin_abi.Span(u32), _: plugin_abi.Array, out: *u64) callconv(.c) plugin_abi.Verdict {
-        out.* = 7;
+    fn prefixKey(_: *anyopaque, ids: plugin_abi.Span(u32), media: plugin_abi.Array, out: *u64) callconv(.c) plugin_abi.Verdict {
+        out.* = 7 ^ (see(0, ids.slice(), media) orelse return .refuse(.failed, "a picture without its rows"));
         return .ok;
     }
-    fn restoreAt(m: *anyopaque, _: u32, _: plugin_abi.Handle, pos: u64) callconv(.c) plugin_abi.Verdict {
+    fn restoreAt(m: *anyopaque, _: u32, h: plugin_abi.Handle, pos: u64) callconv(.c) plugin_abi.Verdict {
         get(m).n = @intCast(pos);
+        get(m).pictures = snapOf(h).pictures;
         return .ok;
     }
     fn free(_: *anyopaque, h: plugin_abi.Handle) callconv(.c) void {
@@ -1100,13 +1119,15 @@ const SharedFake = struct {
     const cache_hooks: plugin_abi.CacheHooks = .{ .aux = &hooks };
 };
 
-/// Rank one of the shared-start test: the served worker, run by rank zero's own sends.
+/// Rank one of the shared-start tests: the served worker, run by rank zero's own sends.
 const SharedRank = struct {
     const distributed = @import("cluster/distributed.zig");
     const wire = @import("../../sdk/util/wire.zig");
     worker: distributed.TensorWorker,
     held: tensor_prefix.Worker,
     msg: wire.Msg = undefined,
+    /// The tokens of a step whose picture rows are still to come.
+    ids: []const i32 = &.{},
     ack: ?wire.Msg = null,
 
     const vt: wire.Link.VTable = .{ .send_op = send, .send_now = body, .recv_op = recv, .recv_now = undefined };
@@ -1122,10 +1143,22 @@ const SharedRank = struct {
         const r = get(ctx);
         r.msg = m;
         const begins = m[0] == distributed.OP_PLUGIN_PREFIX and m[1] == @backingInt(tensor_prefix.Op.begin);
-        if (!begins and try r.worker.payloadLen(m) == 0) try r.deliver(&.{});
+        r.ids = &.{};
+        if (!begins and try r.worker.payloadLen(m) == 0 and !r.pictured()) try r.deliver(&.{});
     }
-    fn body(ctx: *const anyopaque, ids: mlx.mlx_array, _: u32) !void {
-        try get(ctx).deliver(mlx.mlx_array_data_int32(ids).?[0..mlx.mlx_array_size(ids)]);
+    /// Whether picture rows follow the step's tokens.
+    fn pictured(r: *const SharedRank) bool {
+        return r.msg[0] == distributed.OP_PLUGIN_TP and r.msg[7] >> 2 != 0;
+    }
+    fn body(ctx: *const anyopaque, x: mlx.mlx_array, _: u32) !void {
+        const r = get(ctx);
+        if (mlx.mlx_array_dtype(x) != .int32) {
+            r.worker.media = x;
+            defer r.worker.media = .{};
+            return r.deliver(r.ids);
+        }
+        const ids = mlx.mlx_array_data_int32(x).?[0..mlx.mlx_array_size(x)];
+        if (r.pictured()) r.ids = ids else try r.deliver(ids);
     }
     fn recv(ctx: *const anyopaque, _: u32) !wire.Msg {
         defer get(ctx).ack = null;
@@ -1133,10 +1166,73 @@ const SharedRank = struct {
     }
 };
 
+/// Both ranks of the shared-start tests around one cache.
+const SharedPair = struct {
+    const distributed = SharedRank.distributed;
+    table: plugin_abi.ModelTable,
+    parsed: @import("plugin/config.zig").Binding,
+    ranks: [2]SharedFake,
+    xfm: Transformer,
+    there: Transformer,
+    bounds: [2]plugin_driver.Bound,
+    rank: SharedRank,
+    peer: distributed.Peer,
+    lm: std.meta.Child(@FieldType(Slot, "model")),
+
+    fn open(p: *SharedPair) !void {
+        const a = testing.allocator;
+        p.table.name = .of("shared_fake");
+        p.table.forward = &SharedFake.forward;
+        p.table.release_slot = null;
+        p.table.cache = &SharedFake.cache_hooks;
+        p.parsed = .{ .table = &p.table, .parsed = .{ .caps = .{ .owns_decode_state = true, .whole_prompt_prefill = true, .images = true, .tensor_media = true } } };
+        p.ranks = @splat(.{});
+        p.xfm = try @import("modules/shell.zig").moduleShell(a, .{ .plugin = &p.parsed, .num_hidden_layers = 0, .hidden_size = 2, .image_token_id = SharedFake.picture }, mlx.mlx_default_cpu_stream_new());
+        for (&p.bounds, &p.ranks) |*b, *r| b.* = .{ .table = &p.table, .model = r };
+        p.there.plugin = &p.bounds[1];
+        p.there.config = p.xfm.config;
+        p.rank = .{
+            .worker = .{ .allocator = a, .config = &p.xfm.config, .bound = &p.bounds[1], .s = p.xfm.s, .base = .{ .kv = &p.xfm.cache }, .limit = 4, .prefix = &p.rank.held },
+            .held = .{ .xfm = &p.there, .allocator = a },
+        };
+        p.peer = .{ .mode = .tensor, .link = .{ .group = undefined, .rank = 0, .size = 2 }, .model = "", .split = null, .ready = true, .tensor_slots = 4, .mirror_prefix = true, .split_link = .{ .vt = &SharedRank.vt, .ctx = &p.rank, .rank = 0, .size = 2 } };
+        p.bounds[0].dist_peer = &p.peer;
+        p.xfm.plugin = &p.bounds[0];
+        p.lm.transformer = &p.xfm;
+        p.lm.config = &p.xfm.config;
+    }
+
+    fn close(p: *SharedPair) void {
+        p.xfm.plugin = null;
+        p.rank.worker.deinit();
+        p.rank.held.deinit();
+        p.xfm.deinit();
+    }
+
+    /// A request for `prompt` on rank zero, its KV cache the caller's to free.
+    fn request(p: *SharedPair, slot: *Slot, hc: *prefix_cache_mod.HotPrefixCache, prompt: []u32) !void {
+        slot.model = &p.lm;
+        slot.prefix_cache = hc;
+        slot.cache = try KVCache.init(testing.allocator, 0);
+        slot.moe_seq_offset = 0;
+        slot.full_prompt = prompt;
+        slot.vision_embeddings = null;
+        slot.mrope_pos = null;
+        slot.media = &.{};
+        slot.has_tools = false;
+        slot.skip_prefix_cache = false;
+        slot.cache_variant = 0;
+        slot.cache_key = 0;
+        slot.session = 0;
+        slot.module_start = null;
+        slot.max_tokens = 16;
+        slot.enable_mtp = false;
+        slot.ctx = .{ .cache = &slot.cache, .moe_seq_offset = &slot.moe_seq_offset, .capture_hidden = null, .vision_embeddings = null, .ssm_entries = null };
+    }
+};
+
 test "readSharedStart: the first prompt to share a start saves it on both ranks, the next one reads only its own rows" {
     const a = testing.allocator;
-    const distributed = SharedRank.distributed;
-    const plugin_config = @import("plugin/config.zig");
     const len = 9005;
     var prompts: [3][len]u32 = undefined;
     for (&prompts, 0..) |*p, k| for (p, 0..) |*id, i| {
@@ -1145,63 +1241,23 @@ test "readSharedStart: the first prompt to share a start saves it on both ranks,
     // Shared with a saved prompt, the same in a full cache, with one that waits, rank 1 failing once to go on, and
     // a plugin that goes on from no cut, and no memory for a second state.
     for ([_]enum { saved, full, waiting, hiccup, whole, tight }{ .saved, .full, .waiting, .hiccup, .whole, .tight }) |case| {
-        var table: plugin_abi.ModelTable = undefined;
-        table.name = .of("shared_fake");
-        table.forward = &SharedFake.forward;
-        table.release_slot = null;
-        table.cache = &SharedFake.cache_hooks;
-        var parsed: plugin_config.Binding = .{ .table = &table, .parsed = .{ .caps = .{ .owns_decode_state = true, .whole_prompt_prefill = true } } };
-        var ranks: [2]SharedFake = @splat(.{ .whole = case == .whole });
+        var pair: SharedPair = undefined;
+        try pair.open();
+        defer pair.close();
+        const ranks = &pair.ranks;
+        for (ranks) |*r| r.whole = case == .whole;
         ranks[1].hiccup = case == .hiccup;
         const over = case == .whole or case == .hiccup;
-        var xfm = try @import("modules/shell.zig").moduleShell(a, .{ .plugin = &parsed, .num_hidden_layers = 0 }, mlx.mlx_default_cpu_stream_new());
-        defer xfm.deinit();
-        var there: transformer_mod.Transformer = undefined;
-        var there_bound: plugin_driver.Bound = .{ .table = &table, .model = &ranks[1] };
-        there.plugin = &there_bound;
-        there.config = xfm.config;
-        var rank: SharedRank = undefined;
-        rank = .{
-            .worker = .{ .allocator = a, .config = &xfm.config, .bound = &there_bound, .s = xfm.s, .base = .{ .kv = &xfm.cache }, .limit = 4, .prefix = &rank.held },
-            .held = .{ .xfm = &there, .allocator = a },
-        };
-        defer rank.held.deinit();
-        defer rank.worker.deinit();
-        var peer: distributed.Peer = .{ .mode = .tensor, .link = .{ .group = undefined, .rank = 0, .size = 2 }, .model = "", .split = null, .ready = true, .tensor_slots = 4, .mirror_prefix = true, .split_link = .{ .vt = &SharedRank.vt, .ctx = &rank, .rank = 0, .size = 2 } };
-        var bound: plugin_driver.Bound = .{ .table = &table, .model = &ranks[0], .dist_peer = &peer };
-        xfm.plugin = &bound;
-        defer xfm.plugin = null;
-        const binding = prefix_cache_mod.ModuleBinding.init(&xfm).?;
+        const binding = prefix_cache_mod.ModuleBinding.init(&pair.xfm).?;
         var hc = prefix_cache_mod.HotPrefixCache.init(a, if (case == .full) 2 else 8);
         defer hc.deinit();
         var sch = @import("commit.zig").cacheScheduler(a);
         defer sch.pending.deinit(a);
-        var lm: std.meta.Child(@FieldType(Slot, "model")) = undefined;
-        lm.transformer = &xfm;
-        lm.config = &xfm.config;
         const fits_before = scheduler_mod.prefill_admission_fits;
         defer scheduler_mod.prefill_admission_fits = fits_before;
         scheduler_mod.prefill_admission_fits = if (case == .tight) &SharedFake.fitsOnePrompt else null;
         var slots: [3]Slot = undefined;
-        for (&slots, &prompts) |*slot, *p| {
-            slot.model = &lm;
-            slot.prefix_cache = &hc;
-            slot.cache = try KVCache.init(a, 0);
-            slot.moe_seq_offset = 0;
-            slot.full_prompt = p;
-            slot.vision_embeddings = null;
-            slot.mrope_pos = null;
-            slot.media = &.{};
-            slot.has_tools = false;
-            slot.skip_prefix_cache = false;
-            slot.cache_variant = 0;
-            slot.cache_key = 0;
-            slot.session = 0;
-            slot.module_start = null;
-            slot.max_tokens = 16;
-            slot.enable_mtp = false;
-            slot.ctx = .{ .cache = &slot.cache, .moe_seq_offset = &slot.moe_seq_offset, .capture_hidden = null, .vision_embeddings = null, .ssm_entries = null };
-        }
+        for (&slots, &prompts) |*slot, *p| try pair.request(slot, &hc, p);
         defer for (&slots) |*slot| slot.cache.deinit();
         if (case == .waiting) try sch.pending.appendSlice(a, &.{ &slots[1], &slots[2] });
 
@@ -1214,7 +1270,7 @@ test "readSharedStart: the first prompt to share a start saves it on both ranks,
         };
         for (&slots, cuts, took) |*slot, want_cut, want_took| {
             if (std.mem.indexOfScalar(*Slot, sch.pending.items, slot)) |i| _ = sch.pending.orderedRemove(i);
-            for (&ranks) |*r| r.read = 0;
+            for (ranks) |*r| r.read = 0;
             const restored = try restoreModulePrompt(&sch, slot, binding);
             try testing.expectEqual(want_took, restored);
             const cut = sharedCut(&sch, slot, binding, restored);
@@ -1225,13 +1281,13 @@ test "readSharedStart: the first prompt to share a start saves it on both ranks,
             const rest = mlx.mlx_array_new_data(slot.full_prompt[at..].ptr, &.{ 1, @intCast(len - at) }, 2, .int32);
             defer _ = mlx.mlx_array_free(rest);
             slot.ctx.no_logits = true;
-            _ = mlx.mlx_array_free(try xfm.forwardWith(&slot.ctx, rest));
+            _ = mlx.mlx_array_free(try pair.xfm.forwardWith(&slot.ctx, rest));
             slot.module_boundary = commitModuleBoundary(slot, slot.full_prompt, slot.ctx.plugin_slot, binding, &hc);
             try testing.expect(slot.module_boundary != null);
             // The token after a cut runs with the start and with the rest.
             const again: usize = if (cut) |c| (if (over) c + 1 else 1) else 0;
             for (ranks) |r| try testing.expectEqual(len - restored + again, r.read);
-            try testing.expectEqual(hc.entryCount(), rank.held.held.count());
+            try testing.expectEqual(hc.entryCount(), pair.rank.held.held.count());
         }
         try testing.expectEqual(held, hc.entryCount());
         // A cut one token short of a prompt's last would leave no boundary to save.
@@ -1247,9 +1303,137 @@ test "readSharedStart: the first prompt to share a start saves it on both ranks,
         try cutter.legacy_gen.?.generated_ids.appendSlice(a, &.{ 0, 0 });
         @import("commit.zig").settleSlotCache(&sch, cutter, false);
         try testing.expectEqual(@as(usize, 2), hc.entryCount());
-        try testing.expectEqual(hc.entryCount(), rank.held.held.count());
-        try testing.expect(!peer.failed);
+        try testing.expectEqual(hc.entryCount(), pair.rank.held.held.count());
+        try testing.expect(!pair.peer.failed);
     }
+}
+
+/// Requests whose prompts hold pictures, served one after the other on both ranks from one cache.
+const Gallery = struct {
+    const commit = @import("commit.zig");
+    const Picture = struct { at: u32, key: u64, rows: []const [2]f32 };
+
+    pair: SharedPair,
+    hc: prefix_cache_mod.HotPrefixCache,
+    sch: Scheduler,
+
+    fn open(g: *Gallery) !void {
+        try g.pair.open();
+        g.hc = prefix_cache_mod.HotPrefixCache.init(testing.allocator, 8);
+        g.sch = commit.cacheScheduler(testing.allocator);
+    }
+    fn close(g: *Gallery) void {
+        g.sch.pending.deinit(testing.allocator);
+        g.hc.deinit();
+        g.pair.close();
+    }
+
+    const Served = struct { held: usize, cut: ?usize, saved: bool };
+
+    /// Serves `prompt` with `pictures` in it. Both ranks read what was not held and end on the rows of this request's own
+    /// pictures.
+    fn ask(g: *Gallery, prompt: []u32, pictures: []const Picture) !Served {
+        const a = testing.allocator;
+        var values: std.ArrayList([2]f32) = .empty;
+        defer values.deinit(a);
+        var spans: std.ArrayList(prefix_cache_mod.MediaSpan) = .empty;
+        defer spans.deinit(a);
+        for (pictures) |p| {
+            @memset(prompt[p.at..][0..p.rows.len], SharedFake.picture);
+            try values.appendSlice(a, p.rows);
+            try spans.append(a, .{ .start = p.at, .key = p.key });
+        }
+        const rows = mlx.mlx_array_new_data(values.items.ptr, &.{ 1, @intCast(values.items.len), 2 }, 3, .float32);
+        defer _ = mlx.mlx_array_free(rows);
+
+        const binding = prefix_cache_mod.ModuleBinding.init(&g.pair.xfm).?;
+        var slot: Slot = undefined;
+        try g.pair.request(&slot, &g.hc, prompt);
+        defer slot.cache.deinit();
+        defer plugin_settle.release(&g.pair.xfm, &slot.ctx);
+        slot.media = spans.items;
+        slot.vision_embeddings = if (pictures.len > 0) rows else null;
+        slot.ctx.vision_embeddings = slot.vision_embeddings;
+        for (&g.pair.ranks) |*r| r.read = 0;
+        const held = try restoreModulePrompt(&g.sch, &slot, binding);
+        const cut = sharedCut(&g.sch, &slot, binding, held);
+        const at = if (cut) |c| try readSharedStart(&g.sch, &slot, binding, held, c, .{}) else held;
+        slot.ctx.vision_splice_offset = std.mem.count(u32, prompt[0..at], &.{SharedFake.picture});
+        try readWhole(&slot, prompt[at..]);
+        const want = SharedFake.see(0, prompt, .{ .ctx = rows.ctx }).?;
+        for (g.pair.ranks) |r| {
+            try testing.expectEqual(prompt.len - held + @intFromBool(cut != null), r.read);
+            try testing.expectEqual(want, r.pictures);
+        }
+        const boundary = commitModuleBoundary(&slot, prompt, slot.ctx.plugin_slot, binding, &g.hc);
+        try testing.expectEqual(g.hc.entryCount(), g.pair.rank.held.held.count());
+        try testing.expect(!g.pair.peer.failed);
+        return .{ .held = held, .cut = cut, .saved = boundary != null and boundary.?.entry_id != 0 };
+    }
+};
+
+test "a chat with pictures goes on from its saved state on both ranks, and no other picture under its text does" {
+    // Bar: the next turn reads its new tokens alone; with any other picture it reads all but the text in front of them,
+    // which is saved for the one after it.
+    const one = [_][2]f32{ .{ 1, 2 }, .{ 3, 4 }, .{ 5, 6 } };
+    const two = [_][2]f32{ .{ 7, 8 }, .{ 9, 10 } };
+    const other = [_][2]f32{ .{ 7, 8 }, .{ 9, 11 } };
+    const len = 9005;
+    const first = [_]Gallery.Picture{ .{ .at = 5000, .key = 1, .rows = &one }, .{ .at = 7000, .key = 2, .rows = &two } };
+    const Case = struct { pictures: []const Gallery.Picture, asks: usize = len + 100, kept: bool = false };
+    for ([_]Case{
+        .{ .pictures = &first, .kept = true },
+        // One more behind what is saved.
+        .{ .pictures = &(first ++ [_]Gallery.Picture{.{ .at = len + 20, .key = 3, .rows = &two }}), .kept = true },
+        .{ .pictures = &.{ .{ .at = 5000, .key = 4, .rows = &one }, first[1] } },
+        .{ .pictures = &.{ first[0], .{ .at = 7000, .key = 5, .rows = &other } } },
+        // Only words that are saved, about it.
+        .{ .pictures = &.{ first[0], .{ .at = 7000, .key = 5, .rows = &other } }, .asks = len - 10 },
+        // One value of a row, under the pixels the cache compares.
+        .{ .pictures = &.{ first[0], .{ .at = 7000, .key = 2, .rows = &other } } },
+        .{ .pictures = first[1..] },
+        .{ .pictures = &.{} },
+    }) |c| {
+        var g: Gallery = undefined;
+        try g.open();
+        defer g.close();
+        var text: [len + 100]u32 = undefined;
+        for (&text, 0..) |*id, i| id.* = @intCast(i);
+        const start = try g.ask(text[0..len], &first);
+        try testing.expect(start.held == 0 and start.cut == null and start.saved);
+
+        for (first) |p| for (text[p.at..][0..p.rows.len], p.at..) |*id, i| {
+            id.* = @intCast(i);
+        };
+        const next = try g.ask(text[0..c.asks], c.pictures);
+        try testing.expectEqual(@as(usize, if (c.kept) len - 1 else 0), next.held);
+        try testing.expectEqual(@as(?usize, if (c.kept) null else 4864), next.cut);
+        try testing.expect(next.saved);
+        // Yet another picture, in a text that leaves the others behind it.
+        for (text[5000..], 5000..) |*id, i| id.* = @intCast(if (i < 6000) i else 50_000 + i);
+        const later = try g.ask(text[0..9000], &.{.{ .at = 5000, .key = 6, .rows = &other }});
+        try testing.expectEqual(@as(usize, if (c.kept) 0 else 4864), later.held);
+        try testing.expectEqual(@as(?usize, if (c.kept) 4864 else null), later.cut);
+    }
+
+    // Two that wait with the very same words, each about its own picture.
+    var g: Gallery = undefined;
+    try g.open();
+    defer g.close();
+    var text: [len]u32 = undefined;
+    for (&text, 0..) |*id, i| id.* = if (i == 5000) SharedFake.picture else @intCast(i);
+    var spans = [2][1]prefix_cache_mod.MediaSpan{ .{.{ .start = 5000, .key = 1 }}, .{.{ .start = 5000, .key = 2 }} };
+    const rows = mlx.mlx_array_new_float(1);
+    defer _ = mlx.mlx_array_free(rows);
+    var slots: [2]Slot = undefined;
+    for (&slots, &spans) |*slot, *s| {
+        try g.pair.request(slot, &g.hc, &text);
+        slot.media = s;
+        slot.vision_embeddings = rows;
+    }
+    defer for (&slots) |*slot| slot.cache.deinit();
+    try g.sch.pending.append(testing.allocator, &slots[1]);
+    try testing.expectEqual(4864, sharedCut(&g.sch, &slots[0], prefix_cache_mod.ModuleBinding.init(&g.pair.xfm).?, 0));
 }
 
 test "a prompt takes the room of another model's old prompts, the oldest first, and the guard and the prefill agree" {
