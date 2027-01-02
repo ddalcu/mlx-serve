@@ -1571,6 +1571,13 @@ class DownloadManager: ObservableObject {
         if comp.readyMarkers.contains("model.safetensors.index.json"), missingIndexedShards(inDir: dir) != false {
             return false
         }
+        // The codec in `speech_tokenizer/` ships its own weights: a pull cut
+        // between files would read ready with no model to load.
+        if comp.readyMarkers.contains("speech_tokenizer") {
+            let top = (try? fm.contentsOfDirectory(atPath: dir)) ?? []
+            guard top.contains(where: { $0.hasSuffix(".safetensors") }),
+                  missingIndexedShards(inDir: dir) != true else { return false }
+        }
         return hasSafetensorsRecursive(dir)
     }
 

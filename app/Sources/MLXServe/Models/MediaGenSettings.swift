@@ -228,7 +228,8 @@ extension ImageGenSettings {
 // MARK: - Audio
 
 struct AudioGenSettings: Codable, Equatable {
-    var modelId: String = AudioModelPreset.qwen3TTS06B8bit.id
+    /// Empty until the user picks a model.
+    var modelId: String = ""
     var keepResident: Bool = false
     /// The DRAFT, not just the knobs: the pane unmounts on every navigation,
     /// so without these a trip to Chat for a copy-paste wiped the text and
@@ -254,6 +255,25 @@ struct AudioGenSettings: Codable, Equatable {
 
 extension AudioGenSettings {
     var resolvedModel: AudioModelPreset { resolvedModel(models: []) }
+
+    /// What to speak with: the pick, or with none made and the default not on disk, a pack that is.
+    @MainActor
+    func resolvedModel(models: [ModelInfo], roots: [String] = ModelRoots.readRoots(),
+                       isDownloaded: (AudioModelPreset) -> Bool) -> AudioModelPreset {
+        let preset = resolvedModel(models: models)
+        guard modelId.isEmpty else { return preset }
+        let canClone: (AudioModelPreset) -> Bool = { candidate in
+            candidate.backend != .qwen3 || VoicePack.read(candidate.repo, roots: roots)?.canClone != false
+        }
+        let presetDownloaded = isDownloaded(preset)
+        let presetCanClone = !presetDownloaded || canClone(preset)
+        if presetDownloaded && presetCanClone { return preset }
+        return (AudioModelPreset.allIncludingVoiceOnly + CustomMediaModels.audioPresets(from: models))
+            .first { candidate in
+                candidate.id != preset.id && isDownloaded(candidate)
+                    && canClone(candidate)
+            } ?? (presetCanClone ? preset : .kokoro82M)
+    }
 
     func resolvedModel(models: [ModelInfo]) -> AudioModelPreset {
         if let local = AudioModelPreset.allIncludingVoiceOnly.first(where: { $0.id == modelId }) { return local }

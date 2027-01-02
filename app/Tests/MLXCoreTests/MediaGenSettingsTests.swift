@@ -266,6 +266,50 @@ final class MediaGenSettingsTests: XCTestCase {
         XCTAssertEqual(s.resolvedModel.id, AudioModelPreset.qwen3TTS06B8bit.id)
     }
 
+    @MainActor
+    func testAnUntouchedVoiceModelOpensOnOneThatIsDownloaded() {
+        let onlyKokoro: (AudioModelPreset) -> Bool = { $0 == .kokoro82M }
+        var s = AudioGenSettings()
+        XCTAssertEqual(s.resolvedModel(models: [], isDownloaded: onlyKokoro), .kokoro82M)
+        XCTAssertEqual(s.resolvedModel(models: [], isDownloaded: { _ in false }), .qwen3TTS06B8bit)
+        s.modelId = AudioModelPreset.qwen3TTS06B8bit.id
+        XCTAssertEqual(s.resolvedModel(models: [], isDownloaded: onlyKokoro), .qwen3TTS06B8bit,
+                       "a pick wins even when it is not downloaded")
+    }
+
+    @MainActor
+    func testAPackThatTakesNoReferenceClipIsNeverPickedForYou() throws {
+        let root = NSTemporaryDirectory() + "voice-auto-\(UUID().uuidString)"
+        defer { try? FileManager.default.removeItem(atPath: root) }
+        let id = "local/some-qwen3-tts"
+        let dir = root + "/" + id
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        let models = [ModelInfo(name: id, quantBits: 8, layers: 0, hiddenSize: 0, vocabSize: 0, contextLength: 0,
+                                modelMaxTokens: 0, architecture: "qwen3_tts", capabilities: ["audio"],
+                                modality: "speech")]
+        func opensOn(_ s: AudioGenSettings, packType: String) throws -> String {
+            try Data(#"{"model_type":"qwen3_tts","tts_model_type":"\#(packType)"}"#.utf8)
+                .write(to: URL(fileURLWithPath: dir + "/config.json"))
+            try Data(count: 8).write(to: URL(fileURLWithPath: dir + "/model.safetensors"))
+            return s.resolvedModel(models: models, roots: [root]) { $0.id == id }.id
+        }
+        var s = AudioGenSettings()
+        XCTAssertEqual(try opensOn(s, packType: "base"), id)
+        XCTAssertEqual(try opensOn(s, packType: "custom_voice"), AudioModelPreset.qwen3TTS06B8bit.id)
+        XCTAssertEqual(try opensOn(s, packType: "voice_design"), AudioModelPreset.qwen3TTS06B8bit.id)
+        s.modelId = id
+        XCTAssertEqual(try opensOn(s, packType: "custom_voice"), id, "a pick by hand stays")
+
+        let defaultDir = root + "/" + AudioModelPreset.qwen3TTS06B8bit.repo
+        try FileManager.default.createDirectory(atPath: defaultDir, withIntermediateDirectories: true)
+        try Data(#"{"model_type":"qwen3_tts","tts_model_type":"custom_voice"}"#.utf8)
+            .write(to: URL(fileURLWithPath: defaultDir + "/config.json"))
+        let untouched = AudioGenSettings()
+        XCTAssertEqual(untouched.resolvedModel(models: [], roots: [root],
+                                               isDownloaded: { $0 == .qwen3TTS06B8bit }),
+                       .kokoro82M, "a downloaded default pack that cannot clone is not picked")
+    }
+
     func testVideoUnknownModelAndResolutionFallBack() {
         var s = VideoGenSettings()
         s.modelId = "nope/nope"

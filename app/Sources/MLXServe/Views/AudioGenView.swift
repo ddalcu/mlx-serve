@@ -153,6 +153,8 @@ struct VoiceGenView: View {
     @State private var phononError: String?
     /// Selected network model's routing id (`<model>@<peer>`); nil = local.
     @State private var lanModel: String? = nil
+    /// Only a model picked in the chooser or generated with is saved.
+    @State private var modelPicked = false
     @State private var refAudioURL: URL? = nil
 
     @State private var refError: String? = nil
@@ -199,7 +201,7 @@ struct VoiceGenView: View {
         .onChange(of: server.allModels.map(\.name)) { _, _ in
             let s = AudioGenSettings.load()
             guard lanModel == nil, model.id != s.modelId else { return }
-            let resolved = s.resolvedModel(models: server.allModels)
+            let resolved = openingModel(s)
             if resolved.id != model.id {
                 hydrating = true
                 model = resolved
@@ -302,7 +304,7 @@ struct VoiceGenView: View {
             Button(role: .cancel) { pendingRequest = nil } label: { Text("Cancel")
                 .font(.app(.body)) }
             Button(role: .destructive) {
-                if let req = pendingRequest { service.generate(req, server: server) }
+                if let req = pendingRequest { start(req) }
                 pendingRequest = nil
             } label: { Text("Generate Anyway")
                 .font(.app(.body)) }
@@ -442,7 +444,10 @@ struct VoiceGenView: View {
             bundleOf: { $0.bundle },
             downloads: downloads,
             onDownloadFinished: { appState.refreshModels() },
-            persist: persist,
+            persist: {
+                modelPicked = true
+                persist()
+            },
             accessory: keepResidentToggle)
         .onChange(of: model) { _, _ in guard !hydrating else { return }; persist() }
     }
@@ -681,9 +686,24 @@ struct VoiceGenView: View {
 
     // MARK: - Sticky settings
 
+    private func openingModel(_ s: AudioGenSettings) -> AudioModelPreset {
+        s.resolvedModel(models: server.allModels) {
+            Self.isAvailable($0, downloads: downloads, server: server)
+        }
+    }
+
+    /// A folder the app can see has to be finished; the server's word counts only for one it can't.
+    static func isAvailable(_ preset: AudioModelPreset, downloads: DownloadManager, server: ServerManager) -> Bool {
+        guard downloads.existingModelDir(for: preset.repo) != nil else {
+            return downloads.bundleReady(preset.bundle) || server.hasLocalModel(preset.repo)
+        }
+        return downloads.bundleReady(preset.bundle) && !downloads.hasPartialDownload(preset.repo)
+    }
+
     private func hydrate() {
         let s = AudioGenSettings.load()
-        model = s.resolvedModel(models: server.allModels)
+        modelPicked = !s.modelId.isEmpty
+        model = openingModel(s)
         lanModel = LanPick.lanId(s.modelId)
         keepResident = s.keepResident
         text = s.text
@@ -695,7 +715,7 @@ struct VoiceGenView: View {
     /// blob, so a single `onChange` persists all of it.
     private var stickySnapshot: AudioGenSettings {
         var s = AudioGenSettings()
-        s.modelId = LanPick.persisted(lanModel: lanModel, presetId: model.id)
+        s.modelId = modelPicked ? LanPick.persisted(lanModel: lanModel, presetId: model.id) : ""
         s.keepResident = keepResident
         s.text = text
         s.refAudioPath = refAudioURL?.path
@@ -728,6 +748,13 @@ struct VoiceGenView: View {
             showRAMWarning = true
             return
         }
+        start(req)
+    }
+
+    /// The model is kept only once it is really used: Cancel on the RAM warning leaves nothing picked.
+    private func start(_ req: AudioGenRequest) {
+        modelPicked = true
+        persist()
         service.generate(req, server: server)
     }
 
