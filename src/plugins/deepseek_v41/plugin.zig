@@ -277,6 +277,14 @@ fn mtpSetting(settings_json: []const u8) ?bool {
     return parsed.value.mtp;
 }
 
+fn anePrefillSetting(settings_json: []const u8) bool {
+    if (settings_json.len == 0) return false;
+    const S = struct { ane_prefill: ?bool = null };
+    const parsed = std.json.parseFromSlice(S, gpa, settings_json, .{ .ignore_unknown_fields = true }) catch return false;
+    defer parsed.deinit();
+    return parsed.value.ane_prefill orelse false;
+}
+
 /// The tap directory `setting` names, or null for off: `MLX_SERVE_DIAG`'s bare token reads `1` and `=0` is off, so
 /// neither names a directory (arming on one writes a prompt's stream into `./1` or `./0`), and a value at the diag
 /// buffer's width may be a truncated path, which must not decide a directory either.
@@ -286,6 +294,17 @@ pub fn tapDir(setting: []const u8) ?[]const u8 {
     return setting;
 }
 
+fn initModelShell(m: *Model, c: *const config.Config, caps: abi.Caps, s: mlx.mlx_stream) void {
+    m.* = .{
+        .cfg = c.*,
+        .weights = undefined,
+        .mdl = undefined,
+        .vision_dir = null,
+        .caps = caps,
+        .s = s,
+    };
+}
+
 fn loadModel(ctx: *const abi.LoadCtx, s: mlx.mlx_stream) !*Model {
     const io = std.Io.Threaded.global_single_threaded.io();
     const c = config.of(ctx.parsed);
@@ -293,7 +312,7 @@ fn loadModel(ctx: *const abi.LoadCtx, s: mlx.mlx_stream) !*Model {
     const start = bill_mod.reading();
     const m = try gpa.create(Model);
     errdefer gpa.destroy(m);
-    m.cfg = c.*;
+    initModelShell(m, c, ctx.parsed.caps, s);
     // The driver's map never holds the vision tower (the engine's encoder reads it and hands its rows to `forward`).
     const taken = if (ctx.weights) |w| Resident.take(w) else null;
     // the tower left on disk, read for each image (`media.tower`).
@@ -302,8 +321,6 @@ fn loadModel(ctx: *const abi.LoadCtx, s: mlx.mlx_stream) !*Model {
     errdefer m.weights.deinit();
     // The worker's layers when the driver's load planned a Thunderbolt pair.
     const pair: ?dsv41.Pair = if (ctx.pair_remote.count > 0) .{ .lo = ctx.pair_remote.first, .hi = ctx.pair_remote.first + ctx.pair_remote.count, .worker = false } else null;
-    m.s = s;
-    m.caps = ctx.parsed.caps;
     // The weights the pack stores in an outside quant plugin's format load and run through it.
     const quant = try outside.Format.open(gpa, ctx.dir, ctx.model_dir.slice(), m.weights.source(), s, ctx.host);
     defer if (quant) |q| q.close();
@@ -319,21 +336,14 @@ fn loadModel(ctx: *const abi.LoadCtx, s: mlx.mlx_stream) !*Model {
         std.log.err("[glp] deepseek_v41: a GLP vector is not served on a Thunderbolt pair", .{});
         return error.GlpOnPair;
     }
-    m.mdl = try dsv41.init(gpa, &m.cfg, &m.weights, s, .{ .dspark = dspark_on, .pair = pair, .tp = if (ctx.tp_size > 0) .{ .rank = ctx.tp_rank, .size = ctx.tp_size } else null, .tp_sum = try dsv41.tpSumWanted(), .draft_shard = ctx.tp_size > 0, .head_8bit = dsv41.head8Wanted(), .streamed_experts = c.dsv41_streamed, .pack_dir = ctx.model_dir.slice(), .quant = quant });
+    m.mdl = try dsv41.init(gpa, &m.cfg, &m.weights, s, .{ .dspark = dspark_on, .pair = pair, .tp = if (ctx.tp_size > 0) .{ .rank = ctx.tp_rank, .size = ctx.tp_size } else null, .tp_sum = try dsv41.tpSumWanted(), .draft_shard = ctx.tp_size > 0, .head_8bit = dsv41.head8Wanted(), .streamed_experts = c.dsv41_streamed, .pack_dir = ctx.model_dir.slice(), .quant = quant, .ane = if (anePrefillSetting(ctx.settings_json.slice())) (if (ctx.host) |h| @import("../../abi/host.zig").aneOf(h) else null) else null });
     errdefer m.mdl.deinit();
     if (armed) |a| try dsv41_glp.arm(m.mdl, a);
     // The fused Markov chain's kernels compiled now, not in the first draft; a sharded draft holds only its rows of the
     // Markov head, which the fused chain's shape check refuses, and runs its own chain.
     if (m.mdl.dspark) |*w| if (!m.mdl.draft_shard) try @import("spec/markov.zig").warm(m.mdl.s, w.markov_embed, w.markov_head, w.conf, m.mdl.act, m.mdl.ds_block, m.mdl.cfg.hidden_size, true);
-    m.bank = null;
-    m.bank_streams = false;
     m.flash_mode = flash_attn.ps().mode;
-    m.owner = 0;
-    m.parked = .empty;
-    m.idle = null;
-    m.tap_dir = null;
     m.tap_mode = tap_mode;
-    m.probe = null;
     // Calibration (`MLX_SERVE_DIAG=dsv41-tap-dir=<dir>`): stream at configured layers, written owner-only.
     // A Thunderbolt pair's leader is fine: it records the layers it runs and the sidecar names their runs (the worker runs
     // the module directly and records nothing). A tensor split is not: it holds a shard of each layer's stream, which
@@ -875,7 +885,8 @@ const aux_hooks = abi.AuxHooks{
 fn auxSettingsKey(mp: *anyopaque) callconv(.c) u64 {
     const m: *Model = @ptrCast(@alignCast(mp));
     const tp_size: usize = if (m.mdl.tp) |tp| tp.size else 0;
-    return numerics.key(m.flash_mode, numerics.tpSumFor(tp_size, m.mdl.tp_sum), m.mdl.trunk_bits);
+    const base = numerics.key(m.flash_mode, numerics.tpSumFor(tp_size, m.mdl.tp_sum), m.mdl.trunk_bits);
+    return if (m.mdl.ane_trunk != null) std.hash.Wyhash.hash(base, dsv41.ane_prefill_key) else base;
 }
 
 fn auxEnabled(mp: *anyopaque) callconv(.c) bool {
@@ -1220,6 +1231,18 @@ test "deepseek_v41 probe: paired final site n_layers is remote when pair ends at
     const all_remote: dsv41.Pair = .{ .lo = 0, .hi = 8, .worker = false };
     try std.testing.expect(probeLayerOnRemotePair(all_remote, 8, 0));
     try std.testing.expect(probeLayerOnRemotePair(all_remote, 8, 8));
+}
+
+test "deepseek_v41 model shell: dirty heap allocations zero tp_snaps and bank_context" {
+    var raw: [@sizeOf(Model)]u8 align(@alignOf(Model)) = @splat(0x7a);
+    const m: *Model = @ptrCast(&raw);
+    const cfg: config.Config = .{ .model_type = "deepseek_v41" };
+    initModelShell(m, &cfg, .{}, .{ .ctx = null });
+    try std.testing.expectEqual(@as(u64, 0), m.tp_snaps);
+    try std.testing.expectEqual(@as(u64, 0), m.bank_context);
+    try std.testing.expectEqual(@as(u32, 0), m.owner);
+    try std.testing.expect(m.idle == null);
+    try std.testing.expect(m.vision_dir == null);
 }
 
 test {

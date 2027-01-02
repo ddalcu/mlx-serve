@@ -781,6 +781,22 @@ pub const Table = struct {
         return out;
     }
 
+    pub fn dequantBatchMxfp8Bf16(self: *const Table, w_bytes: []align(4) const u8, s_bytes: []align(4) const u8, total_sub_rows: usize, s: mlx.mlx_stream) !?mlx.mlx_array {
+        if (self.mode != .mxfp8 or total_sub_rows == 0) return null;
+        if (w_bytes.len < total_sub_rows * self.wlen or s_bytes.len < total_sub_rows * self.slen) return null;
+        const rows: c_int = @intCast(total_sub_rows);
+        const wcols: c_int = @intCast(self.wlen / 4);
+        const scols: c_int = @intCast(self.slen);
+        const wa = mlx.mlx_array_new_data(w_bytes.ptr, &[_]c_int{ rows, wcols }, 2, .uint32);
+        defer _ = mlx.mlx_array_free(wa);
+        const sa = mlx.mlx_array_new_data(s_bytes.ptr, &[_]c_int{ rows, scols }, 2, .uint8);
+        defer _ = mlx.mlx_array_free(sa);
+        var out = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(out);
+        try mlx.check(mlx.mlx_dequantize(&out, wa, sa, .{ .ctx = null }, mlx.mlx_optional_int.some(@intCast(self.group_size)), mlx.mlx_optional_int.some(@intCast(self.bits)), self.mode.cstr(), .{ .ctx = null }, .{ .value = .bfloat16, .has_value = true }, s));
+        return out;
+    }
+
     /// Rows `ids`, dequantized: f32 `[ids.len, head_dim]` (caller frees).
     pub fn gather(self: *const Table, gpa: std.mem.Allocator, ids: []const u32, s: mlx.mlx_stream) !mlx.mlx_array {
         const raw = try self.read(gpa, ids);
@@ -895,6 +911,9 @@ pub const Prefetch = struct {
     thread: ?std.Thread = null,
     /// A batch's grids (one a state, `startBatch`) read a layer at a time across all of them, as its forward asks.
     across: bool = false,
+    tp_rank: u8 = 0,
+    tp_size: u8 = 1,
+    tp_shard_first: bool = false,
     /// What `take` spent waiting for rows the drive had not handed over yet: the forward's time at an Engram layer
     /// with nothing for the GPU to do.
     waited_ms: i64 = 0,
@@ -915,18 +934,23 @@ pub const Prefetch = struct {
     const pending = 0;
     const done = 1;
     const failed = 2;
+    const skipped = 3;
 
     /// Reads `specs` in order. Copies what it is given; the returned value must not move (the thread holds it).
     pub fn start(gpa: std.mem.Allocator, tables: []const *const Table, specs: []const Spec, nc: usize, span: usize) !*Prefetch {
-        return startOrdered(gpa, tables, specs, nc, span, false);
+        return startOrdered(gpa, tables, specs, nc, span, false, 0, 1, false);
+    }
+
+    pub fn startTp(gpa: std.mem.Allocator, tables: []const *const Table, specs: []const Spec, nc: usize, span: usize, tp_rank: u8, tp_size: u8) !*Prefetch {
+        return startOrdered(gpa, tables, specs, nc, span, false, tp_rank, tp_size, tp_size == 2);
     }
 
     /// `start` for a batch of states, one grid each: every grid's rows of a layer before the next layer's.
     pub fn startBatch(gpa: std.mem.Allocator, tables: []const *const Table, specs: []const Spec, nc: usize, span: usize) !*Prefetch {
-        return startOrdered(gpa, tables, specs, nc, span, true);
+        return startOrdered(gpa, tables, specs, nc, span, true, 0, 1, false);
     }
 
-    fn startOrdered(gpa: std.mem.Allocator, tables: []const *const Table, specs: []const Spec, nc: usize, span: usize, across: bool) !*Prefetch {
+    fn startOrdered(gpa: std.mem.Allocator, tables: []const *const Table, specs: []const Spec, nc: usize, span: usize, across: bool, tp_rank: u8, tp_size: u8, tp_shard_first: bool) !*Prefetch {
         const self = try gpa.create(Prefetch);
         errdefer gpa.destroy(self);
         const own_tables = try gpa.dupe(*const Table, tables);
@@ -945,7 +969,7 @@ pub const Prefetch = struct {
             g.* = .{ .at = sp.at, .len = sp.len, .ids = ids, .items = items };
             made += 1;
         }
-        self.* = .{ .gpa = gpa, .tables = own_tables, .grids = grids, .span = span, .nc = nc, .across = across };
+        self.* = .{ .gpa = gpa, .tables = own_tables, .grids = grids, .span = span, .nc = nc, .across = across, .tp_rank = tp_rank, .tp_size = tp_size, .tp_shard_first = tp_shard_first };
         // A hot verify can hand its rows straight to the caller. On the first miss
         // leave that table and the rest to the reader, keeping the completed prefix.
         if (comptime builtin.os.tag.isDarwin()) {
@@ -969,23 +993,50 @@ pub const Prefetch = struct {
         gpa.free(g.ids);
     }
 
+    fn gridSpanRange(self: *const Prefetch, g_idx: usize, g_len: usize, n_spans: usize) struct { k_lo: usize, k_hi: usize } {
+        if (!self.tp_shard_first or g_idx != 0 or self.tp_size != 2 or g_len < 512 or n_spans == 0) {
+            return .{ .k_lo = 0, .k_hi = n_spans };
+        }
+        const half_pad = (g_len + 1) / 2;
+        const my_lo = if (self.tp_rank == 1) half_pad else 0;
+        const my_hi = if (self.tp_rank == 0) half_pad else g_len;
+        var k_lo: usize = n_spans;
+        var k_hi: usize = 0;
+        for (0..n_spans) |k| {
+            const lo = k * self.span;
+            const hi = @min(g_len, lo + self.span);
+            if (hi > my_lo and lo < my_hi) {
+                if (k < k_lo) k_lo = k;
+                k_hi = k + 1;
+            }
+        }
+        if (k_lo >= k_hi) return .{ .k_lo = 0, .k_hi = 0 };
+        return .{ .k_lo = k_lo, .k_hi = k_hi };
+    }
+
     fn run(self: *Prefetch) void {
         if (self.across) {
-            for (0..self.tables.len) |layer| for (self.grids) |*g| if (!self.readGrid(g, layer)) return;
-        } else for (self.grids) |*g| for (0..self.tables.len) |layer| if (!self.readGrid(g, layer)) return;
+            for (0..self.tables.len) |layer| for (self.grids, 0..) |*g, gi| if (!self.readGrid(g, gi, layer)) return;
+        } else for (self.grids, 0..) |*g, gi| for (0..self.tables.len) |layer| if (!self.readGrid(g, gi, layer)) return;
     }
 
     /// Every span of `layer` in `g`, false once stopped.
-    fn readGrid(self: *Prefetch, g: *Grid, layer: usize) bool {
+    fn readGrid(self: *Prefetch, g: *Grid, g_idx: usize, layer: usize) bool {
         const n_spans = g.items.len / self.tables.len;
         if (self.stop.load(.acquire)) return false;
-        if (readsWhole(g.len, self.tables[layer])) {
-            self.readGridTable(g, self.tables[layer], layer, n_spans);
+        const rg = self.gridSpanRange(g_idx, g.len, n_spans);
+        const owned_tokens = if (rg.k_hi > rg.k_lo) @min(g.len, rg.k_hi * self.span) - rg.k_lo * self.span else 0;
+        if (owned_tokens > 0 and readsWhole(owned_tokens, self.tables[layer])) {
+            self.readGridTable(g, self.tables[layer], layer, n_spans, rg.k_lo, rg.k_hi);
             return true;
         }
         for (0..n_spans) |k| {
             if (self.stop.load(.acquire)) return false;
             const item = &g.items[layer * n_spans + k];
+            if (k < rg.k_lo or k >= rg.k_hi) {
+                item.state.store(skipped, .release);
+                continue;
+            }
             if (item.state.load(.acquire) == done) continue;
             item.raw = self.readSpan(g, self.tables[layer], layer, k, false) catch null;
             item.state.store(if (item.raw != null) done else failed, .release);
@@ -998,13 +1049,19 @@ pub const Prefetch = struct {
         return len >= grid_rows and (table.direct or table.past_cache.load(.acquire) or (table.mode == .mxfp8 and table.cfd >= 0));
     }
 
-    /// The layer needs every span before eval, so a failed read fails the entire grid for that layer.
-    fn readGridTable(self: *Prefetch, g: *Grid, table: *const Table, layer: usize, n_spans: usize) void {
+    /// The layer needs every owned span before eval, so a failed read fails the grid for that layer.
+    fn readGridTable(self: *Prefetch, g: *Grid, table: *const Table, layer: usize, n_spans: usize, k_lo: usize, k_hi: usize) void {
+        for (0..k_lo) |k| g.items[layer * n_spans + k].state.store(skipped, .release);
+        for (k_hi..n_spans) |k| g.items[layer * n_spans + k].state.store(skipped, .release);
+        if (k_lo >= k_hi) return;
+        const tok_lo = k_lo * self.span;
+        const tok_hi = @min(g.len, k_hi * self.span);
+        const sub_len = tok_hi - tok_lo;
         const nc = self.nc;
         const nt = self.tables.len;
-        const all = self.gpa.alloc(u32, g.len * nc) catch return failTable(g, layer, n_spans);
+        const all = self.gpa.alloc(u32, sub_len * nc) catch return failTable(g, layer, n_spans);
         defer self.gpa.free(all);
-        for (0..g.len) |tok| @memcpy(all[tok * nc ..][0..nc], g.ids[(tok * nt + layer) * nc ..][0..nc]);
+        for (0..sub_len) |ti| @memcpy(all[ti * nc ..][0..nc], g.ids[((tok_lo + ti) * nt + layer) * nc ..][0..nc]);
         const uniq = self.gpa.alloc(u32, all.len) catch return failTable(g, layer, n_spans);
         defer self.gpa.free(uniq);
         const nu = Table.distinctSlots(self.gpa, all, uniq) catch return failTable(g, layer, n_spans);
@@ -1012,9 +1069,9 @@ pub const Prefetch = struct {
         const cap = if (table.mode == .mxfp8 and table.past_cache.load(.acquire)) @as(usize, edec.pool_threads) else GRID_THREADS;
         const u = table.readSorted(self.gpa, uniq[0..nu], cap) catch return failTable(g, layer, n_spans);
         defer u.deinit(self.gpa);
-        for (0..n_spans) |k| {
-            const lo = k * self.span;
-            const hi = @min(g.len, lo + self.span);
+        for (k_lo..k_hi) |k| {
+            const lo = k * self.span - tok_lo;
+            const hi = @min(g.len, (k + 1) * self.span) - tok_lo;
             const item = &g.items[layer * n_spans + k];
             item.raw = spanRows(self.gpa, table, u, all[lo * nc .. hi * nc]) catch null;
             item.state.store(if (item.raw != null) done else failed, .release);
@@ -1064,11 +1121,30 @@ pub const Prefetch = struct {
                 while (item.state.load(.acquire) == pending) std.Thread.yield() catch {};
                 self.waited_ms += crt.monotonicMs() - t0;
             }
+            if (item.state.load(.acquire) == skipped) {
+                return self.readSpan(g, self.tables[layer], layer, k, false);
+            }
             const raw = item.raw orelse return error.EngramRead;
             item.raw = null;
             return raw;
         };
         return error.EngramRead;
+    }
+
+    pub fn dropIfPresent(self: *Prefetch, at: usize, layer: usize, k: usize) void {
+        for (self.grids) |*g| if (g.at == at) {
+            const item = &g.items[layer * (g.items.len / self.tables.len) + k];
+            const st_cur = item.state.load(.acquire);
+            if (st_cur == skipped) return;
+            if (st_cur == pending) {
+                while (item.state.load(.acquire) == pending) std.Thread.yield() catch {};
+            }
+            if (item.raw) |r| {
+                r.deinit(self.gpa);
+                item.raw = null;
+            }
+            return;
+        };
     }
 
     /// Stops the thread, frees what was never taken and the prefetch itself.
@@ -1791,5 +1867,46 @@ test "dsv41 engram: 11-bit LSD radix sort matches std.mem.sort across edge cases
         radixSortAsc(u64, 32, gpa, got64);
         std.mem.sort(u64, want64, {}, std.sort.asc(u64));
         try testing.expectEqualSlices(u64, want64, got64);
+    }
+}
+
+test "dsv41 engram: rank-sharded gridSpanRange partitions even and odd span ranges without overlap or gap" {
+    const base = Prefetch{
+        .gpa = testing.allocator,
+        .tables = &.{},
+        .grids = &.{},
+        .span = 256,
+        .nc = 24,
+        .tp_shard_first = true,
+    };
+    for ([_]usize{ 2, 3, 7, 16, 144, 145 }) |n| {
+        const g_len = n * 256;
+        const full = base.gridSpanRange(0, g_len, n);
+        try testing.expectEqual(@as(usize, 0), full.k_lo);
+        try testing.expectEqual(n, full.k_hi);
+
+        var p0 = base;
+        p0.tp_rank = 0;
+        p0.tp_size = 2;
+        var p1 = base;
+        p1.tp_rank = 1;
+        p1.tp_size = 2;
+
+        // Non-grid-0 is never sharded.
+        const g1 = p0.gridSpanRange(1, g_len, n);
+        try testing.expectEqual(@as(usize, 0), g1.k_lo);
+        try testing.expectEqual(n, g1.k_hi);
+
+        // Grid-0 with g_len >= 512 covers 0..n across rank 0 and rank 1 with no gaps.
+        const r0 = p0.gridSpanRange(0, g_len, n);
+        const r1 = p1.gridSpanRange(0, g_len, n);
+        try testing.expectEqual(@as(usize, 0), r0.k_lo);
+        try testing.expectEqual(n, r1.k_hi);
+        try testing.expect(r0.k_hi >= r1.k_lo);
+        try testing.expect(r0.k_hi - r1.k_lo <= 1);
+        if (n % 2 == 0) {
+            try testing.expectEqual(n / 2, r0.k_hi);
+            try testing.expectEqual(n / 2, r1.k_lo);
+        }
     }
 }

@@ -27,8 +27,10 @@ const STAGE_OUTS = [_][*:0]const u8{"h"};
 /// The first Apple GPU family (M3) that runs its 640-thread groups at every row count: M1 and M2 cap a pipeline's
 /// threads by its registers, and R = 6 with bf16 rows compiles for fewer.
 const first_gen = 15;
-/// The most rows whose stream every threadgroup re-reads and collapses: past two the re-reads cost more than the stage launch.
-const fuse_rows = 2;
+/// The most rows whose stream every threadgroup re-reads and collapses before `dec_in_proj_stage` runs first.
+fn fuseRows() usize {
+    return if (device.naxAvailable()) 2 else 1;
+}
 /// Output rows a threadgroup: q_kv's quantized rows, and the bf16 rows of weights_proj and the compressor.
 const rt = 4;
 /// The stream's copies, and the hc mixes the layer makes (`(2 + hc) * hc`).
@@ -178,7 +180,7 @@ pub fn planRows(m: *const v41.Dsv41Model, ly: *const v41.Layer, rows: usize) ?Pl
     if (nq % rt != 0 or (early and (fmt.bits == 0 or d % 512 != 0))) return null;
     const f = ly.hc_attn;
     if (!is(f.fn_w, .float32, &.{ n_mix, hc * d }) or !is(f.scale, .float32, &.{n_mix}) or !is(f.base, .float32, &.{n_mix}) or !is(ly.attn_norm, .bfloat16, &.{d})) return null;
-    var p: Plan = .{ .rows = rows, .dim = d, .nq = nq, .qa = c.dsv4_q_lora_rank, .fuse = !early and rows <= fuse_rows, .q = fmt };
+    var p: Plan = .{ .rows = rows, .dim = d, .nq = nq, .qa = c.dsv4_q_lora_rank, .fuse = !early and rows <= fuseRows(), .q = fmt };
     p.nax = fmt.bits != 0 and !p.fuse and nq % 32 == 0 and device.naxAvailable();
     if (ly.idx) |*iw| p.nw = bf16Rows(&iw.weights_proj, d) orelse return null;
     if (ly.comp) |*cw| {
@@ -250,7 +252,7 @@ fn launchGeometry(p: Plan) kc.metal.Geometry {
     g.int("STRIPES", p.stripes());
     g.flag("NAX", p.nax);
     g.flag("FUSE", p.fuse);
-    g.flag("MIX_FIRST", !p.fuse and p.nc > 0 and device.naxAvailable());
+    g.flag("MIX_FIRST", !p.fuse and (p.nc > 0 or !device.naxAvailable()));
     g.dtype("CT", p.compDtype());
     // The outputs the plan does not make are never written.
     g.unread = @as(u8, if (p.fuse) 0 else 1) | @as(u8, if (p.nw == 0) 8 else 0) | @as(u8, if (p.nc == 0) 16 else 0);
@@ -764,8 +766,8 @@ const Stage = struct {
 };
 
 const nan_rule: spec.Nan = .{ .stated = "classes as float64 gives them; the normed rows within the intervals of their roundings, the dots and mixes within their sums' allowance" };
-const fused_shapes: []const Shape = &.{ .{ .rows = 1, .n = NQ, .k = DIM }, .{ .rows = fuse_rows, .n = NQ, .k = DIM } };
-const staged_shapes: []const Shape = &.{ .{ .rows = fuse_rows + 1, .n = NQ, .k = DIM }, .{ .rows = decode.max_rows, .n = NQ, .k = DIM } };
+const fused_shapes: []const Shape = &.{ .{ .rows = 1, .n = NQ, .k = DIM }, .{ .rows = 2, .n = NQ, .k = DIM } };
+const staged_shapes: []const Shape = &.{ .{ .rows = 2, .n = NQ, .k = DIM }, .{ .rows = 3, .n = NQ, .k = DIM }, .{ .rows = decode.max_rows, .n = NQ, .k = DIM } };
 
 fn addMain(set: *kc.Set, comptime fuse: bool, comptime nw: usize, comptime nc: usize, comptime cf32: bool, comptime name: []const u8, comptime q: Trunk, comptime nax: bool) !void {
     const T = Main(fuse, nw, nc, cf32);
@@ -806,7 +808,7 @@ pub fn register(set: *kc.Set) !void {
         .mids = 2,
         .out = .bf16,
         .nan = nan_rule,
-        .served = &.{ .{ .rows = fuse_rows + 1, .n = DIM, .k = DIM }, .{ .rows = decode.max_rows, .n = DIM, .k = DIM } },
+        .served = &.{ .{ .rows = 2, .n = DIM, .k = DIM }, .{ .rows = 3, .n = DIM, .k = DIM }, .{ .rows = decode.max_rows, .n = DIM, .k = DIM } },
         .sums = .{ .f16 = 0, .bf16 = 0, .why = "a sum of squares cannot cancel" },
     });
 }

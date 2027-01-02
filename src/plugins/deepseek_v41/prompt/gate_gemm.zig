@@ -19,6 +19,7 @@
 //! both operands from memory in those types (`header`). Every product is exact in f32 either way, in the same K order.
 
 const std = @import("std");
+const device = @import("../../../mlx/device.zig");
 const kernelSource = @import("../../../mlx/kernels.zig").source;
 const mlx = @import("../../../mlx/ffi.zig");
 const steel = @import("mlx_steel_sources");
@@ -29,6 +30,8 @@ pub const Tile = struct { bm: u16, bn: u16, bk: u16, wm: u8, wn: u8, swz: u8 };
 
 /// hgf3u's pick (w-hgf3u-20261103-1359): the widening launch at this tile.
 pub const tile: Tile = .{ .bm = 64, .bn = 128, .bk = 256, .wm = 2, .wn = 4, .swz = 1 };
+/// M3+ 8x8 f32 simdgroup_matrix widening router tile (4 simdgroups).
+pub const simd_tile: Tile = .{ .bm = 64, .bn = 64, .bk = 32, .wm = 2, .wn = 2, .swz = 1 };
 
 /// Exact by construction: each simdgroup's tile whole 16-row fragments and N pairs (SN a multiple of 32: the MMA's
 /// 16 x 32 pairs as MLX's), BK whole SK 32 steps, within 1,024 threads.
@@ -99,11 +102,28 @@ const frag_header: [:0]const u8 = sentinel(inlined(&.{ steel.defines, steel.type
 pub const header: [:0]const u8 = sentinel("#define DSV41_ROUTER_MEM16 1\n" ++ frag_header);
 const planted_header: [:0]const u8 = sentinel("#define DSV41_ROUTER_MEM16 2\n" ++ frag_header);
 pub const body: [:0]const u8 = sentinel(kernelSource("plugins/deepseek_v41/kernels/gate_gemm_nt.metal") ++ "\n#undef kernel\n");
+pub const simd_header: [:0]const u8 = "#include <metal_simdgroup_matrix>\n";
+pub const simd_body: [:0]const u8 = sentinel(kernelSource("plugins/deepseek_v41/kernels/gate_gemm_simd.metal"));
 
 /// `router`'s launch over a header: `.frag` (a test's) loads every operand as a fragment, the words the memory-fed
 /// calls must give; `.planted` (a test's control) hands back the memory-fed calls' destination halves swapped.
 pub const Arm = enum { shipped, frag, planted };
 var kernels: [3]?mlx.mlx_fast_metal_kernel = @splat(null);
+var simd_kernel: ?mlx.mlx_fast_metal_kernel = null;
+
+fn buildSimdKernel() !mlx.mlx_fast_metal_kernel {
+    if (simd_kernel) |k| return k;
+    const ins = [_][*:0]const u8{ "a", "b" };
+    const outs = [_][*:0]const u8{"y"};
+    const iv = mlx.mlx_vector_string_new_data(&ins, ins.len);
+    defer _ = mlx.mlx_vector_string_free(iv);
+    const ov = mlx.mlx_vector_string_new_data(&outs, outs.len);
+    defer _ = mlx.mlx_vector_string_free(ov);
+    const k = mlx.mlx_fast_metal_kernel_new("dsv41_gate_gemm_simd", iv, ov, simd_body.ptr, simd_header.ptr, true, false);
+    if (k.ctx == null) return error.GateGemmKernel;
+    simd_kernel = k;
+    return k;
+}
 
 fn kernel(arm: Arm) !mlx.mlx_fast_metal_kernel {
     const slot = &kernels[@backingInt(arm)];
@@ -159,8 +179,8 @@ fn launch(s: mlx.mlx_stream, kern: mlx.mlx_fast_metal_kernel, a: A, b: A, mma: m
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "TB", mlx.mlx_array_dtype(b)));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "OUT_R", out_r));
     const ints = [_]struct { [*:0]const u8, u32 }{
-        .{ "BM", t.bm },                         .{ "BN", t.bn },                         .{ "BK", t.bk },
-        .{ "WM", t.wm },                         .{ "WN", t.wn },                         .{ "SWZ", t.swz },
+        .{ "BM", t.bm },                        .{ "BN", t.bn },                        .{ "BK", t.bk },
+        .{ "WM", t.wm },                        .{ "WN", t.wn },                        .{ "SWZ", t.swz },
         .{ "AM", @intFromBool(m % t.bm == 0) }, .{ "AN", @intFromBool(n % t.bn == 0) }, .{ "AK", @intFromBool(kd % t.bk == 0) },
     };
     for (ints) |p| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, p[0], @intCast(p[1])));
@@ -186,9 +206,13 @@ pub fn router(s: mlx.mlx_stream, x: A, w: A, nax: bool) !?A {
 
 /// `router` on `arm`'s kernel.
 pub fn routerArm(s: mlx.mlx_stream, x: A, w: A, nax: bool, arm: Arm) !?A {
-    if (!nax or !mlx.streamIsGpu(s)) return null;
+    if (!mlx.streamIsGpu(s)) return null;
     const mnk = shapeOf(x, w) orelse return null;
     if (!mlxRegular(mnk[0], mnk[1], mnk[2])) return null;
+    if (!nax) {
+        if (arm != .shipped or device.deviceGeneration().gen < 15) return null;
+        return try launch(s, try buildSimdKernel(), x, w, .float32, .float32, simd_tile, mnk);
+    }
     return try launch(s, try kernel(arm), x, w, .float32, .float32, tile, mnk);
 }
 

@@ -173,6 +173,7 @@ pub fn loadSettings(buf: []u8, config: *const ModelConfig) []const u8 {
     if (headMxfp8Setting(config)) |on| w.print("\"lm_head_mxfp8\":{s}", .{if (on) "true" else "false"}) catch unreachable;
     if (config.mtp_override) |on| w.print("{s}\"mtp\":{s}", .{ if (w.end > 1) "," else "", if (on) "true" else "false" }) catch unreachable;
     if (config.int8_prefill_override) |on| w.print("{s}\"int8_prefill\":{s}", .{ if (w.end > 1) "," else "", if (on) "true" else "false" }) catch unreachable;
+    if (config.isDsv41() and transformer_mod.cli().ane_prefill_cli) w.print("{s}\"ane_prefill\":true", .{if (w.end > 1) "," else ""}) catch unreachable;
     if (config.qwen4_w8a8_override) |mode| w.print("{s}\"qwen4_w8a8\":\"{s}\"", .{ if (w.end > 1) "," else "", @tagName(mode) }) catch unreachable;
     if (config.accel_declined) w.print("{s}\"accel\":false", .{if (w.end > 1) "," else ""}) catch unreachable;
     if (config.has_vision and !cold_load.coldLoadVision(config.has_vision)) {
@@ -2978,6 +2979,20 @@ test "driver: the load settings JSON carries the head and stream_experts setting
     try std.testing.expectEqualStrings("{\"lm_head_mxfp8\":false,\"stream_experts\":true}", loadSettings(&buf, &config));
     config.stream_experts_override = .{ .rows = 64 };
     try std.testing.expectEqualStrings("{\"lm_head_mxfp8\":false,\"stream_experts\":64}", loadSettings(&buf, &config));
+}
+
+test "dsv41 ANE: only the opted-in DeepSeek plugin receives the prefill setting" {
+    var buf: [256]u8 = undefined;
+    const cli = transformer_mod.cli();
+    const saved = cli.ane_prefill_cli;
+    defer cli.ane_prefill_cli = saved;
+    var c: ModelConfig = .{ .model_type = "deepseek_v41", .mtp_override = false };
+    cli.ane_prefill_cli = false;
+    try std.testing.expectEqualStrings("{\"mtp\":false}", loadSettings(&buf, &c));
+    cli.ane_prefill_cli = true;
+    try std.testing.expectEqualStrings("{\"mtp\":false,\"ane_prefill\":true}", loadSettings(&buf, &c));
+    c.model_type = "qwen3_5";
+    try std.testing.expectEqualStrings("{\"mtp\":false}", loadSettings(&buf, &c));
 }
 
 test "plugin driver: the load settings carry the model's lm_head_mxfp8 and mtp" {

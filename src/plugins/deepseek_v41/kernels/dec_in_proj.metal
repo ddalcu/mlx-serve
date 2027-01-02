@@ -19,7 +19,7 @@ if constexpr (NAX) {
     const bool live = fm < R;
     float tile[16];
     dsv41_nax_affine<BITS, GS, D, NSG, R>(tile, wq, (const device bfloat*)wsc, qb,
-        hin + (live ? fm : 0) * D, tg * 32 + fm, sg * 64 + f4 * 16, live);
+        hin + (live ? fm : 0) * D, tg * 32 + fm, sg * 64 + f4 * 16, live, ushort(lane));
     if (live) {
       threadgroup float* dst = part + (sg * R + fm) * 32 + f4 * 4;
       for (int i = 0; i < 4; ++i) {

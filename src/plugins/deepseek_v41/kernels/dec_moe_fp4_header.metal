@@ -53,6 +53,46 @@ inline void dec_fp4_up_routed(const device uint32_t* w, const device uint8_t* sc
   acc[1] = simd_sum(acc[1]);
 }
 
+// Same as `dec_fp4_up_routed` for a pair of rows (`r0`, `r1`) sharing an expert: loads each gate/up unit once for both rows
+// while keeping each row's FMA order bit-identical to its one-row launch.
+template <int K, int N, typename T>
+inline void dec_fp4_up_routed_pair(const device uint32_t* w, const device uint8_t* sc, size_t row, const device T* x0, const device T* x1, uint lane, thread float (&acc)[2][2]) {
+  constexpr uint KW = K / 8, KG = K / 32, UPL = K / 1024;
+  const device uint4* w0 = (const device uint4*)(w + row * KW) + lane;
+  const device uint4* w1 = (const device uint4*)(w + (row + N) * KW) + lane;
+  const device uint8_t* s0 = sc + row * KG + lane;
+  const device uint8_t* s1 = sc + (row + N) * KG + lane;
+  acc[0][0] = acc[0][1] = acc[1][0] = acc[1][1] = 0.0f;
+#pragma unroll
+  for (uint k = 0; k < UPL; ++k) {
+    const uint4 q0 = w0[32 * k], q1 = w1[32 * k];
+    const float f0 = dec_fp4_scale(uint(s0[32 * k])), f1 = dec_fp4_scale(uint(s1[32 * k]));
+    const uint off = (32 * k + lane) * 4;
+    const device uint4* xu0 = (const device uint4*)x0 + off;
+    const device uint4* xu1 = (const device uint4*)x1 + off;
+    acc[0][0] = fma(f0, dec_fp4_dot(q0, xu0), acc[0][0]);
+    acc[0][1] = fma(f1, dec_fp4_dot(q1, xu0), acc[0][1]);
+    acc[1][0] = fma(f0, dec_fp4_dot(q0, xu1), acc[1][0]);
+    acc[1][1] = fma(f1, dec_fp4_dot(q1, xu1), acc[1][1]);
+  }
+  acc[0][0] = simd_sum(acc[0][0]);
+  acc[0][1] = simd_sum(acc[0][1]);
+  acc[1][0] = simd_sum(acc[1][0]);
+  acc[1][1] = simd_sum(acc[1][1]);
+}
+
+// Bound live shared-expert accumulators to <= 4 rows per call so large-R launches do not inflate pipeline registers for
+// every routed simdgroup.
+template <int RG, int K, int N, int TOPK, typename T>
+inline void dec_fp4_up_shared_chunk(const device uint32_t* sw, const device uint8_t* ss, uint n_col, const device T* x, uint lane, float limit, device T* out) {
+  float acc[RG][2];
+  dec_up_shared<RG, K, N, T>(sw, ss, n_col, x, lane, acc);
+  if (lane == 0) {
+#pragma unroll
+    for (int r = 0; r < RG; ++r) out[(r * (TOPK + 1) + TOPK) * N + n_col] = dec_up_act<T>(acc[r][0], acc[r][1], limit, 1.0f);
+  }
+}
+
 // A lane's part of the expert row `row` of the fused-down bank (mxfp4, K inputs) against `x`: units first, first + step...
 template <int K, typename T>
 inline float dec_fp4_down_routed(const device uint32_t* w, const device uint8_t* sc, size_t row, const device T* x, uint first, uint step) {

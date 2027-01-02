@@ -323,6 +323,7 @@ const CliState = struct {
     lm_head_mxfp8_cli: ?bool = null,
     /// `--mtp-head-kv-quant`.
     mtp_head_kv_quant: bool = false,
+    ane_prefill_cli: bool = false,
 };
 pub const cli_shared = @import("../../sdk/util/shared.zig").Shared(CliState, "transformer_cli", .{}, @This());
 pub inline fn cli() *CliState {

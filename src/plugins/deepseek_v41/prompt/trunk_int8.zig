@@ -48,6 +48,9 @@ fn eligible(rows: usize, k: usize, n: usize, bits: u32, gs: u32) bool {
 }
 
 pub fn apply(sc: *d.Scope, m: *const d.Dsv41Model, l: *const d.Lin, x: A) !A {
+    if (m.mxfp8_prefill_simd) |mk| if (m.trace == null and m.stream_tap == null and !m.exact.on and mlx.streamIsGpu(sc.s)) {
+        if (try @import("mxfp8_simd.zig").linear(sc, mk, l, x)) |y| return y;
+    };
     const xs = mlx.getShape(x);
     if (xs.len != 2 or l.ext != null or l.qp.mode != .affine or l.s.ctx == null or l.b.ctx == null)
         return l.apply(sc, x);

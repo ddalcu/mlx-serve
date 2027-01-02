@@ -35,7 +35,7 @@ pub fn halves(d: *const abi.DistOps, stream: abi.Stream, rows: u32, ctx: *anyopa
 // MLX streams belong to the inference thread. A separate CPU queue lets A's view finish while B is on the link.
 pub const relay_tls = @import("../../../sdk/util/shared.zig").SharedThreadLocal(mlx.mlx_stream, "cluster_relay", .{}, @This());
 
-fn halfHop(g: *Graph, x: Array) !Array {
+pub fn halfHop(g: *Graph, x: Array) !Array {
     const vec = mlx.mlx_vector_array_new_value(x);
     defer _ = mlx.mlx_vector_array_free(vec);
     try mlx.check(mlx.mlx_async_eval(vec));

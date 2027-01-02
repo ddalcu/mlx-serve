@@ -733,7 +733,7 @@ test "deepseek_v41 CED encode interior: mid-prefill snap_at and cancelled prefil
     }
 }
 
-test "deepseek_v41 CED encode interior: all_rows, pair, TP and disabled CED never encode" {
+test "deepseek_v41 CED encode interior: all_rows, pair and disabled CED never encode" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -756,15 +756,12 @@ test "deepseek_v41 CED encode interior: all_rows, pair, TP and disabled CED neve
     try testing.expectEqual(@as(u64, 0), m.mdl.ced_stats.encode_chunks);
     v41.table.release_slot.?(t.m, 1);
 
-    // 2) `m.pair != null` and `m.tp != null` refuse `Want.encode`.
+    // 2) `m.pair != null` refuses `Want.encode` (`m.tp != null` forwards bit 4 in the step header).
     var st = try dsv41.initState(m.mdl, testing.allocator);
     defer st.deinit();
     m.mdl.pair = .{ .lo = 1, .hi = 2, .worker = false };
     try testing.expectError(error.Dsv41EncodeUnsupported, dsv41.extend(m.mdl, testing.allocator, &st, p[0..16], .encode));
     m.mdl.pair = null;
-    m.mdl.tp = .{ .rank = 0, .size = 4 };
-    try testing.expectError(error.Dsv41EncodeUnsupported, dsv41.extend(m.mdl, testing.allocator, &st, p[0..16], .encode));
-    m.mdl.tp = null;
 
     // 3) Disabled CED (`MLX_SERVE_DSV41_CED=0`) never encodes even on `.none` forwards.
     const prev_ced = env.get(.MLX_SERVE_DSV41_CED);

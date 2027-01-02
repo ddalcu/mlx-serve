@@ -23,6 +23,7 @@ OpensourceWTF's EXL3 streaming repacks through the `turboexl3_ds41` quant plugin
   equivalence tests and the `DSV41_DEC_UBENCH` meters.
 - `prompt/`: the wide prompt layers' exact rewrites (each file's header names its change and gain): the gather's
   kernels (`attn_core`, `q_tail`, `scratch_attn` regions and ring), the hc and router fusions (`hc_fuse`, `gate_gemm`),
+  M3+ `simdgroup_matrix` MXFP8/MXFP4 prefill (`mxfp8_simd`, `moe_simd`) with AMX co-execution (`moe_amx`) and opt-in Dual-ANE trunk offload (`ane_trunk`),
   span grouping (`idx_group`), buffers kept or reused (`transient_keep`, `scratch_x1` on `scratch`),
   Engram's direct read (`engram_direct`), the embedding pread and a plugin bank's own pieces (`wide_early`, `woa_rows`,
   `flash_attn`: the lossy flash kernel, default on beside a plugin bank only).
@@ -45,7 +46,7 @@ OpensourceWTF's EXL3 streaming repacks through the `turboexl3_ds41` quant plugin
 ## Facts the table declares
 - `owns_decode_state`, `slot_state` + `batches_decode` (streamed: single-flight): active state in `dec_state`, other
   live slots in `parked`; decode and DSpark rounds batch through `extendBatched` (window, compressor and indexer per
-  state, the rest over the batch on a NAX GPU: `dec_batch`) and `dsparkDraftBatched`. Each State owns its pending capture.
+  state, the rest over the batch: `dec_batch`, with `batch.attn` on NAX GPUs) and `dsparkDraftBatched`. Each State owns its pending capture.
 - `ablation`: a request's `Forward.ablation` is armed on the slot's state (`stateArm`) and freed with it; embedding,
   attention, FFN/MoE, Engram value, rewind replays and DSpark rounds ablate; a tensor split arms every rank (`tpArm`)
   and ablates after `tpSum`, a layer pair refuses; a snapshot resumes its variant, an unkeyed one never continues rows,

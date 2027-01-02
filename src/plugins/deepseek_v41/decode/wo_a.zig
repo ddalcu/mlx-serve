@@ -24,11 +24,20 @@ const Scope = dsv41.Scope;
 pub const SOURCE = kernelSource("plugins/deepseek_v41/kernels/dec_wo_a.metal");
 /// The e4m3 pair decode the SDK's mxfp8 GEMV uses, a word's four values, and the matrix units' tile op.
 pub const HEADER = mxfp8_qmv.HEADER ++ kernelSource("plugins/deepseek_v41/kernels/dec_wo_a_header.metal") ++ kernelSource("plugins/deepseek_v41/kernels/dec_nax_header.metal");
+pub const SIMD_HEADER: [:0]const u8 = "#define DSV41_SIMD_MAT 1\n" ++ HEADER;
 pub const INS = [_][*:0]const u8{ "pacc", "pm", "pl", "sink", "meta", "periods", "w", "scales", "counter" };
 pub const OUTS = [_][*:0]const u8{ "out", "parts" };
 
+fn activeHeader() [:0]const u8 {
+    return if (!device.naxAvailable() and device.deviceGeneration().gen >= 15) SIMD_HEADER else HEADER;
+}
+
+fn matUnitsAvailable() bool {
+    return device.naxAvailable() or device.deviceGeneration().gen >= 15;
+}
+
 pub fn build() !mlx.mlx_fast_metal_kernel {
-    return dsv41.buildKernel("dsv41_dec_wo_a", &INS, &OUTS, SOURCE, HEADER);
+    return dsv41.buildKernel("dsv41_dec_wo_a", &INS, &OUTS, SOURCE, activeHeader());
 }
 
 /// The head's width: 32 lanes of 16 channels.
@@ -49,8 +58,11 @@ const NAX_NSG = 4;
 const NAX_NR = 32;
 
 fn useNax(rows: c_int, splits: c_int) bool {
-    const threshold: c_int = if (splits == 8) 2 else if (splits > 4) 3 else 4;
-    return rows >= threshold and device.naxAvailable();
+    if (device.naxAvailable()) {
+        const threshold: c_int = if (splits == 8) 2 else if (splits > 4) 3 else 4;
+        return rows >= threshold;
+    }
+    return rows >= 5 and matUnitsAvailable();
 }
 
 /// One dispatch from the shapes: the grid, the threadgroup, the outputs and the template ints; null where the kernel
@@ -384,6 +396,21 @@ const decl_nax: metal.Launch = .{
     .min_gen = 17,
 };
 
+const decl_simd: metal.Launch = .{
+    .name = "dsv41_dec_wo_a",
+    .inputs = &INS,
+    .outputs = &OUTS,
+    .source = SOURCE,
+    .header = SIMD_HEADER,
+    .tg_bytes = 4 * (decode.max_rows * (HD + 8) / 2 + decode.max_rows * 9 + 1),
+    .offline = false,
+    .min_gen = 15,
+};
+
+fn activeMatDecl() *const metal.Launch {
+    return if (!device.naxAvailable() and device.deviceGeneration().gen >= 15) &decl_simd else &decl_nax;
+}
+
 pub fn register(set: *kc.Set) !void {
     try kit.add(set, WoA, &decl, .{}, .{
         .name = "dsv41 dec wo_a (split merge, inverse rope, grouped mxfp8)",
@@ -405,6 +432,16 @@ pub fn register(set: *kc.Set) !void {
         .tiles = .{ .{}, .{ .size = NAX_NR * NAX_NSG, .step = NAX_NR * NAX_NSG, .min = NAX_NR * NAX_NSG }, .{} },
         .served = &served_nax,
         .nax = true,
+    });
+    try kit.add(set, WoA, &decl_simd, .{ .nax = true }, .{
+        .name = "dsv41 dec wo_a (M3+ simdgroup_matrix)",
+        .accum = .f32,
+        .depth = depthWoA,
+        .ops = 8,
+        .out = .bf16,
+        .in_place = true,
+        .tiles = .{ .{}, .{ .size = NAX_NR * NAX_NSG, .step = NAX_NR * NAX_NSG, .min = NAX_NR * NAX_NSG }, .{} },
+        .served = &served_nax,
     });
 }
 
@@ -647,13 +684,13 @@ test "dsv41 dec wo_a: the declared launches are the wrapper's, byte for byte" {
     var sc = Scope.init(a, mlx.gpuStream());
     defer sc.deinit();
     for ([_]bool{ false, true }) |nax| {
-        if (nax and !device.naxAvailable()) continue;
+        if (nax and !matUnitsAvailable()) continue;
         const c = try a.create(kit.Case(WoA));
         defer {
             c.deinit();
             a.destroy(c);
         }
-        c.* = .init(a, if (nax) &decl_nax else &decl, .{ .nax = nax });
+        c.* = .init(a, if (nax) activeMatDecl() else &decl, .{ .nax = nax });
         try testing.expect(try c.prepare(.{ .rows = if (nax) 6 else 2, .n = 128, .k = HPG * HD }, .random, 7));
         try c.run();
         const mine = try a.dupe(u8, c.rig.outputBytes());
@@ -742,7 +779,7 @@ test "dsv41 dec wo_a: ubench" {
     }
     var sc = Scope.init(gpa, mlx.gpuStream());
     defer sc.deinit();
-    const kern = try dsv41.buildKernel("dsv41_dec_wo_a_dep", &(INS ++ [_][*:0]const u8{"dep"}), &OUTS, SOURCE, HEADER);
+    const kern = try dsv41.buildKernel("dsv41_dec_wo_a_dep", &(INS ++ [_][*:0]const u8{"dep"}), &OUTS, SOURCE, activeHeader());
     defer _ = mlx.mlx_fast_metal_kernel_free(kern);
     const merge = try dsv41.buildKernel("dsv41_attn_merge_dep", &(dsv41.ATTN_MERGE_INS ++ [_][*:0]const u8{"dep"}), &.{"out"}, dsv41.ATTN_MERGE_SOURCE, dsv41.UNROPE_HEADER);
     defer _ = mlx.mlx_fast_metal_kernel_free(merge);

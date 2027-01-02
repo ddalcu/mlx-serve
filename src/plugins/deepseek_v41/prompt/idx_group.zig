@@ -64,9 +64,9 @@ pub fn shardRange(rows: usize, rank: usize, size: usize) ShardRange {
     };
 }
 
-/// Whether auto TP row-sharded indexing activates for a wide chunk at `p0` (NAX GPUs only).
-pub fn spAutoActive(nax: bool, tp_size: usize, p0: usize, span: usize, region_rows: usize, L: usize) bool {
-    return nax and tp_size >= 2 and p0 >= sp_auto_p0 and span > region_rows and L > 0;
+/// Whether auto TP row-sharded indexing activates for a wide chunk at `p0`.
+pub fn spAutoActive(gpu_ok: bool, tp_size: usize, p0: usize, span: usize, region_rows: usize, L: usize) bool {
+    return gpu_ok and tp_size >= 2 and p0 >= sp_auto_p0 and span > region_rows and L > 0;
 }
 
 /// Whether wide prefill emits compact int32 candidate block IDs so later index layers score only the `kb * bs`

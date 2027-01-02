@@ -61,7 +61,7 @@ if constexpr (NAX) {
   const bool live = int(fm) < R;
   float acc[16];
   for (int i = 0; i < 16; ++i) acc[i] = 0.0f;
-  dsv41_nax_mxfp8<D / 64, 4, 2, 8>(acc, rows, first, (const threadgroup uint4*)(xw + (live ? int(fm) : 0) * (PITCH / 2)) + f4 * 2, live);
+  dsv41_nax_mxfp8<D / 64, 4, 2, 8>(acc, rows, first, (const threadgroup uint4*)(xw + (live ? int(fm) : 0) * (PITCH / 2)) + f4 * 2, live, ushort(lane));
   if (live) {
     const uint col = row0 + uint(f4) * 4u;
     for (int i = 0; i < 4; ++i) {

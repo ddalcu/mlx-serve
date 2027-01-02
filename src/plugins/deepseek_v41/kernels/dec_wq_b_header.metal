@@ -69,6 +69,46 @@ METAL_FUNC void dsv41_wqb_affine(const device uint* w, const device bfloat* scal
   }
 }
 
+// Same as `dsv41_wqb_dots`, streaming one 256-wide step at a time instead of holding all NP x 5 steps in registers.
+template <int R, int NP>
+METAL_FUNC void dsv41_wqb_stream_dots(const device uint4* wp, const device uchar* sp, const threadgroup ushort4* xs, uint lane, thread float (&acc)[NP][R]) {
+  const uint h = lane >> 4, j = lane & 15;
+  for (int p = 0; p < NP; ++p) {
+    const device uint4* wr = wp + (2 * p + h) * 80 + j;
+    const device uchar* sr = sp + (2 * p + h) * 40 + (j >> 1);
+    for (int r = 0; r < R; ++r) acc[p][r] = 0.0f;
+    for (int s = 0; s < 5; ++s) {
+      const uint4 qv = wr[16 * s];
+      const uint ev = uint(sr[8 * s]);
+      const uint u[4] = {qv.x, qv.y, qv.z, qv.w};
+      float4 wv[4];
+      for (int i = 0; i < 4; ++i) wv[i] = dsv41_wqb_e4m3x4(u[i]);
+      const float sf = dsv41_wqb_scale(ev);
+      for (int r = 0; r < R; ++r) {
+        const threadgroup ushort4* xr = xs + (r * 5 + s) * 64 + j;
+        const float4 x0 = dsv41_wqb_unbf(xr[0]), x1 = dsv41_wqb_unbf(xr[16]), x2 = dsv41_wqb_unbf(xr[32]), x3 = dsv41_wqb_unbf(xr[48]);
+        float d = x0.x * wv[0].x;
+        d = metal::fma(x0.y, wv[0].y, d);
+        d = metal::fma(x0.z, wv[0].z, d);
+        d = metal::fma(x0.w, wv[0].w, d);
+        d = metal::fma(x1.x, wv[1].x, d);
+        d = metal::fma(x1.y, wv[1].y, d);
+        d = metal::fma(x1.z, wv[1].z, d);
+        d = metal::fma(x1.w, wv[1].w, d);
+        d = metal::fma(x2.x, wv[2].x, d);
+        d = metal::fma(x2.y, wv[2].y, d);
+        d = metal::fma(x2.z, wv[2].z, d);
+        d = metal::fma(x2.w, wv[2].w, d);
+        d = metal::fma(x3.x, wv[3].x, d);
+        d = metal::fma(x3.y, wv[3].y, d);
+        d = metal::fma(x3.z, wv[3].z, d);
+        d = metal::fma(x3.w, wv[3].w, d);
+        acc[p][r] = metal::fma(sf, d, acc[p][r]);
+      }
+    }
+  }
+}
+
 // Those rows against R rows of x, held as chunks of four bf16: chunk (r, s, t, j) at ((r * 5 + s) * 4 + t) * 16 + j for
 // k = 256 s + 16 j + 4 t, so the 16 lanes of a half read consecutive chunks.
 template <int R, int NP>
