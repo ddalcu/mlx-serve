@@ -78,7 +78,6 @@ If one Mac has already processed a long prompt, another can reuse that work. Sha
 
 - The live microphone API supports real-time conversations. In a test with 12 listeners, running Phonon on the CPU reduced the slowdown for a simultaneous chat from about 14% to 3%.
 - Use Valkey or Redis on a trusted network to share prompt caches. Partition requests with `X-Cache-Group`.
-- **d1-3B decisions read pictures**: `images` on `/v1/decisions` now work on LiquidAI's d1-3B (bf16, fp16 and 8-bit), as they do on d1-2B. On both, a picture over 64 megapixels or thinner than 200:1 is refused, as is a request over 128 megapixels in all.
 - Simultaneous requests no longer interrupt each other's replies. Streamed chat and `/v1/messages` responses now log elapsed time alongside token counts, matching `/v1/completions`.
 - Replies that mention tools no longer stall or end early. Arguments containing `<parameter=` arrive intact. Required tool calls on NemoChonk and Mistral retain their arguments, and Qwen3.5+ and Qwen4 on MLX call only declared tools.
 - Rescanning removes inactive, auto-discovered models with missing folders from `/v1/models` without a restart. A warm-up interrupted by a busy server runs again at the next load.
