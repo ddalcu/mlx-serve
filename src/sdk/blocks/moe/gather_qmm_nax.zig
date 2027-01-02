@@ -15,7 +15,7 @@ pub const NAX_HEADER = fp4.SCALE_HEADER ++ kernelSource("kernels/moe/gather_qmm_
 pub const SCAN_HEADER = "#define MLXSERVE_TILE_SCAN_ONLY\n" ++ kernelSource("kernels/moe/gather_qmm_nax_header.metal") ++ "\n" ++ kernel_text.tg1024_header;
 pub const SCAN_SOURCE = kernelSource("kernels/moe/gather_qmm_nax_scan.metal") ++ kernel_text.tg1024_tail;
 
-pub const Plan = struct { sched: enum { seg, db }, bm: c_int, bk: c_int, gx: c_int, pad: c_int };
+pub const Plan = struct { sched: enum { seg, db }, bm: c_int, bk: c_int, gx: c_int, pad: c_int, mx_regs: bool = false };
 /// `mx`: an FP4 bank (uint8 scales, no biases: e8m0 per 32 for MXFP4, e4m3 per 16 for NVFP4) instead of affine.
 const CanaryKey = struct { plan: Plan, bits: u32, group: u32, align_n: bool, align_k: bool, mx: bool };
 const MmKey = struct { rows: c_int, n: c_int, k: c_int, max_tiles: c_int, plan: Plan, bits: u32, group: u32, mx: bool, mapped: bool = false, paired: bool = false, weighted: bool = false, limit: u32 = 0, esc: u32 = 0 };
@@ -30,6 +30,23 @@ var weighted_canaries: std.AutoHashMapUnmanaged(CanaryKey, bool) = .{};
 var engaged_logged = false;
 var mapped_engaged_logged = false;
 var paired_engaged_logged = false;
+
+/// For short expert runs the two 32-wide groups feed the matrix unit from registers.
+/// For longer runs only the mapped gate/up benefits from a deeper K step.
+pub fn mxPromptPlan(rows: c_int, experts: c_int, k: c_int, n: c_int, mapped: bool, dev: device_mod.Device) Plan {
+    const bank = if (mapped) k == 5120 and n == 4608 else k == 2304 and n == 5120;
+    if (bank and experts == 384 and dev.gen == 17 and dev.dies == 2 and dev.nax and env.notOff(.MLX_SERVE_MXFP4_PROMPT_TILES)) {
+        if (rows >= 2 * experts and rows <= 40 * experts)
+            return .{ .sched = .db, .bm = if (rows < 16 * experts) 32 else 64, .bk = 64, .gx = 4, .pad = 0, .mx_regs = true };
+        if (mapped and rows >= 52 * experts and rows < 72 * experts)
+            return .{ .sched = .seg, .bm = 96, .bk = 128, .gx = 32, .pad = 0 };
+        if (mapped and rows >= 72 * experts and rows < 120 * experts)
+            return .{ .sched = .seg, .bm = 128, .bk = 128, .gx = 32, .pad = 0 };
+        if (mapped and rows >= 120 * experts and rows <= 128 * experts)
+            return .{ .sched = .seg, .bm = 160, .bk = 128, .gx = 16, .pad = 0 };
+    }
+    return plan(rows, experts, k, n, false);
+}
 
 /// Tile configuration by mean rows per expert and K. The 96+-row rungs are ours: oMLX's
 /// seg tiles were measured against mlx 0.32.2, whose sorted kernel masked whole row blocks;
@@ -160,6 +177,10 @@ var mm_configs = @import("../../../mlx/kernel_cache.zig").QsaCfgCache(MmKey, 1){
 
 /// Gate/up and down alternate every layer. Borrow until the next launch.
 fn mmConfig(key: MmKey) !mlx.mlx_fast_metal_kernel_config {
+    // Each register step reads 64 weights and both adjacent E8M0 bytes without a tail mask.
+    if (key.plan.mx_regs and (!key.mx or key.bits != 4 or key.group != 32 or key.paired or
+        key.plan.sched != .db or key.plan.bk != 64 or (key.plan.bm != 32 and key.plan.bm != 64) or @mod(key.k, 64) != 0 or @mod(key.n, 64) != 0))
+        return error.InvalidMxRegisterPlan;
     if (mm_configs.get(key)) |hit| return hit[0];
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     errdefer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
@@ -174,6 +195,7 @@ fn mmConfig(key: MmKey) !mlx.mlx_fast_metal_kernel_config {
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "GS", @intCast(key.group)));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "BITS", @intCast(key.bits)));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "MX", @intFromBool(key.mx)));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_bool(cfg, "MX_REGS", key.plan.mx_regs));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "SCHED", if (key.plan.sched == .db) 1 else 0));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_bool(cfg, "ALIGN_N", @rem((if (key.paired) key.n * 2 else key.n), 64) == 0));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_bool(cfg, "ALIGN_K", @rem(key.k, key.plan.bk) == 0));
@@ -305,8 +327,14 @@ fn launchWithTiles(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: ml
     return applyOne(try kernel(false), &inputs, cfg, s);
 }
 
+fn canaryCounts(key: CanaryKey) [8]u32 {
+    // Keep 340 rows, with a full tile and a tail even for the 160-row MXFP4 plan.
+    if (key.mx and key.plan.bm == 160) return .{ 38, 0, 5, 33, 64, 17, 172, 11 };
+    return .{ 70, 0, 5, 33, 64, 17, 140, 11 };
+}
+
 fn canary(key: CanaryKey, s: mlx.mlx_stream) !bool {
-    const counts = [_]u32{ 70, 0, 5, 33, 64, 17, 140, 11 };
+    const counts = canaryCounts(key);
     const rows: c_int = 340;
     const n: c_int = if (key.align_n) 128 else 96;
     const k: c_int = if (key.align_k) 256 else if (key.plan.bk == 128) 320 else 160;
@@ -452,7 +480,10 @@ fn sortedGatherAt(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx
     if (!supported(x, w, sc, bi, idx, bits, group, mx, null, prompt)) return null;
     const xs = mlx.getShape(x);
     const ws = mlx.getShape(w);
-    const p = plan(xs[0], ws[0], xs[2], ws[1], false);
+    const p = if (prompt and mx and bits == 4 and group == 32)
+        mxPromptPlan(xs[0], ws[0], xs[2], ws[1], false, device_mod.device())
+    else
+        plan(xs[0], ws[0], xs[2], ws[1], false);
     const key: CanaryKey = .{ .plan = p, .bits = bits, .group = group, .align_n = @rem(ws[1], 64) == 0, .align_k = @rem(xs[2], p.bk) == 0, .mx = mx };
     if (!armed(key, s)) return null;
     const use_tiles = if (pre_tiles != null and pre_bm == p.bm) pre_tiles else null;
@@ -489,7 +520,7 @@ fn canaryMapped(key: CanaryKey, paired: bool, weighted: bool, s: mlx.mlx_stream)
     var x = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(x);
     try mlx.check(mlx.mlx_random_normal(&x, &[_]c_int{ tokens, 1, k }, 3, .bfloat16, 0, 0.5, random_key, s));
-    const counts = [_]u32{ 70, 0, 5, 33, 64, 17, 140, 11 };
+    const counts = canaryCounts(key);
     var ids_data: [rows]u32 = undefined;
     var map_data: [rows]u32 = undefined;
     var wt_data: [rows]f32 = undefined;
@@ -591,14 +622,20 @@ fn armedMapped(key: CanaryKey, paired: bool, weighted: bool, s: mlx.mlx_stream) 
         break :blk false;
     };
     cache.put(std.heap.c_allocator, key, ok) catch return false;
+    if (ok and !paired and key.mx and key.group == 32 and (key.plan.mx_regs or key.plan.bk == 128))
+        log.info("[gather-nax] MXFP4 prompt row map enabled regs={} bm={d} bk={d} gx={d}\n", .{ key.plan.mx_regs, key.plan.bm, key.plan.bk, key.plan.gx });
     if (!ok) log.warn("[gather-nax] {s} canary mismatch: {d}-bit group={d} {s} bm={d} bk={d}\n", .{ if (!paired) @as([]const u8, "mapped") else if (weighted) "weighted" else "paired", key.bits, key.group, @tagName(key.plan.sched), key.plan.bm, key.plan.bk });
     return ok;
 }
 
-fn mappedKey(x: mlx.mlx_array, w: mlx.mlx_array, idx: mlx.mlx_array, bits: u32, group: u32, mx: bool, paired: bool) CanaryKey {
+fn mappedKey(x: mlx.mlx_array, w: mlx.mlx_array, idx: mlx.mlx_array, bits: u32, group: u32, mx: bool, paired: bool, prompt: bool) CanaryKey {
     const xs = mlx.getShape(x);
     const ws = mlx.getShape(w);
-    const p = plan(mlx.getShape(idx)[0], ws[0], xs[2], ws[1], paired);
+    const rows = mlx.getShape(idx)[0];
+    const p = if (prompt and !paired and mx and bits == 4 and group == 32)
+        mxPromptPlan(rows, ws[0], xs[2], ws[1], true, device_mod.device())
+    else
+        plan(rows, ws[0], xs[2], ws[1], paired);
     return .{ .plan = p, .bits = bits, .group = group, .align_n = @rem(ws[1], 64) == 0, .align_k = @rem(xs[2], p.bk) == 0, .mx = mx };
 }
 
@@ -619,7 +656,7 @@ pub fn sortedGatherMappedPromptWithTiles(x: mlx.mlx_array, row_map: mlx.mlx_arra
 fn sortedGatherMappedAt(x: mlx.mlx_array, row_map: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, idx: mlx.mlx_array, pre_tiles: ?Tiles, pre_bm: c_int, bits: u32, group: u32, mx: bool, nax_available: bool, prompt: bool, s: mlx.mlx_stream) !?mlx.mlx_array {
     if (!nax_available or !mlx.streamIsGpu(s)) return null;
     if (!supported(x, w, sc, bi, idx, bits, group, mx, row_map, prompt)) return null;
-    const key = mappedKey(x, w, idx, bits, group, mx, false);
+    const key = mappedKey(x, w, idx, bits, group, mx, false, prompt);
     if (!armed(key, s) or !armedMapped(key, false, false, s)) return null;
     const use_tiles = if (pre_tiles != null and pre_bm == key.plan.bm) pre_tiles else null;
     const out = try launchMappedWithTiles(x, row_map, w, sc, bi, idx, null, use_tiles, bits, group, mx, key.plan, s);
@@ -671,7 +708,7 @@ fn sortedGateUpAll(x: mlx.mlx_array, row_map: mlx.mlx_array, w: mlx.mlx_array, s
     if (!scales.fits(mlx.getShape(w)[0], mlx.mlx_array_dtype(x))) return null;
     if (!validWt(row_wt, idx)) return null;
     const weighted = row_wt != null;
-    const key = mappedKey(x, w, idx, bits, group, mx, true);
+    const key = mappedKey(x, w, idx, bits, group, mx, true, false);
     if (!armed(key, s) or !armedMapped(key, false, false, s) or !armedMapped(key, true, weighted, s)) return null;
     const use_tiles = if (pre_tiles != null and pre_bm == key.plan.bm) pre_tiles else null;
     const out = try launchMappedWithTiles(x, row_map, w, sc, bi, idx, .{ .w = up_w, .sc = up_sc, .bi = up_bi, .sigtab = sigtab, .row_wt = row_wt orelse .{ .ctx = null }, .limit = limit, .scales = scales }, use_tiles, bits, group, mx, key.plan, s);
@@ -1311,16 +1348,25 @@ fn expectBitEqualNan(a: mlx.mlx_array, b: mlx.mlx_array, s: mlx.mlx_stream) !voi
 test "segmented NAX gathers on every fp4 code: all 16 e2m1 codes, every e4m3 / e8m0 scale code (NaNs, subnormals, 2^-127..2^127), NaN rows, the clamp on NaN" {
     try requireNax();
     errdefer dropOwnLatch();
+    const saved = env.override(.MLX_SERVE_MXFP4_PROMPT_TILES, null);
+    defer saved.restore();
+    const ultra: device_mod.Device = .{ .gen = 17, .dies = 2, .nax = true };
     const s = mlx.gpuStream();
     const experts: c_int = 8;
     const n: c_int = 64;
     const k: c_int = 512;
-    const tokens: c_int = 96;
+    const tokens: c_int = 104;
     const rows = tokens * 4;
     const alloc = std.testing.allocator;
     const ids_data = try alloc.alloc(u32, @intCast(rows));
     defer alloc.free(ids_data);
-    for (ids_data, 0..) |*v, i| v.* = @intCast(i * @as(usize, @intCast(experts)) / @as(usize, @intCast(rows)));
+    // Exercise both sides of the 16-row and 64-row boundaries and a full 160-row tile plus a tail.
+    var offset: usize = 0;
+    for ([_]usize{ 1, 15, 16, 17, 63, 64, 65, 175 }, 0..) |count, expert| {
+        @memset(ids_data[offset..][0..count], @intCast(expert));
+        offset += count;
+    }
+    try std.testing.expectEqual(ids_data.len, offset);
     const ids = mlx.mlx_array_new_data(ids_data.ptr, &[_]c_int{rows}, 1, .uint32);
     defer _ = mlx.mlx_array_free(ids);
     const map_data = try alloc.alloc(u32, @intCast(rows));
@@ -1333,7 +1379,7 @@ test "segmented NAX gathers on every fp4 code: all 16 e2m1 codes, every e4m3 / e
     try mlx.check(mlx.mlx_random_key(&key, 0xC0DE));
     var xn = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(xn);
-    try mlx.check(mlx.mlx_random_normal(&xn, &[_]c_int{ tokens * k }, 1, .bfloat16, 0, 0.5, key, s));
+    try mlx.check(mlx.mlx_random_normal(&xn, &[_]c_int{tokens * k}, 1, .bfloat16, 0, 0.5, key, s));
     try mlx.check(mlx.mlx_array_eval(xn));
     // Token 3 is all NaN, token 7 has one NaN: NaN must reach every output it feeds.
     const xh = try alloc.alloc(u16, @intCast(tokens * k));
@@ -1374,6 +1420,19 @@ test "segmented NAX gathers on every fp4 code: all 16 e2m1 codes, every e4m3 / e
             const ref = try stockGather(x_rep, b[0], b[1], none, ids, 4, group, true, s);
             defer _ = mlx.mlx_array_free(ref);
             try expectBitEqualNan(ref, got, s);
+            if (group == 32) {
+                for ([_]c_int{ 128, 2047, 3840, 6144, 8191 }) |width| {
+                    const p = mxPromptPlan(6 * width, 384, 5120, 4608, true, ultra);
+                    if (p.mx_regs) {
+                        const down = try launch(x_rep, b[0], b[1], none, ids, 4, group, true, p, s);
+                        defer _ = mlx.mlx_array_free(down);
+                        try expectBitEqualNan(ref, down, s);
+                    }
+                    const gu = try launchMapped(x, row_map, b[0], b[1], none, ids, null, 4, group, true, p, s);
+                    defer _ = mlx.mlx_array_free(gu);
+                    try expectBitEqualNan(ref, gu, s);
+                }
+            }
         }
         // The paired kernel, clamped at 1 after per-expert scales (one NaN among them would be refused at load, so
         // finite ones here), against the split path on the same banks: a NaN gate or up stays NaN through the clamp.
@@ -1808,4 +1867,66 @@ test "sortedGateUpPromptWithTiles and sortedGatherPromptWithTiles match separate
     defer _ = mlx.mlx_array_free(got_down);
     try expectBitEqual(got_down, ref_down, s);
     try std.testing.expectEqual(before_down, mm_configs.builds);
+}
+
+test "DSV41 MXFP4 prompt tiles track routed rows, GPU and bank layout" {
+    const saved = env.override(.MLX_SERVE_MXFP4_PROMPT_TILES, null);
+    defer saved.restore();
+    const ultra: device_mod.Device = .{ .gen = 17, .dies = 2, .nax = true };
+    const single: device_mod.Device = .{ .gen = 17, .nax = true };
+    for ([_]c_int{ 128, 511, 1023, 1024, 1536, 2047, 2560 }) |tokens| {
+        const rows = 6 * tokens;
+        for ([_]bool{ true, false }) |mapped| {
+            const k: c_int = if (mapped) 5120 else 2304;
+            const n: c_int = if (mapped) 4608 else 5120;
+            const p = mxPromptPlan(rows, 384, k, n, mapped, ultra);
+            try std.testing.expect(p.mx_regs and p.sched == .db and p.bk == 64);
+            try std.testing.expectEqual(@as(c_int, if (tokens < 1024) 32 else 64), p.bm);
+            const stock = plan(rows, 384, k, n, false);
+            try std.testing.expectEqualDeep(stock, mxPromptPlan(rows, 384, k, n, mapped, single));
+            try std.testing.expectEqualDeep(stock, mxPromptPlan(rows, 384, k, n, !mapped, ultra));
+            try std.testing.expectEqualDeep(plan(rows, 256, k, n, false), mxPromptPlan(rows, 256, k, n, mapped, ultra));
+        }
+    }
+    for ([_]c_int{ 3328, 3840, 4351, 4607, 4608, 7679, 7680, 8191, 8192 }) |tokens| {
+        const rows = 6 * tokens;
+        const p = mxPromptPlan(rows, 384, 5120, 4608, true, ultra);
+        try std.testing.expect(!p.mx_regs and p.sched == .seg and p.bk == 128);
+        const bm: c_int = if (tokens < 4608) 96 else if (tokens < 7680) 128 else 160;
+        try std.testing.expectEqual(bm, p.bm);
+        try std.testing.expectEqualDeep(plan(rows, 384, 2304, 5120, false), mxPromptPlan(rows, 384, 2304, 5120, false, ultra));
+    }
+    for ([_]c_int{ 127, 2561, 3327, 8193 }) |tokens| {
+        const rows = 6 * tokens;
+        try std.testing.expectEqualDeep(plan(rows, 384, 5120, 4608, false), mxPromptPlan(rows, 384, 5120, 4608, true, ultra));
+    }
+    const regs = mxPromptPlan(2047 * 6, 384, 5120, 4608, true, ultra);
+    var key: MmKey = .{ .plan = regs, .bits = 4, .group = 32, .mx = true, .rows = 340, .max_tiles = 16, .k = 96, .n = 128 };
+    try std.testing.expectError(error.InvalidMxRegisterPlan, mmConfig(key));
+    key.k = 128;
+    key.n = 96;
+    try std.testing.expectError(error.InvalidMxRegisterPlan, mmConfig(key));
+
+    const off = env.override(.MLX_SERVE_MXFP4_PROMPT_TILES, "0");
+    defer off.restore();
+    for ([_]c_int{ 128, 2047, 8192 }) |tokens| {
+        const rows = 6 * tokens;
+        try std.testing.expectEqualDeep(plan(rows, 384, 5120, 4608, false), mxPromptPlan(rows, 384, 5120, 4608, true, ultra));
+    }
+}
+
+test "DSV41 MXFP4 prompt tiles match stock on ragged sorted runs and mapped rows" {
+    try requireNax();
+    if (mlx.virtualGpu()) return error.SkipZigTest;
+    errdefer dropOwnLatch();
+    const saved = env.override(.MLX_SERVE_MXFP4_PROMPT_TILES, null);
+    defer saved.restore();
+    const s = mlx.gpuStream();
+    const ultra: device_mod.Device = .{ .gen = 17, .dies = 2, .nax = true };
+    for ([_]c_int{ 128, 2047, 3840, 6144, 8191 }) |tokens| {
+        const p = mxPromptPlan(6 * tokens, 384, 5120, 4608, true, ultra);
+        const key: CanaryKey = .{ .plan = p, .bits = 4, .group = 32, .align_n = true, .align_k = true, .mx = true };
+        try std.testing.expect(try canary(key, s));
+        try std.testing.expect(try canaryMapped(key, false, false, s));
+    }
 }

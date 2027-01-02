@@ -2407,6 +2407,8 @@ const GqmmNax = struct {
     }
 
     fn planAt(self: *const GqmmNax, shape: Shape) gqn.Plan {
+        if (self.kind != .paired and self.banks[0].fmt == .mxfp4)
+            return gqn.mxPromptPlan(@intCast(self.routed(shape)), @intCast(self.ne), @intCast(shape.k), @intCast(shape.n), self.kind != .mm, device_mod.device());
         return gqn.plan(@intCast(self.routed(shape)), @intCast(self.ne), @intCast(shape.k), @intCast(shape.n), self.kind == .paired);
     }
 
@@ -2425,6 +2427,7 @@ const GqmmNax = struct {
         g.int("GS", self.banks[0].aff.gs);
         g.int("BITS", self.banks[0].aff.bits);
         g.int("MX", @intFromBool(self.mx()));
+        g.flag("MX_REGS", p.mx_regs);
         g.int("SCHED", @intFromBool(p.sched == .db));
         g.flag("ALIGN_N", @rem(width, 64) == 0);
         g.flag("ALIGN_K", @rem(@as(c_int, @intCast(shape.k)), p.bk) == 0);

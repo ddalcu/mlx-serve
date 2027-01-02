@@ -174,6 +174,7 @@ template <typename T, int GS, int BITS>
 struct AffineQ {
   using WT = T;
   STEEL_CONST int kBits = BITS;
+  STEEL_CONST bool kMxRegs = false;
   STEEL_CONST int kGroup = GS;
   const device T* scales;
   const device T* biases;
@@ -198,10 +199,11 @@ struct AffineQ {
 // FP4: e2m1 nibbles under a byte scale per GS, no biases (the bias pointer is a
 // dummy): e8m0 per 32 (MXFP4) or e4m3 per 16 (NVFP4). Decoded as MLX's fp4_e2m1 /
 // fp8_e8m0 / fp8_e4m3 do; s * v is exact in fp32.
-template <typename T, int GS>
+template <typename T, int GS, bool Regs = false>
 struct Fp4Q {
   using WT = T;
   STEEL_CONST int kBits = 4;
+  STEEL_CONST bool kMxRegs = GS == 32 && Regs;
   STEEL_CONST int kGroup = GS;
   const device uint8_t* scales;
   const device T* biases;
@@ -234,7 +236,8 @@ struct TileLoader {
   using P = typename Q::P;
   STEEL_CONST int kBits = Q::kBits;
   STEEL_CONST int kGroup = Q::kGroup;
-  STEEL_CONST bool kSparse = G::kBM <= 64 && G::kBK == 64 && Q::kBits <= 3 && Q::kGroup >= 64;
+  STEEL_CONST bool kMxRegs = Q::kMxRegs;
+  STEEL_CONST bool kSparse = G::kBM <= 64 && G::kBK == 64 && ((Q::kBits <= 3 && Q::kGroup >= 64) || kMxRegs);
   STEEL_CONST int kVPT = G::kVPT;
   STEEL_CONST int kWords = kVPT * kBits / 32;
   STEEL_CONST int kPer = 32 / kBits;
@@ -556,7 +559,14 @@ template <int BITS>
 METAL_FUNC uint4 transpose_codes(const device uint* z, ushort lane) {
   const uint lo = z[0], mid = z[1];
   uint4 v;
-  if constexpr (BITS == 3) {
+  if constexpr (BITS == 4) {
+    // Each lane needs four codes at its K offset and four more 16 values later.
+    const uint hi = z[2], last = z[3];
+    v[0] = (lo & 65535u) | (hi << 16);
+    v[1] = (lo >> 16) | (hi & 0xffff0000u);
+    v[2] = (mid & 65535u) | (last << 16);
+    v[3] = (mid >> 16) | (last & 0xffff0000u);
+  } else if constexpr (BITS == 3) {
     const uint hi = z[2];
     const uint b = (lo >> 24) | (mid << 8);
     const uint c = (mid >> 16) | (hi << 16);
@@ -588,15 +598,24 @@ METAL_FUNC void sparse_dot(
   dispatch_bool(rows <= 16, [&](auto one) {
     for (int k = 0; k < K; k += 64) {
       const int g = k / Loader::kGroup;
-      const uint sb = uint(as_type<ushort>(loader.q.scales[g])) |
-                      (uint(as_type<ushort>(loader.q.biases[g])) << 16);
-      float scale[4], bias[4];
+      uint sb;
+      if constexpr (Loader::kMxRegs) {
+        // A 64-value step spans two MXFP4 groups. Shuffle both scale bytes with the row.
+        sb = uint(loader.q.scales[g]) | (uint(loader.q.scales[g + 1]) << 8);
+      } else {
+        sb = uint(as_type<ushort>(loader.q.scales[g])) |
+             (uint(as_type<ushort>(loader.q.biases[g])) << 16);
+      }
+      float2 params[4];
       STEEL_PRAGMA_UNROLL
       for (short f = 0; f < 4; f++) {
         const ushort src = (lane & 22) | (f & 1) | ((f & 2) << 2);
         const uint v = metal::simd_shuffle(sb, src);
-        scale[f] = float(as_type<T>(ushort(v)));
-        bias[f] = float(as_type<T>(ushort(v >> 16)));
+        if constexpr (Loader::kMxRegs) {
+          params[f] = float2(mlxserve_fp4_e8m0(v & 255u), mlxserve_fp4_e8m0(v >> 8));
+        } else {
+          params[f] = float2(float(as_type<T>(ushort(v))), float(as_type<T>(ushort(v >> 16))));
+        }
       }
       STEEL_PRAGMA_UNROLL
       for (short step = 0; step < 64; step += 32) {
@@ -609,7 +628,12 @@ METAL_FUNC void sparse_dot(
             STEEL_PRAGMA_UNROLL
             for (short c = 0; c < 4; c++) {
               const uint q = (codes[f] >> ((j * 4 + c) * bits)) & Loader::kMask;
-              b[f / 2][(f % 2) * 4 + c] = T(scale[f] * float(q) + bias[f]);
+              if constexpr (Loader::kMxRegs) {
+                const float scale = step == 0 ? params[f].x : params[f].y;
+                b[f / 2][(f % 2) * 4 + c] = T(scale * mlxserve_fp4_e2m1_value(q));
+              } else {
+                b[f / 2][(f % 2) * 4 + c] = T(params[f].x * float(q) + params[f].y);
+              }
             }
           }
           STEEL_PRAGMA_UNROLL
