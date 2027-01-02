@@ -1488,6 +1488,7 @@ private struct ModelBrowserRow: View {
     var body: some View {
         HStack(spacing: ModelBrowserMetrics.columnSpacing) {
             // Model name — takes all remaining space; click opens the card.
+            VStack(alignment: .leading, spacing: 1) {
             Button { card = ModelCardRequest(repoId: model.id, title: model.modelName) } label: {
             VStack(alignment: .leading, spacing: 1) {
                 Text(L10n.text(model.modelName))
@@ -1498,7 +1499,7 @@ private struct ModelBrowserRow: View {
                         .font(.app(.caption))
                         .foregroundStyle(.tertiary)
                         .lineLimit(1)
-                    if let reason = model.incompatibleReason {
+                    if let reason = model.rowNotes.reason {
                         Text(L10n.text(reason))
                             .font(.app(.caption2))
                             .foregroundStyle(.red.opacity(0.8))
@@ -1509,6 +1510,8 @@ private struct ModelBrowserRow: View {
             .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            speechPackLine
+            }
             .frame(maxWidth: .infinity, alignment: .leading)
 
             // Quantization badge
@@ -1573,9 +1576,31 @@ private struct ModelBrowserRow: View {
         }
         .padding(.horizontal, ModelBrowserMetrics.rowPaddingH)
         .padding(.vertical, 6)
-        .opacity(disabled ? 0.4 : 1.0)
+        // A dimmed link reads as a dead one.
+        .opacity(disabled && model.speechPackHint == nil ? 0.4 : 1.0)
         .remoteModelContextMenu(repoId: model.id, title: model.modelName, card: $card)
         .sheet(item: $card) { ModelDetailSheet(request: $0) }
+    }
+
+    @ViewBuilder
+    private var speechPackLine: some View {
+        switch model.rowNotes.speechPack {
+        case .inMedia(let name):
+            Button { appState.showModels(.media) } label: {
+                Text(L10n.format("The %@ this app runs is in Models > Media", name))
+                    .font(.app(.caption2))
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .buttonStyle(.link)
+        case .noInAppDownload:
+            Text(L10n.text("No in-app download. The app runs Supertonic 3, converted on your Mac."))
+                .font(.app(.caption2))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        case nil:
+            EmptyView()
+        }
     }
 
     private var fitnessColor: Color {
@@ -1674,7 +1699,7 @@ private struct ModelBrowserRow: View {
         } else {
             switch action {
             case .unsupported:
-                Image(systemName: "nosign")
+                Image(systemName: model.isCatalogKokoro ? "speaker.wave.2" : "nosign")
                     .foregroundStyle(.secondary)
                     .font(.app(.caption))
 
