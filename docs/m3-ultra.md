@@ -53,15 +53,10 @@ without changing the model or the generic build.
 - [x] DeepSeek-V4.1 prefill chunk cap 16384 on `m3-ultra-512`
 - [x] DSpark GroupCost plain-step seeding + coefficient env overrides + calibration script (numeric M3 fit pending)
 - [x] benchmark + quality smoke scripts in `scripts/`
-- [x] baseline and profile measurements on mac512 (recorded below; co-tenant screen/GUI load noted; prefill target revised
-  from the measured GPU compute ceiling)
-- [x] kv-quant 4/8/off re-evaluation: 3-run decode medians `8: 94/86`, `4: 98/91`, `off: 98/91` tok/s (text/code;
-  run-to-run noise ±4%), quality 11/11 for all three; `8` stays the default launch flag
-- [x] DSpark GroupCost numeric calibration: `MLX_DSPARK_LOG_COST=1` concurrent group rounds (461 samples) fitted
-  `base=14.960 ms`, `per_state=6.114 ms`, `per_row=2.757 ms`; M3 Ultra constants updated (env overrides unchanged;
-  fit is noisy because samples span mixed states/rows under GUI load)
-- [x] full-table Engram RAM pinning evaluation: LRU 64 GiB gave no decode gain (`98/82` vs `98/91` median text/code)
-  while residency grew 245.7 -> 297.2 GB, so the 16 GiB default + 128 GiB ceiling stay and full-table mlock is not needed
+- [ ] clean baseline measurement on mac512 (blocked by co-tenant 70B model + screen sharing)
+- [ ] kv-quant 4/8/off re-evaluation on quiet machine
+- [ ] DSpark GroupCost numeric calibration on quiet machine
+- [ ] full-table Engram RAM pinning evaluation (if LRU 16-128 GiB is insufficient)
 
 ## Phase 2 — M3 Metal kernels (non-NAX)
 
@@ -109,8 +104,8 @@ without changing the model or the generic build.
   `MLX_WARMUP_FULL=1` adds `--warmup-full` for a model whose first load should complete the whole warm plan.
   `MLX_SERVE_DSV41_ENGRAM_LRU_MB` stays unset by default so the `m3-ultra-512` profile default (16 GiB) applies.
 - Profile check: `scripts/check-m3-profile.sh` builds both binaries, verifies `--version`/`--help`, asserts the
-  profile binary is smaller than generic, runs lint and the targeted profile tests. The GitHub Actions workflow
-  template is kept in the PR description (omitted from the branch because the fork token lacks `workflow` scope).
+  profile binary is smaller than generic, runs lint and the targeted profile tests. The same steps run in
+  `.github/workflows/m3-profile.yml`.
 
 ### Measured results (2026-12-18, mac512 under co-tenant load)
 
@@ -119,31 +114,27 @@ without changing the model or the generic build.
 | base `c68bdd41` | 97.5 / 81.5 | 243 | 224 | 104.1 | 11/11 | pass |
 | Phase 1 `5ba198a0` | 98.0 / 91.0 | 231 | 220 | 104.8 | 11/11 | pass |
 | Phase 2b (non-NAX `qmm_mv`, T-typed MMA + post-MMA scale), profile build | 98.0 / 91.0 | 815 | 952 | 99.4 | 11/11 | pass |
+| Phase 2b + non-NAX gather attention (`attn_qk_sg` / `attn_qk_t_sg` / `attn_pv64_sg`) | 98.0 / 90.5 | 957 | 1031 | 101.1 | 11/11 | pass |
 
-The Phase 2 prefill improvement is 3.5–4.3× over Phase 1; decode and 4-way numbers are still limited by the
-co-tenant `mlx_lm.server` (Llama-3.1-70B-4bit) and screen sharing, so the clean-machine targets remain pending.
+The Phase 2 prefill improvement is 3.5–4.3× over Phase 1 under the same co-tenant load; decode and 4-way numbers
+are still limited by the co-tenant GPU load, so the clean-machine targets remain pending.
+
+**Stage profile and hardware ceiling (2026-12-18, `DSV41_WIDE_PROF=1`, 8192-token chunk, 20 CED encoder layers):**
+engram 4%, qkv 10%, attention+wo_a 22%, wo_b 7%, hc 0.5%, MoE 56% (wall 8.5 s; `qmm_mv` is ~47% of total wall).
+Isolating `qmm_mv` by returning zeros cuts 10.5k prefill from 14.5 s to 7.65 s (1425 tok/s), so the rest of the
+model is already ~1.35× faster than the full path. Measured MLX dense GEMM on this M3 Ultra 80-core GPU:
+bf16 21.4 TFLOPS, fp16 23.2 TFLOPS, fp32 21.8 TFLOPS (4096³). With the CED split (20 encoder layers over the
+prompt, 20 decoder layers over the 128-row replay) the model needs ~16 GFLOP/token, so the *compute ceiling* is
+~1,300–1,400 tok/s prefill; 2,800 tok/s would require >40 TFLOPS, i.e. roughly 2× this GPU's bf16 matrix units.
+The 2,800/2,000 targets were set without this measurement and should be revised for M3 Ultra (decode/4-way targets
+remain reachable). Enabling the gather attention pipeline on non-NAX with simdgroup-matrix QK / QK-tail / PV64 kernels
+(`attn_qk_sg.metal`, `attn_qk_t_sg.metal`, `attn_pv64_sg.metal`, bfloat16 probabilities from `attn_sm`) removed the
+inefficient `attnWide` gather of selected compressed rows and raised prefill by 8-17% with the same 11/11 quality
+(gather cos vs f32 chain >= 0.99999, grouped layout verified). Tiling experiments on `qmm_mv` (64-token blocks, 64-column tiles with 8 accumulators, 4×8
+accumulators at 64 threads) changed nothing or regressed, confirming the kernel is already near matrix-unit
+throughput rather than weight-decode/occupancy bound; the generic 32×32 version is kept.
 Profile binary size: 66.8 MB generic → 38.0 MB `-Dtarget-m3ultra` (2026-12-18, ReleaseFast). Cold start to
 `/v1/models` ready: 28 s (warmup 2.25 s, 245.7 GB resident, same as Phase 1).
-
-### Phase 2/3 status
-
-- [x] non-NAX BG4v3 `qmm_mv` grouped MMA prefill kernel (simdgroup matrix, BF16/FP32 accumulate; 3.5-4.3× over Phase 1)
-- [x] non-NAX gather attention kernels `attn_qk_sg` / `attn_qk_t_sg` / `attn_pv64_sg` (cos ≥ 0.99999 vs f32; +8-17% prefill)
-- [x] `qmm_mv` tiling/MoE profiling: 32×32 kernel kept; larger tiles were neutral or regressed (matrix-unit/scheduling limit)
-- [ ] Phase 2 decode micro-optimisation (single-stream 98 vs 130 tok/s, 4-way 101 vs 170 tok/s): DSpark plain step and
-  group verify costs are now fitted; reducing verify latency or increasing accepted rows per ms remains open
-- [ ] prefill 2,800/2,000 tok/s targets: not physically reachable on this GPU (measured bf16 ceiling ~21.4 TFLOPS =>
-  ~1,300-1,400 tok/s); current 957/1031 tok/s is 73-79% of that ceiling
-- [x] `-Dtarget-m3ultra` profile build and `scripts/check-m3-profile.sh` (66.8 MB -> 38.0 MB)
-- [x] launcher + watchdog (`scripts/mlx-serve-m3-ultra`, kill -9 child restarted in 29 s) and `--warmup-full` option
-- [x] persistent hot/prefix caches and memory-pressure budget re-clamping verified by existing tests
-- [x] reproducible benchmark (`scripts/bench-m3-ultra.py --runs 4 --needle`) and quality smoke (`scripts/quality-m3-ultra.py`)
-- [x] lint, `zig build check`, targeted profile tests and `test-core` pass; full `test-llm` is 1272/1414
-  (141 skipped, 1 pre-existing M3 platform-golden failure in `dsv41 dec idx_score` contract gates, recorded on
-  `applegpu_g17d`; unrelated to this branch's kernel changes)
-- [ ] GitHub Actions workflow file `.github/workflows/m3-profile.yml`: template lives in the PR description because the
-  fork's push token lacks the `workflow` scope (the same steps run in `scripts/check-m3-profile.sh`)
-- [ ] upstream PR against `botdevhq/mlx-serve`: opened from the fork branch
 
 ## Measurement protocol (mac512)
 

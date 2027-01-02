@@ -1614,6 +1614,10 @@ const ATTN_SOFTMAX_MAX_COLS = 1024;
 pub const ATTN_QK_SOURCE = kernelSource("plugins/deepseek_v41/kernels/attn_qk.metal");
 pub const ATTN_SM_SOURCE = kernelSource("plugins/deepseek_v41/kernels/attn_sm.metal");
 pub const ATTN_PV_SOURCE = kernelSource("plugins/deepseek_v41/kernels/attn_pv.metal");
+/// Non-NAX (simdgroup matrix) twins of the gather attention QK / QK-tail / PV64 kernels.
+pub const ATTN_QK_SG_SOURCE = kernelSource("plugins/deepseek_v41/kernels/attn_qk_sg.metal");
+pub const ATTN_QK_T_SG_SOURCE = kernelSource("plugins/deepseek_v41/kernels/attn_qk_t_sg.metal");
+pub const ATTN_PV64_SG_SOURCE = kernelSource("plugins/deepseek_v41/kernels/attn_pv64_sg.metal");
 pub const MPP_HEADER = kernelSource("kernels/common/mpp_tensor.metal");
 
 pub const GatherAttn = struct {
@@ -1624,11 +1628,13 @@ pub const GatherAttn = struct {
     /// The query tail: `qk` over the unroped heads and their roped tail.
     qk_t: mlx.mlx_fast_metal_kernel,
     /// scratch_attn.zig: the launches' ring twins (attn_twins.zig), derived and built at load.
-    ring: RingTwins,
+    ring: ?RingTwins = null,
     /// MLX_SERVE_DSV41_FLASH_ATTN (flash_attn.zig): the flash kernel (its grouped store) and its heads-region twin
     /// (the run region); null off.
     flash: ?mlx.mlx_fast_metal_kernel = null,
     flash_heads: ?mlx.mlx_fast_metal_kernel = null,
+    /// Non-NAX: the simdgroup-matrix QK/PV twins and bfloat16 probabilities.
+    sg: bool = false,
     pub const FLASH_INS = [_][*:0]const u8{ "q", "kw", "comp", "picks", "meta", "qt", "sink", "scal", "periods" };
     pub const RingTwins = struct {
         qk: mlx.mlx_fast_metal_kernel,
@@ -1683,7 +1689,18 @@ pub const GatherAttn = struct {
             _ = mlx.mlx_fast_metal_kernel_free(self.pv_heads);
         }
     };
-    pub fn init() !GatherAttn {
+    pub fn init(nax: bool) !GatherAttn {
+        if (!nax) {
+            const qk = try buildKernel("dsv41_attn_qk_sg", &.{ "q", "kw", "comp", "picks", "meta" }, &.{"s"}, ATTN_QK_SG_SOURCE, "");
+            errdefer _ = mlx.mlx_fast_metal_kernel_free(qk);
+            const sm = try buildKernel("dsv41_attn_sm", &.{ "s", "picks", "sink", "meta", "scal" }, &.{"p"}, ATTN_SM_SOURCE, "");
+            errdefer _ = mlx.mlx_fast_metal_kernel_free(sm);
+            const qk_t = try buildKernel("dsv41_attn_qk_t_sg", &.{ "q", "kw", "comp", "picks", "meta", "qt" }, &.{"s"}, ATTN_QK_T_SG_SOURCE, "");
+            errdefer _ = mlx.mlx_fast_metal_kernel_free(qk_t);
+            const pv = try buildKernel("dsv41_attn_pv64_sg", &.{ "p", "kw", "comp", "picks", "meta", "periods" }, &.{"o"}, ATTN_PV64_SG_SOURCE, "");
+            errdefer _ = mlx.mlx_fast_metal_kernel_free(pv);
+            return .{ .qk = qk, .sm = sm, .qk_t = qk_t, .pv = pv, .sg = true };
+        }
         const qk = try buildKernel("dsv41_attn_qk", &.{ "q", "kw", "comp", "picks", "meta" }, &.{"s"}, ATTN_QK_SOURCE, MPP_HEADER);
         errdefer _ = mlx.mlx_fast_metal_kernel_free(qk);
         const sm = try buildKernel("dsv41_attn_sm", &.{ "s", "picks", "sink", "meta", "scal" }, &.{"p"}, ATTN_SM_SOURCE, "");
@@ -1719,7 +1736,7 @@ pub const GatherAttn = struct {
         _ = mlx.mlx_fast_metal_kernel_free(self.sm);
         _ = mlx.mlx_fast_metal_kernel_free(self.pv);
         _ = mlx.mlx_fast_metal_kernel_free(self.qk_t);
-        self.ring.deinit();
+        if (self.ring) |*r| r.deinit();
         if (self.flash) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
         if (self.flash_heads) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
     }
@@ -2200,7 +2217,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     m.streamed_experts = opts.streamed_experts;
     m.quant = opts.quant;
     defer m.quant = null;
-    if (device.naxAvailable()) m.attn_gather = try GatherAttn.init();
+    if (mlx.metalKernelsAvailable()) m.attn_gather = try GatherAttn.init(device.naxAvailable());
     const tp_worker = if (opts.tp) |t| t.rank != 0 else false;
     const worker = if (opts.pair) |p| p.worker else false;
     if (opts.pair) |p| if (p.worker and engramIn(cfg, p.lo, p.hi)) return error.DsvPairEngram;
@@ -3644,10 +3661,10 @@ fn attnGather(sc: *Scope, m: *const Dsv41Model, sink: A, q: A, qt: A, keys_w: A,
     // scratch_attn.zig: a wide span's scores and probabilities in the ring's slot j, each launch its stock text's
     // twin (qk writes s into S's slot, sm reads it and writes p into P's, pv reads p; each binds the one before's
     // carrier, and qk the carrier of the slot's last pv).
-    const ring_slot: ?u1 = if (grouped != null) sat.take(L, H, NK) else null;
+    const ring_slot: ?u1 = if (grouped != null and g.ring != null) sat.take(L, H, NK) else null;
     if (ring_slot) |j| {
         var r_carrier: [2]A = .{ none, none };
-        const r_k = &g.ring;
+        const r_k = &g.ring.?;
         const r_off = sat.soff(j);
         const r_one: []const c_int = &.{1};
         const r_scal = try sc.keep(mlx.mlx_array_new_data(&[_]f32{scale}, &[_]c_int{1}, 1, .float32));
@@ -3672,16 +3689,17 @@ fn attnGather(sc: *Scope, m: *const Dsv41Model, sink: A, q: A, qt: A, keys_w: A,
         try sat.readBy(j, r_pv[1]);
         return r_pv[0];
     }
+    const p_dt: mlx.mlx_dtype = if (g.sg) .bfloat16 else .float16;
     const s = if (qt.ctx != null)
-        try run(sc, g.qk_t, &.{ q, keys_w, comp, picks, meta, qt }, &.{ ci(L), ci(H), ci(NK) }, .float32, .{ ci(NK / 64 * 128), ci(L) }, &.{.{ .name = "HS", .v = hs }}, &.{.{ "T", .bfloat16 }}, true)
+        try run(sc, g.qk_t, &.{ q, keys_w, comp, picks, meta, qt }, &.{ ci(L), ci(H), ci(NK) }, .float32, .{ ci(NK / 64 * 128), ci(L) }, &.{.{ .name = "HS", .v = hs }}, &.{.{ "T", .bfloat16 }}, !g.sg)
     else
-        try run(sc, g.qk, &.{ q, keys_w, comp, picks, meta }, &.{ ci(L), ci(H), ci(NK) }, .float32, .{ ci(NK / 64 * 128), ci(L) }, &.{.{ .name = "HS", .v = hs }}, &.{.{ "T", .bfloat16 }}, true);
+        try run(sc, g.qk, &.{ q, keys_w, comp, picks, meta }, &.{ ci(L), ci(H), ci(NK) }, .float32, .{ ci(NK / 64 * 128), ci(L) }, &.{.{ .name = "HS", .v = hs }}, &.{.{ "T", .bfloat16 }}, !g.sg);
     const scal = try sc.keep(mlx.mlx_array_new_data(&[_]f32{scale}, &[_]c_int{1}, 1, .float32));
-    const p = try run(sc, g.sm, &.{ s, picks, sink, meta, scal }, &.{ ci(L), ci(H), ci(NK) }, .float16, .{ ci(H * 32), ci(L) }, &.{.{ .name = "NJ", .v = ci((NK + 31) / 32) }}, &.{.{ "PT", .float16 }}, false);
+    const p = try run(sc, g.sm, &.{ s, picks, sink, meta, scal }, &.{ ci(L), ci(H), ci(NK) }, p_dt, .{ ci(H * 32), ci(L) }, &.{.{ .name = "NJ", .v = ci((NK + 31) / 32) }}, &.{.{ "PT", p_dt }}, false);
     const periods = if (grouped) |gr| gr.periods else scal;
     const shape: []const c_int = if (grouped != null) &.{ ci(og), ci(L), ci(H / og * D) } else &.{ ci(L), ci(H), ci(D) };
     const rd: c_int = @intCast(m.cfg.dsv4_rope_head_dim);
-    const o = try run(sc, g.pv, &.{ p, keys_w, comp, picks, meta, periods }, shape, m.act, .{ ci(D / 64 * 128), ci(L) }, &.{ .{ .name = "HS", .v = hs }, .{ .name = "GROUPED", .v = @intFromBool(grouped != null) }, .{ .name = "RD", .v = rd } }, &.{ .{ "T", .bfloat16 }, .{ "PT", .float16 }, .{ "OT", m.act } }, true);
+    const o = try run(sc, g.pv, &.{ p, keys_w, comp, picks, meta, periods }, shape, m.act, .{ ci(D / 64 * 128), ci(L) }, &.{ .{ .name = "HS", .v = hs }, .{ .name = "GROUPED", .v = @intFromBool(grouped != null) }, .{ .name = "RD", .v = rd } }, &.{ .{ "T", .bfloat16 }, .{ "PT", p_dt }, .{ "OT", m.act } }, !g.sg);
     return o;
 }
 /// scratch_attn.zig: one launch of `k` with outputs `outs` (shape, dtype), each kept in the scope and written to
@@ -11457,7 +11475,7 @@ test "dsv41 wide attention: the f16 core and the matrix-unit core give the f32 c
     defer _ = mlx.mlx_fast_metal_kernel_free(m.attn_softmax_kernel);
     m.rope_kernel = try buildKernel("dsv41_rope_tail", &.{ "x", "periods", "off", "scal" }, &.{"out"}, ROPE_TAIL_SOURCE, FP8_HEADER);
     defer _ = mlx.mlx_fast_metal_kernel_free(m.rope_kernel);
-    m.attn_gather = if (device.naxAvailable()) try GatherAttn.init() else null;
+    m.attn_gather = if (mlx.metalKernelsAvailable()) try GatherAttn.init(device.naxAvailable()) else null;
     defer if (m.attn_gather) |*g| g.deinit();
     var key = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(key);
