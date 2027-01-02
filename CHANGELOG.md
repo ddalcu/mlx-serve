@@ -70,7 +70,6 @@ If one Mac has already processed a long prompt, another can reuse that work. Sha
 - Sushi now reports which packs it supports, including Mistral 5 (NemoChonk) STQ packs. Models already served by MLX stay on MLX. Sushi downloads include the optional looped-reasoning adapter, and Homebrew installs now find the STQ engine.
 - NemoChonk Flash can free 31 GiB on demand, accept images, and split drafting across machines. Nemotron Labs Dory 2.0 4B is also available.
 - The chat picker recognizes GGUF models by filename and distinguishes quantizations in a shared folder. Embedding models such as Qwen3-Embedding stay in My Models, even when the server is offline.
-- **A style LoRA can start after the first step**: `lora_start_steps` on Krea 2, Qwen-Image, FLUX.2 and MOSS-Image keeps the base model's composition and applies the style from the step you name.
 
 </details>
 
