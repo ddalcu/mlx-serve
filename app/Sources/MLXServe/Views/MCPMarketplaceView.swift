@@ -281,9 +281,7 @@ struct MCPMarketplaceView: View {
         }
         try? mcpManager.saveConfig(newConfig)
         // Kick off start/stop in the background. startEnabled is idempotent and tears down disabled servers.
-        // We don't have access to the active chat session here, so we leave `defaultCwd` as whatever
-        // ChatView last set (or nil if MCP was never used in chat yet). The marketplace is most often
-        // opened from chat, so this is usually fine.
+        // Keep the workspace from the last agent turn when toggling servers here.
         Task { await mcpManager.startEnabled() }
     }
 

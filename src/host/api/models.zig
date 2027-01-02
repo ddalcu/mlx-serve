@@ -397,7 +397,7 @@ pub fn renderModelEntry(
         , .{
             model_id_json,
             nowSecs(io),
-            entry.bytes_resident,
+            entry.residentBytes(),
             bytes_on_disk_str,
             // Top-level twins of meta.context_length: openai-models-list
             // discovery clients (oh-my-pi, vLLM-shaped readers) look for
@@ -645,6 +645,7 @@ pub fn renderModelsBody(allocator: std.mem.Allocator, io: std.Io, lan_filtered: 
     var alias_buf: [std.fs.max_path_bytes]u8 = undefined;
     // Start the recheck here; the per-row alias/pin reads under the registry lock below ride the refreshed copy.
     try refreshStubs(allocator, io, registry);
+    registry.refreshSushiMemory();
     request_model.g_model_aliases.refreshNow(io);
     sampling.g_generation_settings.refreshNow(io);
     {
@@ -986,7 +987,7 @@ pub fn handleLoadModelStrict(allocator: std.mem.Allocator, stream: *Conn, reques
     };
     const model_id_json = try jsonEscape(allocator, if (lm.id.len > 0) lm.id else config.model_type);
     defer allocator.free(model_id_json);
-    const bytes_resident = lm.bytes_resident;
+    const bytes_resident = if (lm.engineKind() == .sushi) lm.engine.?.residentBytes() else lm.bytes_resident;
     const bytes_on_disk_str = if (lm.bytes_on_disk) |b|
         try std.fmt.allocPrint(allocator, "{d}", .{b})
     else

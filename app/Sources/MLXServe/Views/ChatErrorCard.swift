@@ -18,6 +18,7 @@ struct ChatErrorCard: View {
                 .font(.app(.title3, weight: .medium))
                 .foregroundStyle(.red)
                 .padding(.top, 1)
+                .accessibilityHidden(true)
 
             VStack(alignment: .leading, spacing: 6) {
                 Text(L10n.text(notice.headline))

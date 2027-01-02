@@ -427,7 +427,7 @@ private struct RecommendedModelTableRow: View {
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 6) {
                         Text(pick.name)
-                            .font(.app(.callout).weight(.medium))
+                            .font(.app(.rowTitle).weight(.medium))
                         if isRecommended {
                             Text("Recommended")
                                 .font(.app(.caption2).weight(.semibold))
@@ -522,7 +522,7 @@ private struct RecommendedModelTableRow: View {
                 if let usable = usableModel {
                     let use = ModelUseState.resolve(
                         path: usable.path, selectedPath: appState.selectedModelPath,
-                        serverStatus: server.status, rows: server.allModels
+                        serverStatus: server.status, rows: server.allModels, local: appState.localModels
                     )
                     if use == .idle {
                         UseModelButton(path: usable.path, name: usable.name)
@@ -1148,7 +1148,7 @@ private struct MediaModelRow<Preset: MediaModelPreset>: View {
             Button { card = ModelCardRequest(repoId: bundle.primaryRepo, title: preset.name) } label: {
             VStack(alignment: .leading, spacing: 3) {
                 Text(L10n.text(preset.name))
-                    .font(.app(.callout).weight(.medium))
+                    .font(.app(.rowTitle).weight(.medium))
 
                 Text(L10n.text(preset.description))
                     .font(.app(.caption))
@@ -1488,17 +1488,18 @@ private struct ModelBrowserRow: View {
     var body: some View {
         HStack(spacing: ModelBrowserMetrics.columnSpacing) {
             // Model name — takes all remaining space; click opens the card.
+            VStack(alignment: .leading, spacing: 1) {
             Button { card = ModelCardRequest(repoId: model.id, title: model.modelName) } label: {
             VStack(alignment: .leading, spacing: 1) {
                 Text(L10n.text(model.modelName))
-                    .font(.app(.callout).weight(.medium))
+                    .font(.app(.rowTitle).weight(.medium))
                     .lineLimit(1)
                 HStack(spacing: 6) {
                     Text(L10n.text(model.author))
                         .font(.app(.caption))
                         .foregroundStyle(.tertiary)
                         .lineLimit(1)
-                    if let reason = model.incompatibleReason {
+                    if let reason = model.rowNotes.reason {
                         Text(L10n.text(reason))
                             .font(.app(.caption2))
                             .foregroundStyle(.red.opacity(0.8))
@@ -1509,6 +1510,8 @@ private struct ModelBrowserRow: View {
             .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            speechPackLine
+            }
             .frame(maxWidth: .infinity, alignment: .leading)
 
             // Quantization badge
@@ -1573,9 +1576,31 @@ private struct ModelBrowserRow: View {
         }
         .padding(.horizontal, ModelBrowserMetrics.rowPaddingH)
         .padding(.vertical, 6)
-        .opacity(disabled ? 0.4 : 1.0)
+        // A dimmed link reads as a dead one.
+        .opacity(disabled && model.speechPackHint == nil ? 0.4 : 1.0)
         .remoteModelContextMenu(repoId: model.id, title: model.modelName, card: $card)
         .sheet(item: $card) { ModelDetailSheet(request: $0) }
+    }
+
+    @ViewBuilder
+    private var speechPackLine: some View {
+        switch model.rowNotes.speechPack {
+        case .inMedia(let name):
+            Button { appState.showModels(.media) } label: {
+                Text(L10n.format("The %@ this app runs is in Models > Media", name))
+                    .font(.app(.caption2))
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .buttonStyle(.link)
+        case .noInAppDownload:
+            Text(L10n.text("No in-app download. The app runs Supertonic 3, converted on your Mac."))
+                .font(.app(.caption2))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        case nil:
+            EmptyView()
+        }
     }
 
     private var fitnessColor: Color {
@@ -1674,7 +1699,7 @@ private struct ModelBrowserRow: View {
         } else {
             switch action {
             case .unsupported:
-                Image(systemName: "nosign")
+                Image(systemName: model.isCatalogKokoro ? "speaker.wave.2" : "nosign")
                     .foregroundStyle(.secondary)
                     .font(.app(.caption))
 
@@ -1683,7 +1708,7 @@ private struct ModelBrowserRow: View {
                     if let usable = usableModel {
                         let use = ModelUseState.resolve(
                             path: usable.path, selectedPath: appState.selectedModelPath,
-                            serverStatus: server.status, rows: server.allModels
+                            serverStatus: server.status, rows: server.allModels, local: appState.localModels
                         )
                         if use == .idle {
                             UseModelButton(path: usable.path, name: usable.name)
@@ -2107,7 +2132,7 @@ private struct LocalModelRow: View {
     private var useState: ModelUseState {
         ModelUseState.resolve(
             path: model.path, selectedPath: appState.selectedModelPath,
-            serverStatus: server.status, rows: server.allModels
+            serverStatus: server.status, rows: server.allModels, local: appState.localModels
         )
     }
 
@@ -2167,7 +2192,7 @@ private struct LocalModelRow: View {
                 // quant suffix so two quants of one GGUF repo are two
                 // distinguishable rows) survives as the subtext below —
                 Text(L10n.text(ModelDisplayName.pretty(model.displayLabel)))
-                    .font(.app(.callout).weight(.medium))
+                    .font(.app(.rowTitle).weight(.medium))
                     .lineLimit(1)
                 // Drafter checkpoints are real, supported models — they
                 // just aren't loadable as a target on their own. Show a
@@ -2512,7 +2537,7 @@ private struct ActiveDownloadRow: View {
         HStack(spacing: 8) {
             VStack(alignment: .leading, spacing: 1) {
                 Text(L10n.text(modelName))
-                    .font(.app(.callout).weight(.medium))
+                    .font(.app(.rowTitle).weight(.medium))
                     .lineLimit(1)
 
                 if state.status == .downloading || state.status == .paused, !state.statusText.isEmpty {

@@ -21,7 +21,7 @@ Native Zig server running MLX-format LMs on Apple Silicon; OpenAI/Anthropic/Olla
 
 ## Stack
 
-Zig 0.17.1 (`scripts/fetch-zig.sh`); mlx + mlx-c as PINNED SUBMODULES (`lib/mlx-src`, `lib/mlxc-src`, patched from `patches/`), self-built NAX-enabled by `scripts/build-mlx.sh` into `lib/mlx/`; a pure-Zig Jinja engine (`src/host/chat/template/`); stb_image and a pure-Zig WebP decoder; safetensors; BPE. Embedded engines: libllama (`lib/llama`, GGUF), the Neural Engine runtime (`lib/ane`), Sushi's prebuilt dylib for STQ packs (`lib/sushi`).
+Zig 0.17.1 (`scripts/fetch-zig.sh`); mlx + mlx-c as PINNED SUBMODULES (`lib/mlx-src`, `lib/mlxc-src`, patched from `patches/`), self-built NAX-enabled by `scripts/build-mlx.sh` into `lib/mlx/`; a pure-Zig Jinja engine (`src/host/chat/template/`); stb_image and a pure-Zig WebP decoder; safetensors; BPE. Embedded engines: libllama (`lib/llama`, GGUF), the Neural Engine runtime (`lib/ane`), Sushi's patched dylib for STQ packs (`lib/sushi`).
 
 ## Layout (`src/`)
 

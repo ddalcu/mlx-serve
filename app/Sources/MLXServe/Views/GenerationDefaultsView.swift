@@ -28,7 +28,7 @@ struct GenerationDefaultsRows: View {
                     Text("All parameters").font(.app(.body))
                     Text(L10n.format("Off: %@ · On: custom value", L10n.text(inheritance))
                          + (allowsForce ? L10n.text(" · Force: ignore client override") : ""))
-                        .font(.app(.caption2)).foregroundStyle(.secondary)
+                        .font(.app(.explainer)).foregroundStyle(.secondary)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 GenerationModeSwitch(value: profile.mode(fields: fields), allowsForce: allowsForce,
@@ -86,7 +86,7 @@ struct GenerationParameterRow: View {
                  + Text(" · ").font(.app(.caption)).foregroundColor(.secondary)
                  + Text(verbatim: field.parameterName).font(.app(.caption).monospaced()).foregroundColor(.secondary))
                 Text(verbatim: field.help)
-                    .font(.app(.caption2)).foregroundStyle(.secondary)
+                    .font(.app(.explainer)).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -101,6 +101,7 @@ struct GenerationParameterRow: View {
                     // A Form reserves a label column for an unlabeled Slider; hide it so the
                     // track spans the column its end labels sit under.
                     slider.labelsHidden().accessibilityLabel(L10n.text(field.title))
+                        .accessibilityValue(spokenValue)
                     if let guidance = field.guidance {
                         HStack {
                             Text(L10n.text(guidance.low))
@@ -130,6 +131,12 @@ struct GenerationParameterRow: View {
         }
     }
 
+    /// The slider's own value is a preset's position, not the number it stands for.
+    private var spokenValue: String {
+        mode == .inherited && !hasInheritedValue ? L10n.text(inheritance)
+            : number.formatted(.number.grouping(.never).precision(.fractionLength(0...2)))
+    }
+
     private var number: Double {
         if case .number(let n) = value { return n }
         return 0
@@ -145,7 +152,7 @@ struct GenerationParameterRow: View {
                 Text("On").font(.app(.body)).tag(true)
                 Text("Off").font(.app(.body)).tag(false)
             }
-            .labelsHidden().fixedSize()
+            .labelsHidden().fixedSize().accessibilityLabel(L10n.text(field.title))
         case .effort:
             Picker("", selection: Binding(
                 get: { if case .text(let v) = value { return v }; return "low" },
@@ -154,7 +161,7 @@ struct GenerationParameterRow: View {
                     Text(verbatim: word).font(.app(.body)).tag(word)
                 }
             }
-            .labelsHidden().fixedSize()
+            .labelsHidden().fixedSize().accessibilityLabel(L10n.text(field.title))
         default:
             TextField("", value: Binding(get: { number },
                 set: { if let value = field.numberValue($0) { setValue(value) } }),
@@ -276,7 +283,7 @@ struct GlobalGenerationDefaultsView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text("Defaults for app chats and external API clients. Model rules override global rules. Applies to the next request.")
-                .font(.app(.caption)).foregroundStyle(.secondary)
+                .font(.app(.explainer)).foregroundStyle(.secondary)
             GenerationDefaultsRows(profile: $profile, inheritance: "Model default")
                 .disabled(!loaded)
             if let error {

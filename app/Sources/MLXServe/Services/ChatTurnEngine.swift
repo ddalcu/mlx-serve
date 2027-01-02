@@ -998,6 +998,17 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
         appState.discardTransientMessage(in: p.session, messageId: p.message)
     }
 
+    /// A saved project folder must exist after its bookmark is resolved.
+    /// Falling back or recreating it can put the turn in an unrelated folder.
+    nonisolated static func agentWorkingDirectory(projectRoot: String?, fallback: String?) throws -> String? {
+        guard let projectRoot else { return fallback }
+        var directory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: projectRoot, isDirectory: &directory), directory.boolValue else {
+            throw AgentSandbox.SandboxError(message: "Workspace folder unavailable: \(projectRoot)")
+        }
+        return projectRoot
+    }
+
     /// - Parameter text: the user's message; nil resumes a transcript that already ends on a tool result.
     private func runAgentTurn(sessionId: UUID, text: String?,
                               images: [ChatImage]?, videos: [ChatVideo]? = nil, audio: [ChatAudio]?,
@@ -1015,7 +1026,7 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
         let api = APIClient()
         // Project membership takes precedence over an agent's own working folder.
         let group = appState.chatSessions.first { $0.id == sessionId }?.groupId
-        let workDir = appState.sidebarGroups.root(of: group) ?? config.workingDirectory
+        let projectRoot = appState.sidebarGroups.root(of: group)
         // Under the App Sandbox a user-picked working folder outside the
         // container is unreachable after a relaunch until its security-scoped
         // bookmark is resolved. This is the single seam every agent turn passes
@@ -1028,14 +1039,21 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
         SecurityScopedBookmark.startAccessOnce(name: SecurityScopedBookmark.defaultWorkspaceName)
 
         tasks[sessionId] = Task { [weak self] in
-            guard let self else { return }
+            guard let self, !Task.isCancelled else { return }
+            let workDir: String?
+            do {
+                workDir = try Self.agentWorkingDirectory(projectRoot: projectRoot, fallback: config.workingDirectory)
+            } catch {
+                self.appendErrorNotice(error, to: sessionId)
+                self.endTurn(sessionId: sessionId, token: token, outcome: .attention)
+                return
+            }
             self.showPendingReply(turn: token, in: sessionId)
-            // Lazy-spawn MCP servers if MCP mode is on. Idempotent — already-connected servers are skipped.
+            // Reuse MCP servers only when their working folder still matches.
             if config.mcpMode {
                 // Inherit the chat's working directory so filesystem/shell MCP servers anchor at the
                 // same dir the agent's built-in tools use. Per-entry `cwd` in mcp.json still wins.
-                self.mcpManager.defaultCwd = workDir
-                await self.mcpManager.startEnabled()
+                await self.mcpManager.startEnabled(in: .init(directory: workDir, isProject: projectRoot != nil))
                 // Stopped while servers started: end the turn without a word.
                 if Task.isCancelled {
                     self.dropPendingReply(turn: token)
@@ -1573,7 +1591,7 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
                     tc, workingDirectory: &workingDirectory,
                     repetition: repetition, iteration: iteration,
                     agentMemory: appState.agentMemory,
-                    mcpRouter: mcpManager,
+                    mcpRouter: mcpManager.router(for: initialWorkDir),
                     mcpEnabled: config.mcpMode,
                     documentIndex: config.documentIndex,
                     createTask: { [weak self] goal, schedule in

@@ -29,6 +29,7 @@ const gguf_files = @import("../../sdk/quant/gguf/files.zig");
 const io_util = @import("../../sdk/util/io_util.zig");
 const load_progress = @import("load_progress.zig");
 const Served = @import("../engines/served.zig").Served;
+const EngineMemory = @import("../../abi/engine.zig").Memory;
 const gen_mod = @import("../media_jobs/gen.zig");
 const log = @import("../../sdk/util/log.zig");
 const handles = @import("../../abi/mlx_handles.zig");
@@ -327,6 +328,8 @@ pub const LoadedModel = struct {
     /// at load (a plugin's streamed-expert cache), so eviction credits what unloading frees. A media model's are
     /// measured on CUDA only, and again after each job (`noteMediaBytes`).
     bytes_live: u64 = 0,
+    /// Sushi's allocator snapshot, protected by the registry mutex.
+    sushi_memory: EngineMemory = .{},
     /// Bytes of this model's old prompts that can leave for other work, as the inference thread last published them.
     cache_leaves: std.atomic.Value(u64) = .init(0),
     /// This load fits under the cap only once old prompts leave (`planEvictionsLocked`), which its own thread does.
@@ -410,10 +413,14 @@ pub const LoadedModel = struct {
         return if (self.engine) |e| e.kind else null;
     }
 
+    pub fn residentBytes(self: *const LoadedModel) u64 {
+        return @max(self.bytes_resident, self.sushi_memory.active);
+    }
+
     /// The Metal bill of an engine outside MLX's allocator. No engine callback under the registry lock.
     fn otherMetalBytes(self: *const LoadedModel) u64 {
         return switch (self.engineKind() orelse return 0) {
-            .llama, .splash, .sushi => self.bytes_resident,
+            .llama, .splash, .sushi => self.residentBytes(),
             .mlx, .ane, .plugin => 0,
         };
     }
@@ -581,7 +588,7 @@ pub const LoadRoom = struct {
     pub fn afterUnload(self: LoadRoom, model: *const LoadedModel) LoadRoom {
         const gpu = if ((model.engineKind() orelse .mlx) == .mlx) model.bytes_resident else model.otherMetalBytes();
         return .{
-            .ram = if (model.servesGguf()) self.ram else self.ram +| model.bytes_resident,
+            .ram = if (model.servesGguf()) self.ram else self.ram +| model.residentBytes(),
             .metal = self.metal +| gpu,
         };
     }
@@ -1111,6 +1118,7 @@ pub const ModelRegistry = struct {
         entry.state = .unloaded;
         entry.bytes_resident = 0;
         entry.bytes_live = 0;
+        entry.sushi_memory = .{};
         if (entry.error_name) |old| self.allocator.free(old);
         entry.error_name = null;
         self.stateChanged();
@@ -1316,6 +1324,7 @@ pub const ModelRegistry = struct {
         _ = generations().load.fetchAdd(1, .monotonic);
         self.releaseReservationLocked(entry); // pending estimate → actual residency
         entry.cache_leaves.store(0, .monotonic);
+        entry.sushi_memory = .{};
         entry.bytes_resident = bytes_resident;
         generations().last_unload.consume(bytes_resident);
         entry.state = .ready;
@@ -1406,12 +1415,13 @@ pub const ModelRegistry = struct {
         var freed_slots: u32 = 0;
         const loading = self.entries.get(exclude_id);
         const loading_slot: u32 = if (loading) |e| @intFromBool(takesSlot(e)) else 1;
-        var prompts = self.cacheLeavesLocked();
+        const usage = self.residentUsageLocked();
+        var prompts = usage.cache_leaves;
         while (true) {
             // Resident-after-plan = current minus what these victims free, plus
             // every in-flight reservation (including this load's own estimate).
-            const kept_live = live_bytes -| freed_live;
-            const projected_mem = @max(self.current_resident_bytes -| freed, kept_live -| prompts) + self.reserved_bytes;
+            const kept_live = (live_bytes +| usage.sushi.active) -| freed_live;
+            const projected_mem = @max(usage.total() -| freed, kept_live -| prompts) + self.reserved_bytes;
             // Slots: .ready+.evicting now and every other load in flight, minus the
             // victims we'll drop, plus this load (currently `.loading`, becomes resident).
             const projected_count = self.countSlotsLocked(exclude_id) - freed_slots + loading_slot;
@@ -1437,7 +1447,7 @@ pub const ModelRegistry = struct {
                 return null;
             }
             self.markEvictingLocked(victim); // now `.evicting` → pickLru won't repick
-            freed += victim.bytes_resident;
+            freed += victim.residentBytes();
             freed_live += liveBytesFreed(victim);
             prompts -|= victim.cache_leaves.load(.monotonic);
             freed_slots += @intFromBool(takesSlot(victim));
@@ -1448,12 +1458,7 @@ pub const ModelRegistry = struct {
 
     /// Bytes old prompts of all ready models give back. Caller holds `mutex`.
     pub fn cacheLeavesLocked(self: *ModelRegistry) u64 {
-        var bytes: u64 = 0;
-        var it = self.entries.valueIterator();
-        while (it.next()) |e| if (e.*.state == .ready) {
-            bytes +|= e.*.cache_leaves.load(.monotonic);
-        };
-        return bytes;
+        return self.residentUsageLocked().cache_leaves;
     }
 
     /// `planEvictionsLocked`, but a plan that only fails for a model already on its way out waits for
@@ -1522,23 +1527,67 @@ pub const ModelRegistry = struct {
         return null;
     }
 
-    /// MLX bytes the ready models hold as loaded: each load's own measure (`bytes_live`), its bill where none was
-    /// taken. The bill alone would count a host-mapped table that is not MLX memory.
-    pub fn residentLiveBytes(self: *ModelRegistry, io: std.Io) u64 {
+    /// Sushi serves one model per process. Its SSD writer can release buffers after the last event,
+    /// so sample on reads with a status borrow. Engine callbacks must run outside the registry lock.
+    pub fn refreshSushiMemory(self: *ModelRegistry) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        var it = self.entries.valueIterator();
+        while (it.next()) |ep| {
+            const e = ep.*;
+            if (e.state != .ready or e.engineKind() != .sushi) continue;
+            _ = e.refcount.fetchAdd(1, .acq_rel);
+            self.mutex.unlock(self.io);
+            const memory = e.engine.?.memory();
+            self.mutex.lockUncancelable(self.io);
+            e.sushi_memory = memory;
+            self.releaseRefLocked(e);
+            return;
+        }
+    }
+
+    pub const ResidentUsage = struct {
+        weights: u64 = 0,
+        weights_live: u64 = 0,
+        sushi: EngineMemory = .{},
+        sushi_extra: u64 = 0,
+        cache_leaves: u64 = 0,
+
+        pub fn total(self: ResidentUsage) u64 {
+            return self.weights +| self.sushi_extra;
+        }
+    };
+
+    pub fn residentUsage(self: *ModelRegistry, io: std.Io) ResidentUsage {
+        self.refreshSushiMemory();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
-        var bytes: u64 = 0;
+        return self.residentUsageLocked();
+    }
+
+    fn residentUsageLocked(self: *ModelRegistry) ResidentUsage {
+        var usage: ResidentUsage = .{ .weights = self.current_resident_bytes };
         var it = self.entries.valueIterator();
-        while (it.next()) |e| {
-            if (e.*.state == .ready) bytes += if (e.*.bytes_live != 0) e.*.bytes_live else e.*.bytes_resident;
+        while (it.next()) |ep| {
+            const e = ep.*;
+            if (e.state != .ready) continue;
+            usage.cache_leaves +|= e.cache_leaves.load(.monotonic);
+            if (e.engineKind() == .sushi) {
+                usage.sushi = e.sushi_memory;
+                usage.sushi.active = e.residentBytes();
+                usage.sushi_extra = usage.sushi.active -| e.bytes_resident;
+            } else {
+                usage.weights_live +|= if (e.bytes_live != 0) e.bytes_live else e.bytes_resident;
+            }
         }
-        return bytes;
+        return usage;
     }
 
     /// Resident Metal engines outside MLX's allocator. Use their registered bills
     /// so no engine callback runs under the lock. ANE and unknown plugins do
     /// not establish a Metal allocation.
     pub fn otherMetalBytes(self: *ModelRegistry) u64 {
+        self.refreshSushiMemory();
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         var bytes: u64 = 0;
@@ -1551,7 +1600,7 @@ pub const ModelRegistry = struct {
     }
 
     fn liveBytesFreed(v: *const LoadedModel) u64 {
-        return @max(v.bytes_resident, v.bytes_live) +| mlx_engine.api().hot_cache_bytes(v);
+        return @max(v.residentBytes(), v.bytes_live) +| mlx_engine.api().hot_cache_bytes(v);
     }
 
     /// `lm`'s media job, or its load, moved MLX's active memory from `before` to `after`.
@@ -1588,6 +1637,7 @@ pub const ModelRegistry = struct {
 
     /// MLX bytes reserved for the loaded models beside `job`. A lazy load's own measure can miss most of its weights.
     pub fn bytesBeside(self: *ModelRegistry, io: std.Io, job: *const LoadedModel) u64 {
+        self.refreshSushiMemory();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         var bytes: u64 = 0;
@@ -2554,6 +2604,42 @@ test "planEvictions: evicts one LRU victim to fit the memory budget" {
     try testing.expectEqual(@as(usize, 1), n);
     try testing.expectEqualStrings("a", buf[0].id); // LRU victim
     try testing.expectEqual(LoadState.evicting, buf[0].state);
+}
+
+test "Sushi's retained state counts toward Metal and the resident cap, outside MLX" {
+    const reg = try ModelRegistry.init(testing.allocator, testing.io, null, 4, 100, null);
+    defer reg.deinit();
+    const sushi = try makeReadyStub(reg, "sushi", 40);
+    var active: u64 = 65;
+    var served: Served = undefined;
+    served.kind = .sushi;
+    served.table = &@import("../../testing/fake_engine.zig").memory_only;
+    served.handle = &active;
+    sushi.engine = &served;
+    defer sushi.engine = null;
+    _ = try makeReadyStub(reg, "mlx", 30);
+    const next = try beginLoad(reg, "next", 20);
+    const last_use = sushi.last_used_ns;
+    try testing.expectEqual(65, reg.otherMetalBytes());
+    const usage = reg.residentUsage(testing.io);
+    try testing.expectEqual(last_use, sushi.last_used_ns);
+    try testing.expectEqual(0, sushi.refcount.load(.acquire));
+    try testing.expectEqual(70, usage.weights);
+    try testing.expectEqual(30, usage.weights_live);
+    try testing.expectEqual(65, usage.sushi.active);
+    try testing.expectEqual(95, usage.total());
+    reg.mutex.lockUncancelable(testing.io);
+    var victims: [1]*LoadedModel = undefined;
+    try testing.expectEqual(@as(?usize, 1), reg.planEvictionsLocked(next.id, &victims, 30));
+    try testing.expectEqual(sushi, victims[0]);
+    reg.unmarkEvictingLocked(sushi);
+    reg.mutex.unlock(testing.io);
+    // The SSD writer can drop a snapshot after the request has finished.
+    active = 40;
+    try testing.expectEqual(40, reg.residentUsage(testing.io).sushi.active);
+    reg.mutex.lockUncancelable(testing.io);
+    defer reg.mutex.unlock(testing.io);
+    try testing.expectEqual(@as(?usize, 0), reg.planEvictionsLocked(next.id, &victims, 30));
 }
 
 test "planEvictions: live memory above the billed weights forces an eviction" {
