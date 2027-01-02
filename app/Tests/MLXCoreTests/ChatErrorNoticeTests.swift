@@ -116,4 +116,43 @@ final class ChatErrorNoticeTests: XCTestCase {
         XCTAssertNil(back.errorNotice)
         XCTAssertEqual(back.content, "hi")
     }
+
+    // MARK: - Memory
+
+    func testServerMemoryRefusalsReadAsMemory() {
+        let bodies = [
+            #"{"error":{"message":"Not enough free memory to load model","type":"out_of_memory","code":503}}"#,
+            #"{"error":{"message":"Prompt (9 tokens) requires ~9MB GPU memory","type":"invalid_request_error","code":400,"reason":"memory_refused"}}"#,
+        ]
+        for body in bodies {
+            let notice = ChatErrorNotice.from(APIError.fromHTTP(code: 503, body: Data(body.utf8)))
+            XCTAssertEqual(notice.headline, "Not enough memory", body)
+            XCTAssertTrue(body.contains(notice.message), "the server's sentence alone: \(notice.message)")
+        }
+    }
+
+    func testMemoryRefusalInsideTheStreamFailsTheTurn() async {
+        let input = AsyncStream<String> { c in
+            c.yield(#"data: {"error":{"message":"This prompt does not fit","type":"invalid_request_error","code":400,"reason":"memory_refused"},"choices":[{"index":0,"delta":{},"finish_reason":"error"}]}"#)
+            c.finish()
+        }
+        let output = AsyncThrowingStream<SSEEvent, Error>.makeStream()
+        try? await APIClient.consumeChatLines(input, continuation: output.continuation)
+        output.continuation.finish()
+        do {
+            for try await event in output.stream { XCTFail("unexpected \(event)") }
+            XCTFail("the stream should fail")
+        } catch {
+            XCTAssertEqual(ChatErrorNotice.from(error).headline, "Not enough memory")
+        }
+    }
+
+    func testRetryIsOfferedOnlyWhenItCanHelp() {
+        let down = ChatErrorNotice.from(APIError.badStatus(code: 503, detail: "Server is shutting down"))
+        XCTAssertTrue(down.offersRetry(isLatest: true, canRegenerate: true))
+        XCTAssertFalse(down.offersRetry(isLatest: false, canRegenerate: true), "an older failure")
+        XCTAssertFalse(down.offersRetry(isLatest: true, canRegenerate: false), "a reply is running")
+        let tooLong = ChatErrorNotice.from(APIError.badStatus(code: 400, detail: "Prompt exceeds maximum context length"))
+        XCTAssertFalse(tooLong.offersRetry(isLatest: true, canRegenerate: true))
+    }
 }

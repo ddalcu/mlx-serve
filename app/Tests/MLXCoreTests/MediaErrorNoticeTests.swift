@@ -277,7 +277,7 @@ final class MediaErrorNoticeTests: XCTestCase {
             requestedRepo: "ddalcu/MiniMax-H3-Image-4bit", requestedDirBasename: "MiniMax-H3-Image-4bit",
             loadedModelId: nil, isRemote: false
         )
-        XCTAssertTrue(single.displayMessage.contains("currently loaded in memory"))
+        XCTAssertTrue(single.displayMessage.contains("is using memory"))
 
         // Plain OOM (no other models), remote OOM, and non-memory error keep verbatim copy without retry button.
         let plainOOM = MediaErrorNotice.resolve(

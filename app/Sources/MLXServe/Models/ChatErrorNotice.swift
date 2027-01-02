@@ -13,6 +13,7 @@ struct ChatErrorNotice: Codable, Equatable {
 
     enum Kind: String, Codable {
         case contextOverflow
+        case memory
         case generic
     }
 
@@ -37,11 +38,15 @@ struct ChatErrorNotice: Codable, Equatable {
     ]
 
     static func from(_ error: Error) -> ChatErrorNotice {
-        guard case let APIError.badStatus(code, detail, _) = error else {
+        guard case let APIError.badStatus(code, detail, errorType) = error else {
             return ChatErrorNotice(kind: .generic, message: error.localizedDescription,
                                    neededTokens: nil, contextLength: nil)
         }
         let trimmed = detail.trimmingCharacters(in: .whitespacesAndNewlines)
+        if MediaErrorNotice.isMemoryCode(errorType) {
+            return ChatErrorNotice(kind: .memory, message: trimmed,
+                                   neededTokens: nil, contextLength: nil)
+        }
         let lower = trimmed.lowercased()
         guard overflowPhrases.contains(where: { lower.contains($0) }) else {
             return ChatErrorNotice(
@@ -74,6 +79,7 @@ struct ChatErrorNotice: Codable, Equatable {
     var headline: String {
         switch kind {
         case .contextOverflow: "Model ran out of context size"
+        case .memory: "Not enough memory"
         case .generic: "Something went wrong"
         }
     }
@@ -87,7 +93,7 @@ struct ChatErrorNotice: Codable, Equatable {
             }
             return L10n.format("This request needed %@ tokens, but the model's context window holds only %@.",
                                Self.grouped(neededTokens), Self.grouped(contextLength))
-        case .generic:
+        case .memory, .generic:
             return message
         }
     }
@@ -95,6 +101,11 @@ struct ChatErrorNotice: Codable, Equatable {
     /// Whether to offer "Increase Context Size". Only overflow — a button that
     /// can't fix the error it sits under is worse than no button.
     var offersContextAction: Bool { kind == .contextOverflow }
+
+    /// Overflow is left out: the same prompt cannot fit on a second try.
+    func offersRetry(isLatest: Bool, canRegenerate: Bool) -> Bool {
+        kind != .contextOverflow && isLatest && canRegenerate
+    }
 
     /// Thousands separators, so 4108 reads at a glance next to 4096. Pinned to
     /// en_US rather than the user's locale because the sentence around it is an

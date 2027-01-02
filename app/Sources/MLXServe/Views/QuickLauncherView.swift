@@ -91,13 +91,20 @@ struct QuickLauncherView: View {
                         .foregroundStyle(.secondary)
                         .lineLimit(2)
                 }
-                if let answer = convo.messages.last(where: { $0.role == .assistant }) {
+                let latest = ChatMessage.latestReply(in: convo.messages)
+                if let answer = latest.reply {
                     if answer.content.isEmpty && answer.isStreaming {
                         GeneratingIndicator()
                     } else {
                         MarkdownText(answer.content, streaming: answer.isStreaming)
                             .textSelection(.enabled)
                     }
+                }
+                if let failure = latest.failure {
+                    Label { Text(verbatim: failure) } icon: { Image(systemName: "exclamationmark.triangle.fill") }
+                        .font(.app(.callout))
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)

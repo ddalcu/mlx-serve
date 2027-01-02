@@ -387,6 +387,17 @@ struct ChatMessage: Identifiable, Codable, Equatable {
     var activeRevision: Int = 0
     var isLegacyFailure: Bool { role == .assistant && content.contains("couldn't generate a response") }
 
+    /// The latest answer for a surface with no error card: the reply to show and why it stopped. A failure
+    /// row has no content of its own, so what the reply got out before it is the row above.
+    static func latestReply(in messages: [ChatMessage]) -> (reply: ChatMessage?, failure: String?) {
+        guard let i = messages.lastIndex(where: { $0.role == .assistant }) else {
+            return (nil, nil)
+        }
+        guard let notice = messages[i].errorNotice else { return (messages[i], nil) }
+        let partial = i > 0 && messages[i - 1].role == .assistant && !messages[i - 1].content.isEmpty
+        return (partial ? messages[i - 1] : nil, L10n.text(notice.detail))
+    }
+
     enum Role: String, Codable {
         case system, user, assistant
     }

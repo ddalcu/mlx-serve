@@ -25,6 +25,8 @@ const sendResponsesEvent = @import("../api/responses/events.zig").sendResponsesE
 const engine_requests = @import("../engines/refusal.zig");
 
 pub const MEMORY_REFUSAL_REASON = "memory_refused";
+/// A memory failure after work started, which the app tells apart from a refusal by this.
+pub const OUT_OF_MEMORY_REASON = "out_of_memory";
 
 /// A slot that errored reports why: the MLX error latch's `error.OutOfMemory` is a memory
 /// failure the operator can act on. One helper for the three slot-drain sites.
@@ -108,6 +110,7 @@ pub fn mapGenerationError(err: anyerror, buf: []u8) GenErrorWire {
             .openai_type = "server_error",
             .anthropic_type = "api_error",
             .message = GEN_OOM_MSG,
+            .reason = OUT_OF_MEMORY_REASON,
         },
         // Refused before the first forward: the request is too large, a named 400.
         error.PrefillDoesNotFit => .{
@@ -758,15 +761,18 @@ test "errors without a reason preserve their existing body bytes" {
     try t.expectEqualStrings("{\"type\":\"error\",\"code\":\"invalid_request_error\",\"message\":\"the prompt encodes to no tokens\",\"param\":null}", responses);
 }
 
-test "generation out of memory does not carry a refusal reason" {
+test "generation out of memory says it is a memory failure, not a refusal" {
     const t = std.testing;
     const a = t.allocator;
     var buf: [320]u8 = undefined;
-    const w = mapGenerationError(error.GenerationOutOfMemory, &buf);
+    for ([_]anyerror{ error.GenerationOutOfMemory, error.OutOfMemory }) |err| {
+        const w = mapGenerationError(err, &buf);
+        try t.expectEqualStrings("503 Service Unavailable", w.status_line);
 
-    const openai = try buildOpenAiStreamError(a, w);
-    defer a.free(openai);
-    try t.expect(std.mem.indexOf(u8, openai, "\"reason\"") == null);
+        const openai = try buildOpenAiStreamError(a, w);
+        defer a.free(openai);
+        try t.expect(std.mem.indexOf(u8, openai, "\"type\":\"server_error\",\"param\":null,\"code\":503,\"reason\":\"out_of_memory\"") != null);
+    }
 }
 
 test "shutdown maps to a 503 anthropic overloaded_error" {

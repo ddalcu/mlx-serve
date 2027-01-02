@@ -680,7 +680,7 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
         // from the last user turn onward, so this is the only moment it can be
         // captured — and a regeneration that silently threw away a better first
         // answer is the whole reason the pager exists.
-        let replaced = msgs[(lastUserIdx + 1)...].last { $0.role == .assistant && !$0.content.isEmpty }
+        let replaced = msgs[(lastUserIdx + 1)...].last { $0.role == .assistant && (!$0.content.isEmpty || !$0.revisions.isEmpty) }
         appState.truncateMessages(in: sessionId, keepingFirst: lastUserIdx)
         runTurn(sessionId: sessionId, userText: text, images: images, videos: videos, audio: audio,
                 config: config, approval: approval)
@@ -881,6 +881,7 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
                                      messages: [[String: Any]], config: TurnConfig,
                                      token: UUID, continuing: Bool = false) async {
         var failed = false
+        var coalescer = StreamCoalescer()
         do {
             var messages = messages
             if server.chatIsLocal {
@@ -914,7 +915,6 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
                 modelId: requestModelId(config),
                 continueFinalMessage: continuing
             )
-            var coalescer = StreamCoalescer()
             beginLiveTokenCount(for: sessionId)
             for try await event in stream {
                 try Task.checkCancellation()
@@ -958,7 +958,8 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
             return
         } catch {
             print("[ChatTurnEngine] Chat error: \(error)")
-            try? "Chat error: \(error)\n".write(toFile: NSString(string: "~/.mlx-serve/debug.log").expandingTildeInPath, atomically: true, encoding: .utf8)
+            try? "Chat error: \(error)\n".write(toFile: APIClient.debugLogPath, atomically: true, encoding: .utf8)
+            applyStreamBatch(coalescer.drain(), to: sessionId)   // what arrived before the failure stays
             appendErrorNotice(error, to: sessionId)
             failed = true
         }
@@ -1090,7 +1091,7 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
             } catch {
                 self.dropPendingReply(turn: token)
                 print("[ChatTurnEngine] Agent error: \(error)")
-                try? "Agent error: \(error)\n".write(toFile: NSString(string: "~/.mlx-serve/debug.log").expandingTildeInPath, atomically: true, encoding: .utf8)
+                try? "Agent error: \(error)\n".write(toFile: APIClient.debugLogPath, atomically: true, encoding: .utf8)
                 self.appendErrorNotice(error, to: sessionId)
                 self.appState.saveChatHistory()
                 self.endTurn(sessionId: sessionId, token: token, outcome: .attention)
@@ -1317,6 +1318,8 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
                 var maxHit = false
                 var cause: TruncationNotice.Cause? = nil
                 var coalescer = StreamCoalescer()
+                // A failure leaves text in the batch, and it stays. A stopped turn writes nothing.
+                defer { if !Task.isCancelled { self.applyStreamBatch(coalescer.drain(), to: sessionId) } }
                 self.beginLiveTokenCount(for: sessionId)
                 for try await event in stream {
                     try Task.checkCancellation()

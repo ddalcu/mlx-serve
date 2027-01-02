@@ -78,6 +78,22 @@ struct MediaErrorNotice: Equatable {
         return MediaErrorNotice(rawMessage: message, isMemoryFailure: true, otherModels: others)
     }
 
+    /// The chat card's notice. The server can list the chat's own model under an id that is not its folder
+    /// name (a Hugging Face snapshot's repo id, a single `.gguf`'s file name), and that row is not an "other" one.
+    static func resolveChat(message: String, path: String, name: String?, requestModelId: String,
+                            models: [ModelInfo], isRemote: Bool) -> MediaErrorNotice {
+        let local = models.filter { $0.lanPeer == nil && $0.provider == nil }
+        let file = (path as NSString).lastPathComponent
+        let stem = file.hasSuffix(".gguf") ? (file as NSString).deletingPathExtension : nil
+        let own = local.first { $0.name == stem }
+            ?? ModelSettingsApply.row(for: path, name: name, in: local)
+            ?? ModelUseState.servedRow(for: path, in: local)
+        return resolve(message: message, isMemoryFailure: true, models: models,
+                       requestedRepo: requestModelId,
+                       requestedDirBasename: URL(fileURLWithPath: requestModelId).lastPathComponent,
+                       loadedModelId: own?.name ?? requestModelId, isRemote: isRemote)
+    }
+
     // MARK: - Live server helpers
 
     @MainActor
@@ -155,17 +171,20 @@ struct MediaErrorNotice: Equatable {
 
     // MARK: - Display copy
 
+    /// The chat card keeps the server's own advice beside the unload offer.
+    var chatMessage: String { canUnloadAndRetry ? "\(rawMessage)\n\n\(displayMessage)" : rawMessage }
+
     var displayMessage: String {
         guard !otherModels.isEmpty else { return rawMessage }
         if otherModels.count == 1 {
             return L10n.format(
-                "Not enough memory to start generation because %@ is currently loaded in memory. Unload it to free memory and retry.",
+                "%@ is using memory. Unload it to free memory, then retry.",
                 Self.formattedLabel(for: otherModels[0])
             )
         }
         let names = otherModels.map(Self.formattedLabel(for:)).joined(separator: ", ")
         return L10n.format(
-            "Not enough memory to start generation because other models (%@) are currently loaded in memory. Unload them to free memory and retry.",
+            "Other loaded models are using memory: %@. Unload them to free memory, then retry.",
             names
         )
     }

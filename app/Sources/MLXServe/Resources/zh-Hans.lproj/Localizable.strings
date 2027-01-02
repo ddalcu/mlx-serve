@@ -3006,8 +3006,8 @@
 "Model by ACE Music" = "模型来自 ACE Music";
 "Unload other models and retry" = "卸载其他模型并重试";
 "Unloading other models…" = "正在卸载其他模型…";
-"Not enough memory to start generation because %@ is currently loaded in memory. Unload it to free memory and retry." = "内存不足，无法开始生成，因为当前已加载 %@。请将其卸载以释放内存并重试。";
-"Not enough memory to start generation because other models (%@) are currently loaded in memory. Unload them to free memory and retry." = "内存不足，无法开始生成，因为当前已加载其他模型（%@）。请将其卸载以释放内存并重试。";
+"%@ is using memory. Unload it to free memory, then retry." = "%@ 正在占用内存。请卸载它以释放内存，然后重试。";
+"Other loaded models are using memory: %@. Unload them to free memory, then retry." = "其他已加载的模型正在占用内存：%@。请卸载它们以释放内存，然后重试。";
 "Skipped unloading %@ because it is currently serving a request. Wait for it to finish and retry." = "已跳过卸载 %@，因为它当前正在处理请求。请等待其完成后重试。";
 "Couldn't unload %@." = "无法卸载 %@。";
 "Couldn't unload %@: %@" = "无法卸载 %@：%@";

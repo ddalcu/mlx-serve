@@ -436,12 +436,14 @@ final class TelegramBridge: ObservableObject {
 
     private func lastAssistantText(sessionId: UUID) -> String {
         let msgs = appState.chatSessions.first { $0.id == sessionId }?.messages ?? []
-        let content = msgs.last {
-            $0.role == .assistant && !$0.isAgentSummary && !$0.failedRetry
-        }?.content ?? ""
-        let cleaned = content
+        let latest = ChatMessage.latestReply(in: msgs.filter {
+            !$0.isAgentSummary && (!$0.failedRetry || $0.errorNotice != nil)
+        })
+        let content = (latest.reply?.content ?? "")
             .replacingOccurrences(of: "<pad>", with: "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleaned = [content, latest.failure.map { "⚠️ \($0)" } ?? ""]
+            .filter { !$0.isEmpty }.joined(separator: "\n\n")
         return cleaned.isEmpty
             ? "⚠️ I couldn't generate a response. Try /new and rephrase."
             : cleaned
@@ -460,16 +462,23 @@ final class TelegramBridge: ObservableObject {
         // Send the FULL final answer, not `run.summary` — that field is capped at
         // 280 chars for the in-app timeline row, so relaying it is exactly the
         // truncation users see on the phone. `splitForTelegram` chunks the rest.
-        let full = TaskScheduler.fullLastAssistantText(
-            appState.taskScheduler.transcript(taskId: task.id, runId: run.id))
         let text = Self.taskResultText(title: task.title, completed: run.status == .completed,
-                                       body: full ?? run.summary)
+                                       body: Self.taskResultBody(run, appState.taskScheduler.transcript(taskId: task.id, runId: run.id)))
         Task { [weak self] in
             guard let self else { return }
             for chunk in TelegramAPI.splitForTelegram(text) {
                 await self.send(token: token, chatId: chatId, text: chunk)
             }
         }
+    }
+
+    /// The full answer. A failed run reports why it stopped, after whatever its last reply got out:
+    /// a one-time task is deleted next, and its transcript with it.
+    nonisolated static func taskResultBody(_ run: TaskRun, _ messages: [ChatMessage]) -> String? {
+        guard run.status == .failed else { return TaskScheduler.fullLastAssistantText(messages) ?? run.summary }
+        let latest = ChatMessage.latestReply(in: messages)
+        let parts = [latest.failure == nil ? nil : latest.reply?.content, run.summary].compactMap { $0 }
+        return parts.isEmpty ? nil : parts.joined(separator: "\n\n")
     }
 
     /// Format a finished task's report: status header + the full result body
