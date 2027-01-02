@@ -70,7 +70,7 @@ fn supported(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_
         if (map.ctx == null or mlx.mlx_array_dtype(map) != .uint32 or mlx.mlx_array_ndim(map) != 1 or mlx.getShape(map)[0] != ids[0]) return false;
         if (@as(i64, xs[0]) * xs[2] >= std.math.maxInt(u32)) return false;
     } else if (xs[0] != ids[0]) return false;
-    if (ws[0] <= 0 or ws[0] > 2048 or ws[1] <= 0 or @rem(ws[1], 32) != 0 or @as(i64, ws[2]) * 32 != @as(i64, xs[2]) * bits) return false;
+    if (ws[0] <= 0 or ws[0] > max_experts or ws[1] <= 0 or @rem(ws[1], 32) != 0 or @as(i64, ws[2]) * 32 != @as(i64, xs[2]) * bits) return false;
     // Take only the calls MLX sends to its sorted row-block kernel (`B >= 16 && B / E >= 4`,
     // quantized.cpp GatherQMM::eval_gpu); below that it runs gather_qmv, which sums in another
     // order, and MTP verify rounds must keep its bits. A prompt (`prompt`) keeps no such bits: any 16 rows.
@@ -117,6 +117,8 @@ fn mapKernel(paired: bool) !mlx.mlx_fast_metal_kernel {
     return value;
 }
 
+pub const max_experts = 2048;
+
 pub const Tiles = struct {
     tiles: mlx.mlx_array,
     count: mlx.mlx_array,
@@ -141,7 +143,7 @@ pub fn scanTiles(idx: mlx.mlx_array, m: c_int, e: c_int, bm: c_int, s: mlx.mlx_s
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, 1024, 1, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 1024, 1, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "BM", bm));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "MAXE", 2048));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "MAXE", max_experts));
     const params = mlx.mlx_array_new_data(&[_]c_int{ m, e, max_tiles }, &[_]c_int{3}, 1, .int32);
     defer _ = mlx.mlx_array_free(params);
     const inputs = [_]mlx.mlx_array{ idx, params };
@@ -264,7 +266,7 @@ fn launchMappedWithTiles(x: mlx.mlx_array, row_map: mlx.mlx_array, w: mlx.mlx_ar
     return applyOne(try mapKernel(pair != null), &inputs, cfg, s);
 }
 
-fn applyOne(k: mlx.mlx_fast_metal_kernel, inputs: []const mlx.mlx_array, cfg: mlx.mlx_fast_metal_kernel_config, s: mlx.mlx_stream) !mlx.mlx_array {
+pub fn applyOne(k: mlx.mlx_fast_metal_kernel, inputs: []const mlx.mlx_array, cfg: mlx.mlx_fast_metal_kernel_config, s: mlx.mlx_stream) !mlx.mlx_array {
     const in_vec = mlx.mlx_vector_array_new_data(inputs.ptr, inputs.len);
     defer _ = mlx.mlx_vector_array_free(in_vec);
     var outs = mlx.mlx_vector_array_new();
