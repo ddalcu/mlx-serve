@@ -2279,7 +2279,7 @@
 "Next track" = "下一首";
 "AI Radio picks the next track" = "AI 电台会挑选下一首";
 "Transcript" = "转写";
-"Record, then open as Markdown" = "录音，关闭后以 Markdown 打开";
+"Save speech as text" = "将语音保存为文字";
 "Recording since %@" = "%@ 起录音中";
 "Transcribing…" = "正在转写…";
 "Nothing was heard" = "没有听到任何内容";
@@ -2288,7 +2288,7 @@
 "Open the transcripts folder" = "打开转写文件夹";
 "Also record desktop audio" = "同时录制桌面音频";
 "Voice & Transcribe" = "语音与转写";
-"Your wake phrase and voice for hands-free mode, and how meeting transcripts start, stop and get their notes." = "免提模式的唤醒词和语音，以及会议转写如何开始、停止和生成纪要。";
+"How the app listens and speaks: wake phrase, voice, dictation and meeting transcripts." = "应用如何聆听和说话：唤醒词、语音、听写和会议转写。";
 "Meeting notes" = "会议纪要";
 "The model that writes a title, summary, decisions and action items above each transcript." = "为每份转写在开头写下标题、摘要、决定和待办事项的模型。";
 "Chat model in use" = "当前聊天模型";
@@ -2796,7 +2796,7 @@
 "Install, update, remove and switch on community plugins in Models > Plugins. The server reads the switches once at startup." = "在“模型 ▸ 插件”中安装、更新、移除和启用社区插件。服务器仅在启动时读取开关状态。";
 "Locked off while Drafter is on (Drafter takes priority)." = "草稿模型开启时已锁定关闭（草稿模型优先）。";
 "Transcription model" = "转写模型";
-"What turns speech into words for dictation, voice mode, Telegram voice notes and tray transcripts. Nemotron 3.5 Transcribe is one model that also times words, tells speakers apart and writes the notes; it has to be on this Mac (convert NVIDIA's checkpoint with scripts/convert_nemotron_transcribe.py)." = "用于听写、语音模式、Telegram 语音消息和菜单栏转写的语音转文字模型。Nemotron 3.5 Transcribe 是一个集成了词级时间戳、说话人分离和会议纪要生成的一体化模型；需先保存在这台 Mac 上（可使用 scripts/convert_nemotron_transcribe.py 转换 NVIDIA 权重）。";
+"The speech-to-text model used for listening: dictation, voice mode, Telegram voice notes and tray transcripts. Nemotron 3.5 Transcribe is one model that also times words, tells speakers apart and writes the notes; it has to be on this Mac (convert NVIDIA's checkpoint with scripts/convert_nemotron_transcribe.py)." = "用于聆听的语音转文字模型：听写、语音模式、Telegram 语音消息和菜单栏转写。Nemotron 3.5 Transcribe 是一个集成了词级时间戳、说话人分离和会议纪要生成的一体化模型；需先保存在这台 Mac 上（可使用 scripts/convert_nemotron_transcribe.py 转换 NVIDIA 权重）。";
 "Nemotron 3.5 Transcribe writes the notes itself." = "Nemotron 3.5 Transcribe 会自行生成会议纪要。";
 "This Mac in a Thunderbolt cluster" = "此 Mac 在雷雳集群中的角色";
 "Host runs one model across this Mac and another over Thunderbolt; worker lends this Mac to another Mac's host." = "主机通过雷雳连接在本机与另一台 Mac 之间共同运行同一模型；工作节点则将本机算力借给另一台主机使用。";

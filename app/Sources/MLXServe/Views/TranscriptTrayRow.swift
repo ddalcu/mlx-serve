@@ -489,7 +489,7 @@ struct TranscriptTrayRow: View {
     private func subtitle(ready: Bool, downloading: Bool, engine: ServerOptions.TranscribeEngine) -> String {
         switch transcript.phase {
         case .idle, .starting:
-            if ready { return "Record, then open as Markdown" }
+            if ready { return "Save speech as text" }
             return downloading ? "Downloading speech models…" : engine == .nemotron ? "Needs Nemotron 3.5 Transcribe" : "Needs speech models"
         case .recording(let since, _): return L10n.format("Recording since %@", since.formatted(date: .omitted, time: .shortened))
         case .transcribing: return "Transcribing…"

@@ -2256,7 +2256,7 @@
 "Next track" = "다음 곡";
 "AI Radio picks the next track" = "AI 라디오가 다음 곡을 고릅니다";
 "Transcript" = "받아쓰기";
-"Record, then open as Markdown" = "녹음하고, 끄면 Markdown으로 엽니다";
+"Save speech as text" = "음성을 텍스트로 저장";
 "Recording since %@" = "%@부터 녹음 중";
 "Transcribing…" = "받아쓰는 중…";
 "Nothing was heard" = "들린 내용이 없습니다";
@@ -2265,7 +2265,7 @@
 "Open the transcripts folder" = "받아쓰기 폴더 열기";
 "Also record desktop audio" = "데스크톱 오디오도 녹음";
 "Voice & Transcribe" = "음성 및 받아쓰기";
-"Your wake phrase and voice for hands-free mode, and how meeting transcripts start, stop and get their notes." = "핸즈프리 모드의 호출어와 목소리, 그리고 회의 받아쓰기가 시작하고 멈추고 메모를 만드는 방식입니다.";
+"How the app listens and speaks: wake phrase, voice, dictation and meeting transcripts." = "앱이 듣고 말하는 방식: 호출어, 목소리, 받아쓰기, 회의 녹취.";
 "Meeting notes" = "회의 메모";
 "The model that writes a title, summary, decisions and action items above each transcript." = "받아쓰기마다 맨 위에 제목, 요약, 결정 사항, 할 일을 써 주는 모델입니다.";
 "Chat model in use" = "사용 중인 채팅 모델";
@@ -2634,7 +2634,7 @@
 "Server is not running — start it from the menu bar tray." = "서버가 실행 중이 아닙니다. 메뉴 막대에서 서버를 시작하세요.";
 "Qwen3-ASR + aligner + diarizer" = "Qwen3-ASR + 시간 정렬 + 화자 분리";
 "Transcription model" = "음성 인식 모델";
-"What turns speech into words for dictation, voice mode, Telegram voice notes and tray transcripts. Nemotron 3.5 Transcribe is one model that also times words, tells speakers apart and writes the notes; it has to be on this Mac (convert NVIDIA's checkpoint with scripts/convert_nemotron_transcribe.py)." = "받아쓰기, 음성 모드, Telegram 음성 메시지와 메뉴 막대 녹음에 사용할 음성 인식 모델입니다. Nemotron 3.5 Transcribe는 단어별 시간 표시, 화자 구분, 회의록 작성도 지원합니다. 이 Mac에 모델이 있어야 합니다(scripts/convert_nemotron_transcribe.py로 NVIDIA 체크포인트 변환).";
+"The speech-to-text model used for listening: dictation, voice mode, Telegram voice notes and tray transcripts. Nemotron 3.5 Transcribe is one model that also times words, tells speakers apart and writes the notes; it has to be on this Mac (convert NVIDIA's checkpoint with scripts/convert_nemotron_transcribe.py)." = "듣기에 사용하는 음성-텍스트 변환 모델입니다. 받아쓰기, 음성 모드, Telegram 음성 메시지와 메뉴 막대 녹음에 쓰입니다. Nemotron 3.5 Transcribe는 단어별 시간 표시, 화자 구분, 회의록 작성도 지원합니다. 이 Mac에 모델이 있어야 합니다(scripts/convert_nemotron_transcribe.py로 NVIDIA 체크포인트 변환).";
 "System dictation" = "시스템 받아쓰기";
 "Dictate into the focused app using the transcription model above. Requires a running server and microphone access." = "위의 음성 인식 모델로 현재 앱에 받아씁니다. 서버 실행 및 마이크 접근 권한이 필요합니다.";
 "Dictation shortcut" = "받아쓰기 단축키";

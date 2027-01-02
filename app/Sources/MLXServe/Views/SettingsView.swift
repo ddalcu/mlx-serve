@@ -192,7 +192,7 @@ struct SettingsView: View {
 
         SettingsSection(
             category: .voice,
-            subtitle: "Your wake phrase and voice for hands-free mode, and how meeting transcripts start, stop and get their notes."
+            subtitle: "How the app listens and speaks: wake phrase, voice, dictation and meeting transcripts."
         ) {
             WakePhraseSectionContent()
             VoiceSilenceRow(timeout: $appState.serverOptions.voiceSilenceTimeout)
@@ -3471,7 +3471,7 @@ private struct TranscribeSectionContent: View {
     private var nemotron: Bool { appState.serverOptions.transcribeEngine == .nemotron }
 
     var body: some View {
-        SettingsRow(title: "Transcription model", explainer: "What turns speech into words for dictation, voice mode, Telegram voice notes and tray transcripts. Nemotron 3.5 Transcribe is one model that also times words, tells speakers apart and writes the notes; it has to be on this Mac (convert NVIDIA's checkpoint with scripts/convert_nemotron_transcribe.py).") {
+        SettingsRow(title: "Transcription model", explainer: SettingsSearch.transcriptionExplainer) {
             Picker("", selection: $appState.serverOptions.transcribeEngine) {
                 ForEach(VoiceASR.pickerEngines(in: appState.localModels, selected: appState.serverOptions.transcribeEngine)) { engine in
                     Text(verbatim: L10n.text(engine.label)).font(.app(.body)).tag(engine)
@@ -3553,7 +3553,7 @@ private struct VoiceCloneSectionContent: View {
     }
 
     var body: some View {
-        SearchableRow(searchText: ["Voice engine", "Kokoro", "LFM3", "Phonon", "cloned", "Custom TTS"]) {
+        SearchableRow(searchText: SettingsSearch.voiceEngineRow) {
             engineBody
         }
         // The clip control only makes sense for the backend that can USE it —
