@@ -182,6 +182,115 @@ test "deepseek_v41 streamed: the release's MXFP4 experts streamed from the pack 
     try streamedParity(8, true);
 }
 
+test "deepseek_v41 worker SSD: only its assigned layers count towards the expert cache" {
+    if (!streamed_w.built) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "model.safetensors", .data = try repackWeights(arena.allocator(), 41, tiny, 32, true) });
+    var path: [512]u8 = undefined;
+    const dir = path[0..try tmp.dir.realPath(testing.io, &path)];
+    const pack = @import("../../sdk/weights/streamed/mlx_pack.zig");
+    var bank = try pack.AnyBank.open(testing.allocator, dir);
+    defer bank.deinit();
+    const one = bank.mxfp4.layers[5].logical_bytes;
+    const original = bank.mxfp4.parts(5, 7);
+    const budget = one * (pack.max_route_ids + 3 * 3);
+    try testing.expectEqual(@as(?u32, 3), try bank.workerRows(5, 8, budget));
+    try testing.expectEqual(@as(usize, 3), bank.mxfp4.layers.len);
+    try testing.expectEqual(one * 3 * 32, bank.mxfp4.expert_bytes);
+    try testing.expectEqual(budget, bank.mxfp4.slotBytes(3, false));
+    try testing.expectEqual(@as(?u32, 5), bank.mxfp4.layerOf("layers.5.ffn"));
+    try testing.expectEqualDeep(original, bank.mxfp4.parts(0, 7));
+    for ([_]u64{ one * 3 * 32, one, budget }, 0..) |limit, i| {
+        var fresh = try pack.AnyBank.open(testing.allocator, dir);
+        defer fresh.deinit();
+        switch (i) {
+            0 => try testing.expect(try fresh.workerRows(5, 8, limit) == null),
+            1 => try testing.expectError(error.StreamedWorkerBudget, fresh.workerRows(5, 8, limit)),
+            else => try testing.expectError(error.StreamedWorkerRange, fresh.workerRows(5, 9, limit)),
+        }
+    }
+}
+
+test "deepseek_v41 worker SSD: a prompt and a decode use the same tail layers as the resident worker" {
+    if (!streamed_w.built or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "config.json", .data = try std.mem.replaceOwned(u8, a, config_json, "\"n_routed_experts\": 8,", "\"n_routed_experts\": 32,") });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "model.safetensors", .data = try repackWeights(a, 41, tiny, 32, true) });
+    var path: [512]u8 = undefined;
+    const dir = path[0..try tmp.dir.realPath(testing.io, &path)];
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    const cfg = try @import("../../sdk/testing/pack_config.zig").packConfig(@import("config.zig"), testing.io, dir);
+    const pair: dsv41.Pair = .{ .lo = 5, .hi = 8, .worker = true };
+    var c: model.ModelConfig = .{ .model_type = "deepseek_v41", .dist_dsv41 = pair };
+    var w = try model.loadModelWeights(testing.io, gpa, dir, &c, false);
+    defer w.deinit();
+    try testing.expect(w.map.contains("layers.5.ffn.experts.w1.weight"));
+    const resident = try dsv41.init(gpa, &cfg, &w, s, .{ .act = .float32, .pair = pair });
+    defer resident.deinit();
+    const bytes = try streamed_w.Streamed.packBytes(gpa, dir, .{ .rows = 3 }, false);
+    const one = bytes.experts / (8 * 32);
+    var bank = (try streamed_w.Streamed.forWorker(gpa, dir, s, 5, 8, bytes.slots - 5 * 3 * one)).?;
+    defer bank.close();
+    c.dist_streamed_experts = true;
+    var slim = try model.loadModelWeights(testing.io, gpa, dir, &c, false);
+    defer slim.deinit();
+    try testing.expect(!slim.map.contains("layers.5.ffn.experts.w1.weight"));
+    try testing.expect(slim.map.contains("layers.5.ffn.shared_experts.w1.weight"));
+    const worker = try dsv41.init(gpa, &cfg, &slim, s, .{ .act = .float32, .pair = pair, .worker_bank = bank.routedSource() });
+    defer worker.deinit();
+    var pos: usize = 0;
+    for ([_]usize{ 20, 1 }) |n| {
+        const xs = try a.alloc(f32, n * 4 * tiny.d);
+        for (xs, 0..) |*v, i| v.* = @sin(@as(f32, @floatFromInt(i)) * 0.13);
+        const mix = try a.alloc(f32, n * 4);
+        @memset(mix, 0.25);
+        const x = mlx.mlx_array_new_data(xs.ptr, &.{ @intCast(n), 4, tiny.d }, 3, .float32);
+        defer _ = mlx.mlx_array_free(x);
+        const pre = mlx.mlx_array_new_data(mix.ptr, &.{ @intCast(n), 4 }, 2, .float32);
+        defer _ = mlx.mlx_array_free(pre);
+        const want = try dsv41.workerStep(resident, gpa, x, pre, pos, false, false);
+        defer for (want) |v| {
+            _ = mlx.mlx_array_free(v);
+        };
+        const got = try dsv41.workerStep(worker, gpa, x, pre, pos, false, false);
+        defer for (got) |v| {
+            _ = mlx.mlx_array_free(v);
+        };
+        for (want, got) |u, v| {
+            const count = mlx.mlx_array_size(u);
+            try testing.expectEqual(count, mlx.mlx_array_size(v));
+            try testing.expectEqualSlices(f32, mlx.mlx_array_data_float32(u).?[0..count], mlx.mlx_array_data_float32(v).?[0..count]);
+        }
+        pos += n;
+    }
+    try testing.expect(bank.src.stats().expert_cache_misses > 0);
+
+    // All 32 experts fit in one distinct-expert group, but an 8192-row prefill has 24576 routed pairs.
+    const rows = 8192;
+    const xs = try a.alloc(f32, rows * tiny.d);
+    for (xs, 0..) |*v, i| v.* = @sin(@as(f32, @floatFromInt(i)) * 0.13);
+    const x = mlx.mlx_array_new_data(xs.ptr, &.{ rows, tiny.d }, 2, .float32);
+    defer _ = mlx.mlx_array_free(x);
+    var sc = dsv41.Scope.init(gpa, s);
+    defer sc.deinit();
+    const want = try dsv41.hostF32(try dsv41.moe(&sc, resident, pair.lo, x, .{ .ctx = null }));
+    defer gpa.free(want);
+    const got = try dsv41.hostF32(try dsv41.moe(&sc, worker, pair.lo, x, .{ .ctx = null }));
+    defer gpa.free(got);
+    try worker.streamed.?.settle();
+    try testing.expectEqual(want.len, got.len);
+    for (want, got) |u, v| try testing.expectApproxEqAbs(u, v, 1e-4 * @max(1, @abs(u)));
+}
+
 fn streamedParity(n_experts: u32, fp4: bool) !void {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();

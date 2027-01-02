@@ -1956,25 +1956,30 @@ pub const ATTN_SOFTMAX_INS = [_][*:0]const u8{ "lw", "lc", "topk", "sink", "meta
 pub const ATTN_DEC_INS = ATTN_INS ++ [_][*:0]const u8{"periods"};
 pub const ATTN_MERGE_INS = [_][*:0]const u8{ "pacc", "pm", "pl", "sink", "meta", "periods" };
 
-/// A two-Mac pair's share of the trunk: the worker runs layers [lo, hi), the host every other one.
+/// A worker runs [lo, hi). The host excludes that range and the optional second worker's range.
 /// A cut never splits what layers share (`pairCutOk`), and the worker holds no Engram layer.
 pub const Pair = struct {
     lo: usize,
     hi: usize,
     worker: bool,
+    second: ?[2]usize = null,
 
     pub fn holds(p: Pair, li: usize) bool {
-        return (li >= p.lo and li < p.hi) == p.worker;
+        const in_second = if (p.second) |s| li >= s[0] and li < s[1] else false;
+        return ((li >= p.lo and li < p.hi) or in_second) == p.worker;
     }
 };
 
 /// Process-wide under `-Dunits` (sdk/util/shared.zig): one copy in the host.
+pub const PairExchange = *const fn (x: A, pre: A, p0: usize, snap: bool, verify: bool) anyerror![2]A;
+
 const ClusterHooksState = struct {
     /// Host: hands one step's stream `[L, hc, dim]` and mix `[L, hc]` to the worker at `Pair.lo` and
     /// returns both as they stand after `Pair.hi` (caller frees); `snap`: the host snapshots when
     /// the step ends, so the worker does too; `verify`: a DSpark verify chunk, so the worker arms
     /// the same rollback anchors. Set by distributed.zig.
-    pair_exchange: ?*const fn (x: A, pre: A, p0: usize, snap: bool, verify: bool) anyerror![2]A = null,
+    pair_exchange: ?PairExchange = null,
+    second_exchange: ?PairExchange = null,
     /// Tensor parallel: every rank's partial `x` summed, lazily (caller frees). Set by distributed.zig on every rank.
     tp_sum: ?*const fn (x: A) anyerror!A = null,
     /// Tensor parallel: every rank's `x` stacked on axis 0 in rank order, lazily (caller frees); the shapes match. Set
@@ -2012,56 +2017,11 @@ pub inline fn clusterHooks() *ClusterHooksState {
     return clusterHooks_shared.get();
 }
 
-/// The highest set bit of `mask` at or below `l`, or -1.
-fn latestBit(mask: u64, l: usize) i64 {
-    var j: i64 = @intCast(l);
-    while (j >= 0) : (j -= 1) if ((mask >> @intCast(j)) & 1 != 0) return j;
-    return -1;
-}
-
-/// Whether a pair may cut the trunk before layer `x`: no compressed layer at or past it reads
-/// compressed rows, index picks or candidate blocks made below it.
-pub fn pairCutOk(c: anytype, x: usize) bool {
-    const n = c.num_hidden_layers;
-    if (x == 0 or x == n) return true;
-    if (x > n) return false;
-    const cand = c.dsv41_candidate_source;
-    for (x..n) |l| {
-        if (c.dsv4_compress_ratios[l] == 0) continue;
-        if (latestBit(c.dsv41_kv_sources, l) < x or latestBit(c.dsv41_index_sources, l) < x) return false;
-        if (cand >= 0 and x > cand and l > cand and (c.dsv41_index_sources >> @intCast(l)) & 1 != 0) return false;
-    }
-    return true;
-}
-
-fn engramIn(c: anytype, lo: usize, hi: usize) bool {
-    for (c.dsv41_engram_layers[0..c.dsv41_n_engram_layers]) |l| if (l >= lo and l < hi) return true;
-    return false;
-}
-
-/// The worker's layers: the longest valid run holding no Engram layer that stays within its
-/// share of the two Macs' free memory (`mine`, `theirs`, any unit), else the shortest one.
-pub fn pairRange(c: anytype, mine: u64, theirs: u64) ?[2]usize {
-    const n = c.num_hidden_layers;
-    const share = @as(f64, @floatFromInt(n)) * @as(f64, @floatFromInt(theirs)) / @as(f64, @floatFromInt(@max(mine + theirs, 1)));
-    var best: ?[2]usize = null;
-    for (0..n) |a| {
-        if (!pairCutOk(c, a)) continue;
-        for (a + 1..n + 1) |b| {
-            if (!pairCutOk(c, b) or engramIn(c, a, b)) continue;
-            const len: f64 = @floatFromInt(b - a);
-            const cur = best orelse {
-                best = .{ a, b };
-                continue;
-            };
-            const cur_len: f64 = @floatFromInt(cur[1] - cur[0]);
-            const fits = len <= share;
-            const cur_fits = cur_len <= share;
-            if ((fits and (!cur_fits or len > cur_len)) or (!fits and !cur_fits and len < cur_len)) best = .{ a, b };
-        }
-    }
-    return best;
-}
+const pipeline = @import("pipeline.zig");
+pub const pairCutOk = pipeline.pairCutOk;
+pub const pairRange = pipeline.pairRange;
+pub const twoWorkerRanges = pipeline.twoWorkerRanges;
+const engramIn = pipeline.engramIn;
 
 /// The pack's tensors as the engine's loader reads a V4.1 pack: the text prefix stripped, a tensor two shards carry
 /// from the shard the index names, the vision tower only on `vision` (its unread split copies never), the Engram
@@ -2113,6 +2073,8 @@ pub const InitOpts = struct {
     head_8bit: bool = false,
     /// The routed experts stream from the pack's bank (`Dsv41Model.streamed`, bound after the load).
     streamed_experts: bool = false,
+    /// A pipeline worker's bank of just its own layers, owned by its load for the entire session.
+    worker_bank: ?streamed.Routed = null,
     /// The pack's directory, where the Engram tables are read (a worker reads none).
     pack_dir: ?[]const u8 = null,
     /// The outside quant plugin that reads the weights the pack stores in its format (`outside.Format.open`).
@@ -2121,9 +2083,10 @@ pub const InitOpts = struct {
 
 pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opts: InitOpts) !*Dsv41Model {
     var sliced = whole.*;
-    // A streamed bank reads whole experts and only rank 0 opens one; a split's ranks hold half of each.
-    if (opts.tp != null and opts.streamed_experts) return error.Dsv41TpStreamedExperts;
-    // An MLX pack's stream opens slot rows for every routed layer, where a layer split bills each Mac its share.
+    const stream_experts = opts.streamed_experts or opts.worker_bank != null;
+    if (opts.tp != null and stream_experts) return error.Dsv41TpStreamedExperts;
+    if (opts.worker_bank != null and (opts.pair == null or !opts.pair.?.worker or opts.quant != null)) return error.Dsv41PairStreamedExperts;
+    // The standalone bank allocates slots for the entire pack. A worker opens a range-limited bank instead.
     if (opts.pair != null and opts.streamed_experts and opts.quant == null) return error.Dsv41PairStreamedExperts;
     // A split slices the weights as MLX arrays; an outside plugin's stay whole.
     if (opts.tp != null and opts.quant != null) return error.Dsv41TpOutsideQuant;
@@ -2150,7 +2113,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         .s = s,
         .cfg = cfg.*,
         .act = opts.act,
-        .trunk_bits = if (opts.streamed_experts or opts.quant != null) 0 else requant_bits,
+        .trunk_bits = if (stream_experts or opts.quant != null) 0 else requant_bits,
         .embed = undefined,
         .head = undefined,
         .norm = undefined,
@@ -2197,7 +2160,8 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         log.info("deepseek_v41: decode batch: a batched decode call ropes its rows in one launch a kernel, runs the states' attention a launch a run of states, and keeps a layer's stream whole\n", .{});
     }
     m.draft_shard = opts.draft_shard and opts.tp != null and n_stages > 0;
-    m.streamed_experts = opts.streamed_experts;
+    m.streamed_experts = stream_experts;
+    m.streamed = opts.worker_bank;
     m.quant = opts.quant;
     defer m.quant = null;
     if (device.naxAvailable()) m.attn_gather = try GatherAttn.init();
@@ -2488,7 +2452,7 @@ pub fn dsparkWanted(cfg: *const Config, pair: ?Pair, mtp: ?bool) bool {
     // On a pair DSpark drafts on the host, from the target layers' rows: they must be its own.
     if (pair) |p| {
         if (p.worker) return false;
-        for (cfg.dsv4_dspark_target_layers[0..cfg.dsv4_n_dspark_target_layers]) |t| if (t >= p.lo and t < p.hi) return false;
+        for (cfg.dsv4_dspark_target_layers[0..cfg.dsv4_n_dspark_target_layers]) |t| if (!p.holds(t)) return false;
     }
     const ds = env.get(.MLX_SERVE_DSV4_DSPARK);
     return (mtp orelse true) or (ds != null and ds.?[0] != '0');
@@ -4886,67 +4850,47 @@ fn slotPrefill(sc: *Scope, m: *const Dsv41Model, sl: *const Slots, x: A, wts: A,
     return flatKernel(sc, m.moe_combine_kernel, &.{ try sc.reshape(dn, &.{ ci(n), ci(d) }), ident, try sc.astype(sh, dt) }, &.{ ci(L), ci(d) }, dt, L * d, &.{ .{ .name = "D", .v = ci(d) }, .{ .name = "K", .v = ci(k) } });
 }
 
-/// A prompt call that routes to more experts than one fetch serves (`Routed.decode_ids`): its distinct experts go in
-/// groups of that width, each fetched and run as its own pairs through `slotPrefill`, one pair a row, and evaluated
-/// before the next fetch recycles the transient rows. The pairs' rows then sum per token in f32 with `sh`.
+/// Run the routed pairs within both SSD fetch limits: distinct experts and total pairs per call. Evaluate each
+/// result before the next fetch recycles its slots. Sum the pairs in the router's order in f32 with `sh`.
 fn slotWide(sc: *Scope, m: *const Dsv41Model, src: streamed.Routed, li: usize, x: A, idx: A, wts: A, sh: A) !A {
     const L = dim(x, 0);
     const k = dim(idx, 1);
     const d = dim(x, 1);
     const n = L * k;
     const dt = mlx.mlx_array_dtype(x);
-    const a = sc.a;
     var host = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(host);
     try mlx.check(mlx.mlx_astype(&host, idx, .uint32, sc.s));
     try mlx.check(mlx.mlx_array_eval(host));
     const ids = (mlx.mlx_array_data_uint32(host) orelse return error.NoData)[0..n];
-    const width = src.decode_ids;
-    const group_of = try a.alloc(u32, m.cfg.num_experts);
-    defer a.free(group_of);
-    @memset(group_of, std.math.maxInt(u32));
-    var groups: u32 = 0;
-    var in_group: usize = 0;
-    for (ids) |e| if (group_of[e] == std.math.maxInt(u32)) {
-        if (in_group == width) {
-            groups += 1;
-            in_group = 0;
-        }
-        group_of[e] = groups;
-        in_group += 1;
-    };
-    groups += 1;
-    const order = try a.alloc(u32, n);
-    defer a.free(order);
-    const gid = try a.alloc(u32, n);
-    defer a.free(gid);
-    const toks = try a.alloc(u32, n);
-    defer a.free(toks);
+    var arena = std.heap.ArenaAllocator.init(sc.a);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const plan = try @import("prompt/slot_calls.zig").plan(a, ids, m.cfg.num_experts, src.decode_ids, streamed.max_call_ids);
+    const capacity = @min(n, streamed.max_call_ids);
+    const gid = try a.alloc(u32, capacity);
+    const toks = try a.alloc(u32, capacity);
     const flat = try sc.reshape(wts, &.{ci(n)});
-    const inv = try a.alloc(u32, n);
-    defer a.free(inv);
-    const ys = try a.alloc(A, groups);
-    defer a.free(ys);
-    var at: usize = 0;
-    for (0..groups) |g| {
-        const lo = at;
-        for (ids, 0..) |e, i| if (group_of[e] == g) {
-            order[at] = @intCast(i);
-            gid[at] = e;
-            toks[at] = @intCast(i / k);
-            inv[i] = @intCast(at);
-            at += 1;
-        };
-        const cnt = at - lo;
-        const pairs = try sc.keep(mlx.mlx_array_new_data(order[lo..].ptr, &[_]c_int{ci(cnt)}, 1, .uint32));
-        const rows = try sc.keep(mlx.mlx_array_new_data(toks[lo..].ptr, &[_]c_int{ci(cnt)}, 1, .uint32));
-        const routes = try sc.keep(mlx.mlx_array_new_data(gid[lo..].ptr, &[_]c_int{ ci(cnt), 1 }, 2, .uint32));
-        const sl = try fetchSlots(sc, m, src, li, routes);
-        const y = try slotPrefill(sc, m, &sl, try sc.take(x, rows, 0), try sc.reshape(try sc.take(flat, pairs, 0), &.{ ci(cnt), 1 }), try sc.zeros(&.{ ci(cnt), ci(d) }, dt));
+    const ys = try a.alloc(A, plan.calls.len);
+    for (plan.calls, ys) |call, *result| {
+        var batch = Scope.init(sc.a, sc.s);
+        defer batch.deinit();
+        const cnt = call.len;
+        for (call, 0..) |i, j| {
+            gid[j] = ids[i];
+            toks[j] = @intCast(i / k);
+        }
+        const pairs = try batch.keep(mlx.mlx_array_new_data(call.ptr, &[_]c_int{ci(cnt)}, 1, .uint32));
+        const rows = try batch.keep(mlx.mlx_array_new_data(toks.ptr, &[_]c_int{ci(cnt)}, 1, .uint32));
+        const routes = try batch.keep(mlx.mlx_array_new_data(gid.ptr, &[_]c_int{ ci(cnt), 1 }, 2, .uint32));
+        const sl = try fetchSlots(&batch, m, src, li, routes);
+        const inputs = try batch.take(x, rows, 0);
+        const weights = try batch.reshape(try batch.take(flat, pairs, 0), &.{ ci(cnt), 1 });
+        const y = try slotPrefill(&batch, m, &sl, inputs, weights, try batch.zeros(&.{ ci(cnt), ci(d) }, dt));
         try evalAll(&.{y});
-        ys[g] = y;
+        result.* = try sc.keep(batch.out(y));
     }
-    const inv_a = try sc.keep(mlx.mlx_array_new_data(inv.ptr, &[_]c_int{ci(n)}, 1, .uint32));
+    const inv_a = try sc.keep(mlx.mlx_array_new_data(plan.inverse.ptr, &[_]c_int{ci(n)}, 1, .uint32));
     const rows_k = try sc.reshape(try sc.take(try sc.concat(ys, 0), inv_a, 0), &.{ ci(L), ci(k), ci(d) });
     return sc.astype(try sc.add(try sc.sum(try sc.astype(rows_k, .float32), 1, false), try sc.astype(sh, .float32)), dt);
 }
@@ -6226,8 +6170,15 @@ fn extendChunk(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, given: Ids, w
     }
     if (m.pair) |p| {
         try runLayers(m, gpa, st, &sp, held, 0, p.lo);
-        try exchange(m, gpa, &sp, p0, st.snap_at != null and st.snap_at.? == p0 + L, if (st.verify) |v| v.n0 == p0 else false);
+        const snap = st.snap_at != null and st.snap_at.? == p0 + L;
+        const verify = if (st.verify) |v| v.n0 == p0 else false;
+        try exchange(m, gpa, &sp, 1, p0, snap, verify);
         from = p.hi;
+        if (p.second) |r| {
+            try runLayers(m, gpa, st, &sp, held, from, r[0]);
+            try exchange(m, gpa, &sp, 2, p0, snap, verify);
+            from = r[1];
+        }
     }
     const enc_hi = if (tail != null or want == .encode) m.ced_split.? else m.n_layers;
     sp.chain_ced = want == .encode and !images and @import("prompt/ced_chain.zig").fits(m, st, &sp, enc_hi);
@@ -6382,8 +6333,8 @@ pub fn runLayers(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const 
 
 /// Host: every span's stream and mix to the worker, and back as they stand after its layers.
 /// The picks and candidates restart at the next source layer (a valid cut is one).
-fn exchange(m: *Dsv41Model, gpa: std.mem.Allocator, sp: *const Spans, p0: usize, snap: bool, verify: bool) !void {
-    const xchg = clusterHooks().pair_exchange orelse return error.DsvPairNotJoined;
+fn exchange(m: *Dsv41Model, gpa: std.mem.Allocator, sp: *const Spans, rank: u32, p0: usize, snap: bool, verify: bool) !void {
+    const xchg = (if (rank == 2) clusterHooks().second_exchange else clusterHooks().pair_exchange) orelse return error.DsvPairNotJoined;
     var sc = Scope.init(gpa, m.s);
     defer sc.deinit();
     const back = try xchg(try sc.concat(sp.xs, 0), try sc.concat(sp.pres, 0), p0, snap, verify);
@@ -6416,6 +6367,7 @@ pub fn workerStep(m: *Dsv41Model, gpa: std.mem.Allocator, x: A, pre: A, p0: usiz
     } else if (p0 != m.dec_state.?.n and !try restoreAt(m, p0)) return error.DistPeerDiverged;
     const st = &m.dec_state.?;
     const L = dim(x, 0);
+    if (m.streamed) |src| try src.phase(promptPhase(L, m.cfg.num_experts_per_tok, src.decode_ids));
     const n_spans = (L + m.span - 1) / m.span;
     const held = try gpa.alloc(A, n_spans * 4);
     defer {
@@ -6447,6 +6399,7 @@ pub fn workerStep(m: *Dsv41Model, gpa: std.mem.Allocator, x: A, pre: A, p0: usiz
     try ev.appendSlice(gpa, &.{ xo, po });
     for (st.layers[p.lo..p.hi]) |*ls| try appendLayerState(gpa, &ev, ls);
     try evalAll(ev.items);
+    if (m.streamed) |src| try src.settle();
     if (snap) {
         st.snap_at = st.n;
         try snapshotIfDue(m);
@@ -13085,6 +13038,14 @@ test "dsv41 tensor parallel: rank 0 arms a state's workers once per ablation and
 }
 
 test "dsv41 pair: a host and a worker split at a valid cut give the unsplit model's logits, resume included (DSV41_TINY)" {
+    try checkPipelineLogits(false);
+}
+
+test "dsv41 pipeline: two workers separated by host Engram layers reproduce logits after resume (DSV41_TINY)" {
+    try checkPipelineLogits(true);
+}
+
+fn checkPipelineLogits(two_workers: bool) !void {
     const root = std.mem.span(std.c.getenv("DSV41_TINY") orelse return error.SkipZigTest);
     const gpa = testing.allocator;
     var t = try Tiny.open(root, "repack", "fixture.safetensors");
@@ -13097,17 +13058,34 @@ test "dsv41 pair: a host and a worker split at a valid cut give the unsplit mode
     defer w_host.deinit();
     var w_worker = try loadPack(io, gpa, dir, false);
     defer w_worker.deinit();
-    const host = try init(gpa, &t.cfg, &w_host, mlx.gpuStream(), .{ .act = .float32, .pair = .{ .lo = 5, .hi = 8, .worker = false }, .pack_dir = t.dir });
+    var host_part: Pair = .{ .lo = 5, .hi = 8, .worker = false };
+    if (two_workers) host_part = .{ .lo = 0, .hi = 1, .second = .{ 5, 8 }, .worker = false };
+    const host = try init(gpa, &t.cfg, &w_host, mlx.gpuStream(), .{ .act = .float32, .pair = host_part, .pack_dir = t.dir });
     defer host.deinit();
     const worker = try init(gpa, &t.cfg, &w_worker, mlx.gpuStream(), .{ .act = .float32, .pair = .{ .lo = 5, .hi = 8, .worker = true } });
     defer worker.deinit();
+    var first_weights: ?@TypeOf(w_host) = if (two_workers) try loadPack(io, gpa, dir, false) else null;
+    defer if (first_weights) |*w| w.deinit();
+    const first: ?*Dsv41Model = if (first_weights) |*w|
+        try init(gpa, &t.cfg, w, mlx.gpuStream(), .{ .act = .float32, .pair = .{ .lo = 0, .hi = 1, .worker = true } })
+    else
+        null;
+    defer if (first) |w| w.deinit();
     const Xchg = struct {
         var w: *Dsv41Model = undefined;
+        var last: *Dsv41Model = undefined;
+        fn second(x: A, pre: A, p0: usize, snap: bool, verify: bool) anyerror![2]A {
+            return workerStep(last, testing.allocator, x, pre, p0, snap, verify);
+        }
         fn call(x: A, pre: A, p0: usize, snap: bool, verify: bool) anyerror![2]A {
             return workerStep(w, testing.allocator, x, pre, p0, snap, verify);
         }
     };
-    Xchg.w = worker;
+    Xchg.w = first orelse worker;
+    Xchg.last = worker;
+    if (first) |w| w.span = 4;
+    clusterHooks().second_exchange = if (two_workers) &Xchg.second else null;
+    defer clusterHooks().second_exchange = null;
     clusterHooks().pair_exchange = &Xchg.call;
     defer clusterHooks().pair_exchange = null;
     // Several spans per chunk on both sides.

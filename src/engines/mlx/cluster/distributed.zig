@@ -20,6 +20,7 @@ const ssmFreeSpecCapture = @import("../ssm/entry.zig").ssmFreeSpecCapture;
 const ssmRollbackFromCapture = @import("../ssm/entry.zig").ssmRollbackFromCapture;
 const ssmFreeQsaState = @import("../../../plugins/qwen4_exp/qsa/history.zig").ssmFreeQsaState;
 const h3_split = @import("../../../plugins/minimax_h3/cluster.zig");
+const star = @import("star.zig");
 const wire = @import("../../../sdk/util/wire.zig");
 const lan = @import("../../../host/lan/lan.zig");
 const dsv41_mod = @import("../../../plugins/deepseek_v41/deepseek_v41.zig");
@@ -59,8 +60,8 @@ pub const max_ranks = 8;
 pub const Config = struct {
     rank: u32,
     size: u32 = 2,
-    /// `ip:port` rank 0 listens on; workers connect out (no inbound firewall prompt there). Past a pair
-    /// each worker dials rank 0's address on its own cable, so rank 0 listens on every address (`jacclCoordinator`).
+    /// Workers connect out to rank 0. A single address selects a pair or mesh. Two addresses
+    /// select independent pairs, each with its own rank 0 listener on the specified cable.
     coordinator: []const u8,
     device: []const u8,
 };
@@ -234,6 +235,7 @@ pub const headOnly = @import("../../../sdk/weights/shard.zig").headOnly;
 
 pub const Link = struct {
     group: mlx.mlx_distributed_group,
+    second_pair: ?mlx.mlx_distributed_group = null,
     rank: u32,
     size: u32,
     /// Rank 0: the bell to each worker, by rank (entry 0 unused). A worker: its bell to rank 0, entry 0.
@@ -242,6 +244,26 @@ pub const Link = struct {
     /// Joins the group. Blocks until every rank has connected to the coordinator.
     pub fn open(io: std.Io, cfg: Config) !Link {
         if (comptime builtin.os.tag != .macos) return error.RdmaUnavailable;
+        const cables = (try star.parse(cfg.rank, cfg.size, cfg.coordinator, cfg.device)) orelse return openGroup(io, cfg, 0);
+        // MLX caches its default group. The explicit handles keep both pairs alive after eviction.
+        var pairs: [2]Link = undefined;
+        var opened: usize = 0;
+        errdefer for (pairs[0..opened]) |*p| p.deinit();
+        for (cables, &pairs, 0..) |cable, *p, i| {
+            if (i > 0) try mlx.check(mlx.mlx_distributed_clear_backends());
+            log.info("[dist] waiting for worker {d} on {s} via {s}\n", .{ i + 1, cable.coordinator, cable.device });
+            p.* = try openGroup(io, .{ .rank = 0, .coordinator = cable.coordinator, .device = cable.device }, @intCast(i));
+            opened += 1;
+            if (!p.bells[1].open()) return error.DistNoBell;
+        }
+        var host = pairs[0];
+        host.size = 3;
+        host.second_pair = pairs[1].group;
+        host.bells[2] = pairs[1].bells[1];
+        return host;
+    }
+
+    fn openGroup(io: std.Io, cfg: Config, rank_offset: u32) !Link {
         if (!mlx.mlx_distributed_is_available("jaccl")) {
             log.err("[dist] JACCL is unavailable: RDMA over Thunderbolt needs macOS 26.2+ and `rdma_ctl enable` (Recovery)\n", .{});
             return error.RdmaUnavailable;
@@ -272,7 +294,7 @@ pub const Link = struct {
         const coord = try bellAddress(cfg);
         var subnet_buf: [32]Subnet = undefined;
         const allowed: ?[]const Subnet = if (cfg.rank == 0 and cfg.size > 2) try bellSubnets(cfg, &subnet_buf) else null;
-        var rv: Rendezvous = .{ .listener = if (cfg.rank == 0) Bell.listen(coord, cfg.size - 1) else Bell.none, .size = cfg.size, .allowed = allowed };
+        var rv: Rendezvous = .{ .listener = if (cfg.rank == 0) Bell.listen(coord, cfg.size - 1) else Bell.none, .size = cfg.size, .allowed = allowed, .rank_offset = rank_offset };
         defer rv.close();
         var acceptor: ?std.Thread = if (rv.listener != Bell.none) std.Thread.spawn(.{ .stack_size = 1 << 16 }, Rendezvous.run, .{&rv}) catch null else null;
         defer if (acceptor) |t| {
@@ -291,6 +313,7 @@ pub const Link = struct {
         mlx.check(mlx.mlx_distributed_init(&g, true, "jaccl")) catch {
             var eb: [512]u8 = undefined;
             log.err("[dist] JACCL init failed: {s}\n", .{mlx.takeError(&eb) orelse "unknown"});
+            _ = mlx.mlx_distributed_group_free(g);
             return error.RdmaInitFailed;
         };
         var rank: c_int = 0;
@@ -298,10 +321,14 @@ pub const Link = struct {
         if (mlx.mlx_distributed_group_get_rank(&rank, g) != 0 or mlx.mlx_distributed_group_get_size(&size, g) != 0) {
             var eb: [512]u8 = undefined;
             log.err("[dist] JACCL rank/size failed: {s}\n", .{mlx.takeError(&eb) orelse "unknown"});
+            _ = mlx.mlx_distributed_group_free(g);
             return error.RdmaInitFailed;
         }
         var link: Link = .{ .group = g, .rank = @intCast(rank), .size = @intCast(size) };
-        if (link.rank != cfg.rank or link.size != cfg.size) return error.RdmaGroupMismatch;
+        if (link.rank != cfg.rank or link.size != cfg.size) {
+            link.deinit();
+            return error.RdmaGroupMismatch;
+        }
         if (link.rank != 0) {
             // A worker started while rank 0 was down failed its first dial, and JACCL's own retries then met rank 0:
             // rank 0 still files bells for 10 s after the group forms.
@@ -336,6 +363,7 @@ pub const Link = struct {
             b.* = .{};
         };
         _ = mlx.mlx_distributed_group_free(self.group);
+        if (self.second_pair) |g| _ = mlx.mlx_distributed_group_free(g);
     }
 
     /// Next rank clockwise around the N-rank ring (`1 - rank` for a pair).
@@ -351,12 +379,25 @@ pub const Link = struct {
     // The collectives have CPU kernels only, so every op runs on this thread's CPU stream
     // (streams are thread-local); MLX fences the GPU work they read.
 
+    fn endpoint(self: *const Link, peer_rank: u32) struct { group: mlx.mlx_distributed_group, rank: c_int } {
+        if (self.second_pair) |second| return .{ .group = if (peer_rank == 2) second else self.group, .rank = 1 };
+        return .{ .group = self.group, .rank = @intCast(peer_rank) };
+    }
+
+    fn relayProbe(self: *const Link, shape: []const c_int) !void {
+        if (self.second_pair == null) return;
+        const mid = try queuedRecv(self, shape, .bfloat16, 1);
+        defer _ = mlx.mlx_array_free(mid);
+        try sendNow(self, mid, 2);
+    }
+
     /// Lazy send of `x` to `dst`; the returned array must be evaluated (or depended on).
     pub fn send(self: *const Link, x: mlx.mlx_array, dst: u32) !mlx.mlx_array {
         const cs = mlx.mlx_default_cpu_stream_new();
         defer _ = mlx.mlx_stream_free(cs);
         var r = mlx.mlx_array_new();
-        try mlx.check(mlx.mlx_distributed_send(&r, x, @intCast(dst), self.group, cs));
+        const dest = self.endpoint(dst);
+        try mlx.check(mlx.mlx_distributed_send(&r, x, dest.rank, dest.group, cs));
         return r;
     }
 
@@ -364,11 +405,13 @@ pub const Link = struct {
         const cs = mlx.mlx_default_cpu_stream_new();
         defer _ = mlx.mlx_stream_free(cs);
         var r = mlx.mlx_array_new();
-        try mlx.check(mlx.mlx_distributed_recv(&r, shape.ptr, shape.len, dtype, @intCast(src), self.group, cs));
+        const source = self.endpoint(src);
+        try mlx.check(mlx.mlx_distributed_recv(&r, shape.ptr, shape.len, dtype, source.rank, source.group, cs));
         return r;
     }
 
     pub fn allSum(self: *const Link, x: mlx.mlx_array) !mlx.mlx_array {
+        if (self.second_pair != null) return error.DistStarNeedsPipeline;
         const cs = mlx.mlx_default_cpu_stream_new();
         defer _ = mlx.mlx_stream_free(cs);
         var r = mlx.mlx_array_new();
@@ -378,6 +421,7 @@ pub const Link = struct {
 
     /// Every rank's `x` stacked on axis 0 in rank order; the shapes must match.
     pub fn allGather(self: *const Link, x: mlx.mlx_array) !mlx.mlx_array {
+        if (self.second_pair != null) return error.DistStarNeedsPipeline;
         const cs = mlx.mlx_default_cpu_stream_new();
         defer _ = mlx.mlx_stream_free(cs);
         var r = mlx.mlx_array_new();
@@ -562,6 +606,7 @@ const Rendezvous = struct {
     size: u32,
     /// Where a bell may come from; null: anywhere the listener is reached.
     allowed: ?[]const Subnet = null,
+    rank_offset: u32 = 0,
     bells: [max_ranks]Bell = @splat(.{}),
     /// Each filed bell's address.
     from: [max_ranks][4]u8 = undefined,
@@ -591,7 +636,7 @@ const Rendezvous = struct {
             if (old.open()) _ = std.c.close(old.fd);
             self.bells[got.rank] = got.bell;
             self.from[got.rank] = got.ip4;
-            cluster().bells_seen.store(bellMask(&self.bells, self.size), .release);
+            _ = cluster().bells_seen.fetchOr(@as(u32, 1) << @intCast(got.rank + self.rank_offset), .release);
         }
     }
 
@@ -658,16 +703,8 @@ fn missingRanks(mask: u32, size: u32, out: []u8) []const u8 {
 /// Zero-timeout polls `Bell.wait` makes before it blocks: some 50 ms.
 const spin_polls = 50_000;
 
-const Coordinator = struct { ip4: [4]u8, port: u16 };
-
-fn parseCoordinator(text: []const u8) !Coordinator {
-    const colon = std.mem.lastIndexOfScalar(u8, text, ':') orelse return error.DistBadCoordinator;
-    var out: Coordinator = .{ .ip4 = undefined, .port = std.fmt.parseInt(u16, text[colon + 1 ..], 10) catch return error.DistBadCoordinator };
-    var it = std.mem.splitScalar(u8, text[0..colon], '.');
-    for (&out.ip4) |*b| b.* = std.fmt.parseInt(u8, it.next() orelse return error.DistBadCoordinator, 10) catch return error.DistBadCoordinator;
-    if (it.next() != null) return error.DistBadCoordinator;
-    return out;
-}
+const Coordinator = star.Coordinator;
+const parseCoordinator = star.parseCoordinator;
 
 // ── Wire protocol: fixed int32[8] control messages, then any payload tensor ──
 
@@ -910,17 +947,22 @@ const Plan = struct {
         return id;
     }
 
-    /// Sends each pipeline worker `1..size` its own contiguous `LayerSpan` from `spans`.
-    fn sendPipeline(p: Plan, link: *const Link, model_dir: []const u8, spans: []const LayerSpan) !u64 {
+    /// Sends each pipeline worker `1..size` its own contiguous `LayerSpan` from the host's plan.
+    fn sendPipeline(p: Plan, host: *Peer, model_dir: []const u8) !u64 {
         const g = cluster().group.?;
         const id = try modelIdentity(g.io, g.allocator, model_dir);
-        const name = std.fs.path.basename(model_dir);
-        for (1..link.size) |k| {
-            var kp = p;
-            kp.span = spans[k];
-            try kp.sendOne(link, @intCast(k), name, id);
-        }
+        try p.sendRuns(host, std.fs.path.basename(model_dir), id, sendOne);
         return id;
+    }
+
+    fn sendRuns(p: Plan, host: *Peer, name: []const u8, id: u64, comptime send_run: anytype) !void {
+        // A worker that got its plan can already be sending READY. Neither a retry nor STOP can meet it.
+        for (1..host.link.size) |k| {
+            errdefer host.breakPipeline(@intCast(k));
+            var kp = p;
+            kp.span = host.spans[k];
+            try send_run(kp, &host.link, @intCast(k), name, id);
+        }
     }
 };
 
@@ -1085,7 +1127,7 @@ pub const Peer = struct {
     prefill_overlap: bool = false,
     /// The `modelIdentity` of the copy the plan was made for.
     plan_id: u64 = 0,
-    /// DeepSeek-V4.1: the worker's layers in the middle or tail of the trunk.
+    /// DeepSeek-V4.1's first remote range. With two workers `spans` records both ranges.
     remote: ?LayerSpan = null,
     ready: bool = false,
     /// A failed load or partial broadcast leaves the group unable to accept another step.
@@ -1163,22 +1205,28 @@ pub const Peer = struct {
         return self.worker().name();
     }
 
-    /// Hands the stream around the pipeline ring (`0 -> 1 -> ... -> size-1 -> 0`) and returns the
-    /// final output stream. Every worker's TCP bell rings before its RDMA hop; rank 1's header + tensor
-    /// are chained async ahead of rank 0's receive from the last rank (`prevRank`).
+    /// A partial transfer leaves no message boundary for another step, release or stop.
+    fn breakPipeline(self: *Peer, rank: u32) void {
+        self.failed = true;
+        self.ready = false;
+        _ = recordLostRank(rank);
+        endByBell(&self.link);
+    }
+
+    /// On a mesh the hidden stream travels around the ring. For independent pairs
+    /// the host relays the first worker's output to the second on its own link.
     pub fn hop(self: *Peer, h: mlx.mlx_array, offset: usize) !mlx.mlx_array {
-        try self.feed(h, offset, true);
-        return self.recvLike(h);
+        return self.feed(h, offset, true);
     }
 
     /// The same hop with no return: the last rank sends nothing back and rank 0 waits for nothing. A prompt chunk that
     /// only fills the caches (the result of `hop` would be dropped) leaves rank 0 free to run the next chunk's layers
     /// while the workers run this one's.
     pub fn feedOnly(self: *Peer, h: mlx.mlx_array, offset: usize) !void {
-        try self.feed(h, offset, false);
+        _ = try self.feed(h, offset, false);
     }
 
-    fn feed(self: *Peer, h: mlx.mlx_array, offset: usize, returns: bool) !void {
+    fn feed(self: *Peer, h: mlx.mlx_array, offset: usize, returns: bool) !mlx.mlx_array {
         if (!self.ready) try self.awaitReady();
         const sh = mlx.getShape(h);
         log.debug("[dist] hop at {d}: {d}x{d} rows (worker holds {d})\n", .{ offset, sh[0], sh[1], self.peer_pos });
@@ -1186,13 +1234,36 @@ pub const Peer = struct {
             log.err("[dist] forward at {d} but the worker holds {d} tokens: its caches cannot follow this reuse\n", .{ offset, self.peer_pos });
             return error.DistPeerDiverged;
         }
-        const hdr = forwardHeader(sh, offset, mlx.mlx_array_dtype(h), returns);
-        // Wake ranks 2..size-1 first so each posts its RDMA recv from `rank - 1` before rank 1's hop arrives.
-        for (2..self.link.size) |k| try sendMsg(&self.link, hdr, @intCast(k));
-        try self.sendOrdered(self.link.nextRank(), hdr, &.{h});
+        const out: mlx.mlx_array = if (self.link.second_pair != null)
+            try star.traverse(mlx.mlx_array, PipelineStep{ .peer = self, .offset = offset }, h, returns, PipelineStep.run, PipelineStep.release)
+        else blk: {
+            const hdr = forwardHeader(sh, offset, mlx.mlx_array_dtype(h), returns);
+            // Wake the later ranks first so their receives are posted before the first hop.
+            for (2..self.link.size) |k| try sendMsg(&self.link, hdr, @intCast(k));
+            try self.sendOrdered(self.link.nextRank(), hdr, &.{h});
+            break :blk if (returns) try self.recvLike(h) else .{};
+        };
         self.peer_pos = offset + @as(usize, @intCast(sh[1]));
         self.exchanges += 1;
+        return out;
     }
+
+    const PipelineStep = struct {
+        peer: *Peer,
+        offset: usize,
+
+        fn run(self: @This(), k: u32, h: mlx.mlx_array, returns: bool) !mlx.mlx_array {
+            errdefer self.peer.breakPipeline(k);
+            const sh = mlx.getShape(h);
+            const dtype = mlx.mlx_array_dtype(h);
+            try self.peer.sendOrdered(k, forwardHeader(sh, self.offset, dtype, returns), &.{h});
+            return if (returns) queuedRecv(&self.peer.link, sh, dtype, k) else .{};
+        }
+
+        fn release(h: mlx.mlx_array) void {
+            _ = mlx.mlx_array_free(h);
+        }
+    };
 
     /// Receives a tensor shaped like `x` from the previous rank in the ring (`1` in a pair, `size - 1` on rank 0).
     pub fn recvLike(self: *Peer, x: mlx.mlx_array) !mlx.mlx_array {
@@ -1247,7 +1318,9 @@ pub const Peer = struct {
     /// Every worker's READY, in rank order.
     pub fn awaitReady(self: *Peer) !void {
         if (self.failed) return error.DistWorkerLoadFailed;
+        // A second wait would try to read READY again from ranks that have already replied.
         for (1..self.link.size) |k| {
+            errdefer if (self.mode == .pipeline and self.link.size > 2) self.breakPipeline(@intCast(k));
             const m = try recvMsg(&self.link, @intCast(k));
             if (m[0] != MAGIC or m[1] != 0) {
                 self.failed = true;
@@ -1264,10 +1337,10 @@ pub const Peer = struct {
                 return err;
             };
             switch (self.mode) {
-                .pipeline => if (self.remote) |r|
-                    log.info("[dist] worker rank {d} ready: layers {d}..{d} resident, {d} MiB\n", .{ k, r.start, r.end, m[2] })
-                else
-                    log.info("[dist] worker rank {d} ready: layers {d}..{d} resident, {d} MiB\n", .{ k, self.spans[k].start, self.spans[k].end, m[2] }),
+                .pipeline => {
+                    const span = workerSpan(self, k);
+                    log.info("[dist] worker rank {d} ready: layers {d}..{d} resident, {d} MiB\n", .{ k, span.start, span.end, m[2] });
+                },
                 .tensor => log.info("[dist] worker rank {d} ready: its 1/{d} of every expert and head resident, {d} MiB\n", .{ k, self.link.size, m[2] }),
                 .rows => {
                     self.remotes[k].calib_us = @intCast(m[3]);
@@ -1342,7 +1415,7 @@ const ClusterState = struct {
     /// The group is ending on purpose (`shutdown`, or a worker that read its stop in `recvMsg`): a bell that closes
     /// now is no loss.
     stopping: std.atomic.Value(bool) = .init(false),
-    /// The worker whose bell closed (0: none).
+    /// First failed exchange or closed bell (0: none). This identifies a rank, not a bad cable.
     lost_rank: std.atomic.Value(u32) = .init(0),
     /// The worker's compute time for its last step (µs), sent over the bell after each one.
     worker_us: std.atomic.Value(u32) = .init(0),
@@ -1421,8 +1494,8 @@ fn pairFieldsFor(allocator: std.mem.Allocator, model: []const u8, has_joined: bo
 
 fn workerSpan(p: *const Peer, k: usize) LayerSpan {
     if (p.mode != .pipeline) return .{ .start = 0, .end = p.span.total, .total = p.span.total };
-    if (p.remote) |r| return r;
     if (p.spans[k].total > 0) return p.spans[k];
+    if (p.remote) |r| return r;
     return .{ .start = p.span.end, .end = p.span.total, .total = p.span.total };
 }
 
@@ -1492,8 +1565,9 @@ pub fn shutdown() void {
 fn stopWorkers(p: *Peer, group: anytype) void {
     // A worker blocked sending its reply to the plan takes no stop, so that reply is read first. One that refused or
     // left gets none: the rest leave when this server's bells close.
+    if (p.failed) return;
     if (p.planned and !p.ready) {
-        if (p.failed or cluster().lost_rank.load(.acquire) != 0) return;
+        if (cluster().lost_rank.load(.acquire) != 0) return;
         group.awaitReady() catch return;
     }
     // The stopped workers post no more receives: a later message (the model's unload) would wait forever.
@@ -1532,7 +1606,7 @@ pub fn release() void {
     // The next load's worker gathers again (`h3_split.serveWorker`): the next job must measure beside it.
     p.host_calib_us = 0;
     p.link_bytes_per_us = 0;
-    const released = sendEach(p.link.size, LinkRelease{ .link = &p.link });
+    const released = sendEach(p.link.size, LinkRelease{ .peer = p });
     log.info("[dist] {s} unloaded: {d} of {d} workers released their part\n", .{ std.fs.path.basename(p.model), released, p.link.size - 1 });
 }
 
@@ -1554,9 +1628,11 @@ fn sendEach(size: u32, sender: anytype) u32 {
 }
 
 const LinkRelease = struct {
-    link: *const Link,
+    peer: *Peer,
     fn send(self: LinkRelease, rank: u32) !void {
-        return sendMsg(self.link, .{ OP_RELEASE, 0, 0, 0, 0, 0, 0, 0 }, rank);
+        if (self.peer.failed) return error.DistWorkerLeft;
+        errdefer if (self.peer.mode == .pipeline and self.peer.link.size > 2) self.peer.breakPipeline(rank);
+        try sendMsg(&self.peer.link, .{ OP_RELEASE, 0, 0, 0, 0, 0, 0, 0 }, rank);
     }
 };
 
@@ -1575,7 +1651,7 @@ fn samePlannedStages(planned: Shard, wants: bool) !void {
 
 /// What this rank holds of `model_dir`'s model when it is the group's model: on the first
 /// load the split is chosen and the worker told to load its part; reloads reuse it.
-pub const Part = union(enum) { span: LayerSpan, shard: Shard, remote: LayerSpan };
+pub const Part = union(enum) { span: LayerSpan, shard: Shard, remote: dsv41_mod.Pair };
 
 pub fn planFor(model_dir: []const u8, config: *const model_mod.ModelConfig) !?Part {
     return planForSlots(model_dir, config, 1, false);
@@ -1609,12 +1685,18 @@ fn dropHead(config: *const model_mod.ModelConfig) void {
 pub fn planForSlots(model_dir: []const u8, config: *const model_mod.ModelConfig, limit: u32, mtp: bool) !?Part {
     if (!serves(model_dir)) return null;
     const p = try join();
+    if (p.failed) return error.DistWorkerLoadFailed;
     if (p.planned) {
         try p.samePlannedCopy(model_dir);
         if (p.shard) |sh| if (nativeDsv41(config, p.mode)) try samePlannedStages(sh, dsv41DraftShard(cluster().group.?.io, config, model_dir));
     } else try plan(p, config, model_dir, limit, mtp);
     if (p.mode == .tensor and !p.head_steps) dropHead(config);
-    if (p.remote) |r| return .{ .remote = r };
+    if (p.remote) |r| return .{ .remote = .{
+        .lo = r.start,
+        .hi = r.end,
+        .worker = false,
+        .second = if (p.link.size == 3) .{ p.spans[2].start, p.spans[2].end } else null,
+    } };
     return if (p.shard) |sh| .{ .shard = sh } else .{ .span = p.span };
 }
 
@@ -1732,7 +1814,12 @@ pub fn shareForRanks(g: Group, config: *const model_mod.ModelConfig, whole: ?u64
     }
     const bytes = whole orelse return null;
     if (nativeDsv41(config, g.mode)) {
-        if (g.mode != .pipeline or g.size != 2) return whole;
+        if (g.mode != .pipeline) return whole;
+        if (g.size == 3) {
+            const runs = dsv41_mod.twoWorkerRanges(config, avail[0..3].*) orelse return whole;
+            return @intCast(@as(u128, bytes) * (n - (runs[0][1] - runs[0][0]) - (runs[1][1] - runs[1][0])) / n);
+        }
+        if (g.size != 2) return whole;
         const r = dsv41_mod.pairRange(config, avail[0], avail[1]) orelse return whole;
         return bytes * (n - (r[1] - r[0])) / n;
     }
@@ -1802,6 +1889,7 @@ fn rowsPair(model_dir: []const u8, hidden: i32, blocks: i32) anyerror!h3_split.P
 /// Rows mode: every worker told to load the group's video model whole, and ready.
 fn planRows(model_dir: []const u8, hidden: i32, blocks: i32) !*Peer {
     const p = try join();
+    if (p.link.second_pair != null) return error.DistStarNeedsPipeline;
     if (!p.planned) {
         p.mode = .rows;
         const pl: Plan = .{ .mode = .rows, .span = .{ .start = 0, .end = @intCast(blocks), .total = @intCast(blocks) }, .hidden = hidden, .experts = 0 };
@@ -1862,14 +1950,14 @@ fn checkJoined(g: Group) !void {
     } else {
         var mb: [64]u8 = undefined;
         const missing = missingRanks(seen, g.size, &mb);
-        log.err("[dist] {s} is served by {d} Macs and rank {s} has not joined {d} s after startup: start `mlx-serve worker --rank k --size {d}` there\n", .{ std.fs.path.basename(g.model), g.size, if (missing.len > 0) missing else "(none; the group is still forming)", g.join_timeout_s, g.size });
+        log.err("[dist] {s} is served by {d} Macs and rank {s} has not joined {d} s after startup: start `mlx-serve worker` there (mesh: --rank k --size {d}, separate links: default rank and size)\n", .{ std.fs.path.basename(g.model), g.size, if (missing.len > 0) missing else "(none; the group is still forming)", g.join_timeout_s, g.size });
     }
     return error.DistWorkerNotJoined;
 }
 
 /// Whether `size` Macs can serve `config` in `mode`: `size` in `2..max_ranks`,
 /// tensor past a pair for DeepSeek-V4.1 and Qwen4 (dividing heads/groups/experts evenly), and pipeline
-/// for `2..max_ranks` (DeepSeek-V4.1 pipeline stays pair-only) with enough layers for every rank.
+/// for `2..max_ranks` (DeepSeek-V4.1 pipeline supports two or three Macs) with enough layers for every rank.
 fn groupFits(mode: Mode, config: *const model_mod.ModelConfig, size: u32) !void {
     if (size < 2 or size > max_ranks) {
         log.err("[dist] --dist-size takes 2..{d} Macs, got {d}\n", .{ max_ranks, size });
@@ -1889,8 +1977,8 @@ fn groupFits(mode: Mode, config: *const model_mod.ModelConfig, size: u32) !void 
             }
         },
         .pipeline => {
-            if (size > 2 and config.isDsv41()) {
-                log.err("[dist] {d} Macs with --dist pipeline: DeepSeek-V4.1 pairs two (use --dist tensor for {d})\n", .{ size, size });
+            if (size > 3 and config.isDsv41()) {
+                log.err("[dist] {d} Macs with --dist pipeline: DeepSeek-V4.1 supports two or three Macs in a pipeline (use --dist tensor for {d})\n", .{ size, size });
                 return error.DistNeedsPair;
             }
             if (!config.isDsv41() and !supportsPipeline(config)) {
@@ -1963,7 +2051,7 @@ fn plan(self: *Peer, config: *const model_mod.ModelConfig, model_dir: []const u8
                     log.info("[dist] pipeline: rank {d} layers {d}..{d} of {s} ({d} MiB free of {d})\n", .{ r, spans[r].start, spans[r].end, std.fs.path.basename(self.model), self.remotes[r].hello.avail_mib, self.remotes[r].hello.total_mib });
                 }
             }
-            self.plan_id = try pl.sendPipeline(&self.link, model_dir, spans);
+            self.plan_id = try pl.sendPipeline(self, model_dir);
             self.planned = true;
             return;
         },
@@ -1978,8 +2066,8 @@ fn dsv41TensorPlan(config: *const model_mod.ModelConfig, stages: bool) !Plan {
     return .{ .mode = .tensor, .span = .{ .start = 0, .end = n, .total = n }, .hidden = @intCast(config.hidden_size), .experts = @intCast(config.num_experts), .stages = stages, .sum = @intFromEnum(try dsv41_mod.tpSumWanted()), .head8 = dsv41_mod.head8Wanted(), .moe_rows = @intCast(dsv41_mod.tpMoeRowsWanted()) };
 }
 
-/// DeepSeek-V4.1: the worker takes a run of layers its share of the memory holds, cut where
-/// no layer reads another Mac's state (`deepseek_v41.pairRange`); the stream and mix cross twice.
+/// Each pipeline worker takes a contiguous range proportional to its free memory.
+/// A cut may not separate layers that share state. Engram layers stay on the host.
 fn planDsv41(self: *Peer, config: *const model_mod.ModelConfig, model_dir: []const u8) !void {
     const n = config.num_hidden_layers;
     switch (self.mode) {
@@ -2012,6 +2100,19 @@ fn planDsv41(self: *Peer, config: *const model_mod.ModelConfig, model_dir: []con
         },
     }
     const mine: u64 = status.getAvailableMemBytes() >> 20;
+    if (self.link.size == 3) {
+        const avail = [3]u64{ mine, @intCast(@max(self.remotes[1].hello.avail_mib, 0)), @intCast(@max(self.remotes[2].hello.avail_mib, 0)) };
+        const runs = dsv41_mod.twoWorkerRanges(config, avail) orelse return error.DistSplitOffInterval;
+        for (runs, 1..) |r, k| self.spans[k] = .{ .start = @intCast(r[0]), .end = @intCast(r[1]), .total = n };
+        self.remote = self.spans[1];
+        self.span = .{ .start = 0, .end = n - self.spans[1].len() - self.spans[2].len(), .total = n };
+        const plan_msg: Plan = .{ .mode = .pipeline, .span = self.remote.?, .hidden = @intCast(config.hidden_size), .experts = @intCast(config.num_experts) };
+        self.plan_id = try plan_msg.sendPipeline(self, model_dir);
+        self.planned = true;
+        dsv41_mod.clusterHooks().pair_exchange = dsv41Exchange(1);
+        dsv41_mod.clusterHooks().second_exchange = dsv41Exchange(2);
+        return;
+    }
     const r = dsv41_mod.pairRange(config, mine, @intCast(self.worker().hello.avail_mib)) orelse return error.DistSplitOffInterval;
     self.remote = .{ .start = @intCast(r[0]), .end = @intCast(r[1]), .total = n };
     self.span = .{ .start = 0, .end = @intCast(n - (r[1] - r[0])), .total = n };
@@ -2019,7 +2120,7 @@ fn planDsv41(self: *Peer, config: *const model_mod.ModelConfig, model_dir: []con
     const pl: Plan = .{ .mode = .pipeline, .span = self.remote.?, .hidden = @intCast(config.hidden_size), .experts = @intCast(config.num_experts) };
     self.plan_id = try pl.send(&self.link, model_dir);
     self.planned = true;
-    dsv41_mod.clusterHooks().pair_exchange = &dsv41Exchange;
+    dsv41_mod.clusterHooks().pair_exchange = dsv41Exchange(1);
 }
 
 /// DeepSeek-V4.1 tensor, every rank: `x` summed over the group, lazily on this thread's CPU stream.
@@ -2334,17 +2435,37 @@ test "tensor batched step body: every state's gen, position and ids come back in
 }
 
 /// Host, DeepSeek-V4.1: one step's stream and mix through the worker's layers and back.
-fn dsv41Exchange(x: mlx.mlx_array, pre: mlx.mlx_array, p0: usize, snap: bool, verify: bool) anyerror![2]mlx.mlx_array {
+fn dsv41Exchange(comptime rank: u32) dsv41_mod.PairExchange {
+    return &struct {
+        fn step(x: mlx.mlx_array, pre: mlx.mlx_array, pos: usize, snap: bool, verify: bool) anyerror![2]mlx.mlx_array {
+            return dsv41ExchangeRank(rank, x, pre, pos, snap, verify);
+        }
+    }.step;
+}
+
+fn dsv41ExchangeRank(worker_rank: u32, x: mlx.mlx_array, pre: mlx.mlx_array, p0: usize, snap: bool, verify: bool) anyerror![2]mlx.mlx_array {
     const self = peer() orelse return error.DistWorkerNotJoined;
+    if (worker_gone.load(.acquire)) return error.DistWorkerLeft;
     if (!self.ready) try self.awaitReady();
     const xs = mlx.getShape(x);
     const t0 = io_util.nowUsMonotonic(cluster().group.?.io);
-    defer noteRoundTrip(io_util.nowUsMonotonic(cluster().group.?.io) - t0);
-    try self.sendOrdered(1, .{ OP_DSV41, xs[0], @intCast(p0 & 0x7fffffff), @intCast(p0 >> 31), @as(i32, @intFromBool(snap)) | @as(i32, @intFromBool(verify)) << 1, xs[1], @backingInt(mlx.mlx_array_dtype(x)), @backingInt(mlx.mlx_array_dtype(pre)) }, &.{ x, pre });
+    // With two workers the latest time on the control sockets may belong to the other rank.
+    defer if (self.link.size == 2) noteRoundTrip(io_util.nowUsMonotonic(cluster().group.?.io) - t0);
+    const flags = @as(i32, @intFromBool(snap)) | @as(i32, @intFromBool(verify)) << 1;
+    const hdr: Msg = .{ OP_DSV41, xs[0], @intCast(p0 & 0x7fffffff), @intCast(p0 >> 31), flags, xs[1], @backingInt(mlx.mlx_array_dtype(x)), @backingInt(mlx.mlx_array_dtype(pre)) };
+    self.sendOrdered(worker_rank, hdr, &.{ x, pre }) catch |err| {
+        self.breakPipeline(worker_rank);
+        return err;
+    };
     self.exchanges += 1;
-    const xo = try queuedRecv(&self.link, xs, mlx.mlx_array_dtype(x), 1);
+    return receiveDsvPair(self, worker_rank, xs, mlx.mlx_array_dtype(x), mlx.mlx_array_dtype(pre), queuedRecv);
+}
+
+fn receiveDsvPair(self: *Peer, rank: u32, shape: []const c_int, x_type: mlx.mlx_dtype, pre_type: mlx.mlx_dtype, comptime recv: anytype) ![2]mlx.mlx_array {
+    errdefer self.breakPipeline(rank);
+    const xo = try recv(&self.link, shape, x_type, rank);
     errdefer _ = mlx.mlx_array_free(xo);
-    return .{ xo, try queuedRecv(&self.link, mlx.getShape(pre), mlx.mlx_array_dtype(pre), 1) };
+    return .{ xo, try recv(&self.link, shape[0..2], pre_type, rank) };
 }
 
 /// Every 64 round trips: what one took, and how much of it the worker computed (the rest is the
@@ -2368,7 +2489,7 @@ fn dsv41WorkerOpts(config: *const model_mod.ModelConfig, pl: Plan, dir: []const 
 
 /// Worker, DeepSeek-V4.1: its run of layers (`pl.span`) and one step per OP_DSV41, or the whole model on its half of
 /// every expert and attention head and one step per OP_DSV41_TP, until rank 0 stops it.
-fn serveDsv41(io: std.Io, allocator: std.mem.Allocator, link: *const Link, dir: []const u8, config: *model_mod.ModelConfig, pl: Plan) !bool {
+fn serveDsv41(io: std.Io, allocator: std.mem.Allocator, link: *const Link, dir: []const u8, config: *model_mod.ModelConfig, pl: Plan, expert_budget: ?u64) !bool {
     switch (pl.mode) {
         .tensor => config.applyShard(.{ .rank = link.rank, .size = link.size, .stages = pl.stages }) catch |err| {
             log.err("[dist] worker load failed: {s}\n", .{@errorName(err)});
@@ -2377,6 +2498,22 @@ fn serveDsv41(io: std.Io, allocator: std.mem.Allocator, link: *const Link, dir: 
         },
         else => config.dist_dsv41 = .{ .lo = pl.span.start, .hi = pl.span.end, .worker = true },
     }
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    var bank: ?@import("../../../sdk/weights/streamed.zig").Streamed = null;
+    defer if (bank) |*b| b.close();
+    if (expert_budget) |budget| {
+        bank = @import("../../../sdk/weights/streamed.zig").Streamed.forWorker(allocator, dir, s, pl.span.start, pl.span.end, budget) catch |err| {
+            log.err("[dist] worker SSD expert cache for layers {d}..{d}: {s}\n", .{ pl.span.start, pl.span.end, @errorName(err) });
+            sendMsg(link, .{ MAGIC, LOAD_FAILED, 0, 0, 0, 0, 0, 0 }, 0) catch {};
+            return err;
+        };
+        if (bank) |*b| {
+            const mem = b.workerBytes();
+            log.info("[dist] worker SSD experts for layers {d}..{d}: {d} rows/layer, {d} MiB cache for {d} MiB of experts\n", .{ pl.span.start, pl.span.end, mem.rows, mem.cache >> 20, mem.experts >> 20 });
+            config.dist_streamed_experts = true;
+        } else log.info("[dist] worker layers {d}..{d}: experts fit the {d} GiB budget and stay resident\n", .{ pl.span.start, pl.span.end, budget >> 30 });
+    }
     var w = model_mod.loadModelWeights(io, allocator, dir, config, false) catch |err| {
         log.err("[dist] worker load failed: {s}\n", .{@errorName(err)});
         sendMsg(link, .{ MAGIC, LOAD_FAILED, 0, 0, 0, 0, 0, 0 }, 0) catch {};
@@ -2384,7 +2521,9 @@ fn serveDsv41(io: std.Io, allocator: std.mem.Allocator, link: *const Link, dir: 
     };
     defer w.deinit();
     const binding = config.plugin orelse return error.NotPluginServed;
-    const m = dsv41_mod.init(allocator, @import("../../../plugins/deepseek_v41/config.zig").of(&binding.parsed), &w, mlx.gpuStream(), dsv41WorkerOpts(config, pl, dir)) catch |err| {
+    var opts = dsv41WorkerOpts(config, pl, dir);
+    if (bank) |*b| opts.worker_bank = b.routedSource();
+    const m = dsv41_mod.init(allocator, @import("../../../plugins/deepseek_v41/config.zig").of(&binding.parsed), &w, s, opts) catch |err| {
         log.err("[dist] worker load failed: {s}\n", .{@errorName(err)});
         sendMsg(link, .{ MAGIC, LOAD_FAILED, 0, 0, 0, 0, 0, 0 }, 0) catch {};
         return err;
@@ -2572,6 +2711,10 @@ fn recvBytes(link: *const Link, out: []u8, src: u32) !void {
 pub fn connect(io: std.Io, allocator: std.mem.Allocator, cfg: Config, mode: Mode, model: []const u8, split: ?u32, join_timeout_s: ?u32) !void {
     if (comptime builtin.os.tag != .macos) return error.RdmaUnavailable; // a cluster exists only on macOS
     try checkHost(cfg);
+    if (try star.parse(cfg.rank, cfg.size, cfg.coordinator, cfg.device) != null and mode != .pipeline) {
+        log.err("[dist] two independent worker cables serve layer-split models with --dist pipeline\n", .{});
+        return error.DistStarNeedsPipeline;
+    }
     preferFastSynch();
     cluster().group = .{ .io = io, .allocator = allocator, .mode = mode, .model = try allocator.dupe(u8, model), .split = split, .size = cfg.size, .join_timeout_s = join_timeout_s orelse defaultJoinTimeout(cfg.size), .started_us = io_util.nowUsMonotonic(io) };
     h3_split.hooks().* = .{ .serves = &serves, .plan_rows = &rowsPair, .note_job = &noteJob };
@@ -2592,6 +2735,7 @@ fn checkHost(cfg: Config) !void {
         return error.InvalidArgs;
     }
     var buf: [1024]u8 = undefined;
+    if (try star.parse(cfg.rank, cfg.size, cfg.coordinator, cfg.device) != null) return;
     _ = deviceMatrixJson(cfg, &buf) catch |err| {
         log.err("[dist] --dist-device needs the port facing each of the {d} ranks in rank order, this Mac's own `-`, or ports joined by `+` for several cables to one Mac, the same number for every peer and each port named once: got \"{s}\"\n", .{ cfg.size, cfg.device });
         return err;
@@ -2662,18 +2806,28 @@ fn exitWaitsForRecv(size: u32, mode: Mode) bool {
     return size == 2 and mode != .tensor;
 }
 
+/// Return the earlier failure, if any. Closing every bell locally can wake rank 1's poll entry first.
+fn recordLostRank(rank: u32) ?u32 {
+    return cluster().lost_rank.cmpxchgStrong(0, rank, .acq_rel, .acquire);
+}
+
 /// Wait for a worker's bell to close. A partial timing report on another bell can still be pending.
 fn watchWorker(link: *const Link) void {
-    const lost = watchBells(link, &cluster().worker_us.raw);
-    if (lost == 0 or cluster().stopping.load(.acquire)) return;
-    cluster().lost_rank.store(lost, .release);
+    const closed = watchBells(link, &cluster().worker_us.raw);
+    if (closed == 0 or cluster().stopping.load(.acquire)) return;
+    const prior = recordLostRank(closed);
+    const lost = prior orelse closed;
     worker_gone.store(true, .release);
     cluster().joined.store(false, .release);
-    log.warn("[dist] worker rank {d} left; this server restarts to form the group again\n", .{lost});
+    if (prior != null) {
+        log.err("[dist] incomplete pipeline exchange with worker rank {d}, closing the group\n", .{lost});
+    } else {
+        log.warn("[dist] worker rank {d} left; this server restarts to form the group again\n", .{lost});
+    }
     // A receive from the worker, in progress or started later, never returns, and the inference thread with it: its
     // requests end by name and the process exits for the app (or a supervisor) to pair again.
-    if (exitWaitsForRecv(link.size, if (cluster().group) |g| g.mode else .pipeline)) while (cluster().recvs.load(.acquire) == 0) crt.sleepMs(100);
-    log.err("[dist] a step waits on worker rank {d}, which left; its requests end and this server exits\n", .{lost});
+    if (prior == null and exitWaitsForRecv(link.size, if (cluster().group) |g| g.mode else .pipeline)) while (cluster().recvs.load(.acquire) == 0) crt.sleepMs(100);
+    log.err("[dist] requests on worker rank {d} end and this server exits\n", .{lost});
     if (@import("../../../host/http/server.zig").launch().global_scheduler) |sch| @import("server_root").mlx_scheduler.failInFlight(sch, "DistWorkerLeft");
     crt.sleepMs(2000);
     std.process.exit(1);
@@ -2776,11 +2930,17 @@ pub fn cmdWorker(io: std.Io, allocator: std.mem.Allocator, args: []const []const
     defer roots.deinit(allocator);
     var rest: std.ArrayList([]const u8) = .empty;
     defer rest.deinit(allocator);
+    var expert_budget: ?u64 = null;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         if (std.mem.eql(u8, args[i], "--model-dir") and i + 1 < args.len) {
             try roots.append(allocator, args[i + 1]);
             i += 1;
+        } else if (std.mem.eql(u8, args[i], "--worker-expert-ram-gib") and i + 1 < args.len) {
+            i += 1;
+            const gib = std.fmt.parseInt(u32, args[i], 10) catch return error.InvalidArgs;
+            if (gib == 0) return error.InvalidArgs;
+            expert_budget = @as(u64, gib) << 30;
         } else try rest.append(allocator, args[i]);
     }
     var home_root: ?[]u8 = null;
@@ -2819,12 +2979,13 @@ pub fn cmdWorker(io: std.Io, allocator: std.mem.Allocator, args: []const []const
         allocator: std.mem.Allocator,
         link: *const Link,
         roots: []const []const u8,
+        expert_budget: ?u64,
         fn serveNext(p: @This()) !bool {
             const pmsg = try recvMsg(p.link, 0);
-            return pmsg[0] != OP_STOP and try servePlan(p.io, p.allocator, p.link, p.roots, pmsg);
+            return pmsg[0] != OP_STOP and try servePlan(p.io, p.allocator, p.link, p.roots, pmsg, p.expert_budget);
         }
     };
-    try servePlans(Plans{ .io = io, .allocator = allocator, .link = &link, .roots = roots.items });
+    try servePlans(Plans{ .io = io, .allocator = allocator, .link = &link, .roots = roots.items, .expert_budget = expert_budget });
 }
 
 /// Serves plan after plan until rank 0 stops this worker. A released part's memory leaves MLX's pool and counts as
@@ -2857,7 +3018,7 @@ fn watchHost(b: Bell) void {
 
 /// One plan: finds and loads this Mac's part, then serves until rank 0 stops it (false) or
 /// releases it (true: the host unloaded the model and may plan again).
-fn servePlan(io: std.Io, allocator: std.mem.Allocator, link: *const Link, roots: []const []const u8, pmsg: Msg) !bool {
+fn servePlan(io: std.Io, allocator: std.mem.Allocator, link: *const Link, roots: []const []const u8, pmsg: Msg, expert_budget: ?u64) !bool {
     var pl = try Plan.parse(pmsg);
     var name_buf: [256]u8 = undefined;
     const name_len: usize = @intCast(pmsg[5]);
@@ -2887,6 +3048,10 @@ fn servePlan(io: std.Io, allocator: std.mem.Allocator, link: *const Link, roots:
         return error.DistModelNotFound;
     };
     defer allocator.free(dir);
+    if (expert_budget != null and pl.mode != .pipeline) {
+        fail.send(link, LOAD_FAILED);
+        return error.StreamedWorkerNeedsPipeline;
+    }
     if (pl.mode == .rows) {
         const wl = wireOf(link);
         const released = h3_split.serveWorker(allocator, io, &wl, makeDistOps(link), dir, pl.hidden, @intCast(pl.span.total)) catch |err| {
@@ -2911,10 +3076,14 @@ fn servePlan(io: std.Io, allocator: std.mem.Allocator, link: *const Link, roots:
         fail.send(link, MISMATCH);
         return error.DistArchUnsupported;
     }
-    if (nativeDsv41(&config, pl.mode)) return serveDsv41(io, allocator, link, dir, &config, pl) catch |err| {
+    if (nativeDsv41(&config, pl.mode)) return serveDsv41(io, allocator, link, dir, &config, pl, expert_budget) catch |err| {
         log.err("[dist] worker: {s}\n", .{@errorName(err)});
         return err;
     };
+    if (expert_budget != null) {
+        fail.send(link, LOAD_FAILED);
+        return error.StreamedWorkerNeedsDeepSeekV41;
+    }
     if (pl.mode == .pipeline and pluginHasDist(&config)) return servePluginPipeline(io, allocator, link, dir, &config, pl) catch |err| {
         log.err("[dist] worker: {s}\n", .{@errorName(err)});
         return err;
@@ -2965,9 +3134,11 @@ fn servePlan(io: std.Io, allocator: std.mem.Allocator, link: *const Link, roots:
                 defer if (out.ctx != raw.ctx) {
                     _ = mlx.mlx_array_free(out);
                 };
-                const sent = try link.send(out, link.nextRank());
-                defer _ = mlx.mlx_array_free(sent);
-                try evalOne(sent);
+                if (m[7] == 0 or link.nextRank() != 0) {
+                    const sent = try link.send(out, link.nextRank());
+                    defer _ = mlx.mlx_array_free(sent);
+                    try evalOne(sent);
+                } else try evalOne(raw);
                 forwards += 1;
                 if (m[1] * m[2] > 1 or forwards % 256 == 0) log.info("[dist] worker rank {d}: forward {d}: {d}x{d} rows, now at {d} tokens\n", .{ link.rank, forwards, m[1], m[2], xfm.off });
             },
@@ -3996,6 +4167,11 @@ pub fn parseProbeArgs(args: []const []const u8) !ProbePlan {
     }
     if (chain and (ring or soak > 0 or soak_secs > 0)) return error.InvalidArgs;
     const cfg = try parseArgs(rest[0..n_rest]);
+    // With --soak alone each pair worker expects a different width and stop protocol.
+    if (!ring and try star.parse(cfg.rank, cfg.size, cfg.coordinator, cfg.device) != null) {
+        log.err("[dist-probe] use --ring on the host and both independent workers\n", .{});
+        return error.InvalidArgs;
+    }
     const mode: ProbeMode = if (chain)
         .chain
     else if (ring)
@@ -4037,6 +4213,7 @@ fn ringProbe(io: std.Io, link: *const Link, steps: []const RingStep, s: mlx.mlx_
             const sw = io_util.Stopwatch.init(io);
             if (link.rank == 0) {
                 try sendNow(link, x.?, next);
+                try link.relayProbe(&shape);
                 const back = try link.recv(&shape, .bfloat16, prev);
                 defer _ = mlx.mlx_array_free(back);
                 try evalOne(back);
@@ -4055,8 +4232,9 @@ fn ringProbe(io: std.Io, link: *const Link, steps: []const RingStep, s: mlx.mlx_
         if (link.rank == 0) {
             const bytes: f64 = @floatFromInt(st.bytes());
             const lap_mean_us = @as(f64, @floatFromInt(total)) / @as(f64, @floatFromInt(st.iters)) / 1000.0;
-            const hop_mean_us = lap_mean_us / @as(f64, @floatFromInt(link.size));
-            const hop_best_us = @as(f64, @floatFromInt(best)) / 1000.0 / @as(f64, @floatFromInt(link.size));
+            const hops: f64 = @floatFromInt(if (link.second_pair != null) @as(u32, 4) else link.size);
+            const hop_mean_us = lap_mean_us / hops;
+            const hop_best_us = @as(f64, @floatFromInt(best)) / 1000.0 / hops;
             log.info("[dist-probe] ring {d} ranks [1,{d},{d}] bf16 ({d:>9} B): lap {d:>9.1} us, hop mean {d:>8.1} us, hop best {d:>8.1} us, {d:>6.2} GB/s/hop\n", .{
                 link.size, st.rows, st.hidden, st.bytes(), lap_mean_us, hop_mean_us, hop_best_us, bytes / (hop_mean_us * 1000.0),
             });
@@ -4092,9 +4270,18 @@ fn soakRing(io: std.Io, link: *const Link, max_iters: u64, max_secs: u64, s: mlx
             const hdr: Msg = .{ OP_FORWARD, rows, @intCast(laps & 0x7fffffff), 0, 0, 0, 0, 0 };
             for (1..link.size) |k| try sendMsg(link, hdr, @intCast(k));
             try sendNow(link, x, next);
+            try link.relayProbe(&shape);
             const back = try link.recv(&shape, .bfloat16, prev);
             defer _ = mlx.mlx_array_free(back);
             try evalOne(back);
+            if (link.second_pair != null) {
+                var eq = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(eq);
+                try mlx.check(mlx.mlx_array_equal(&eq, x, back, false, s));
+                var same = false;
+                try mlx.check(mlx.mlx_array_item_bool(&same, eq));
+                if (!same) return error.DistProbeDataMismatch;
+            }
             laps += 1;
             report_laps += 1;
             report_bytes += @as(u64, @intCast(rows)) * @as(u64, @intCast(ring_hidden)) * 2;
@@ -4906,6 +5093,61 @@ test "dist: after a failed join a load fails at once instead of ringing the work
     try std.testing.expectError(error.DistJoinFailed, join());
 }
 
+test "dist N-rank: direct workers cannot accept a stop after a partial plan" {
+    defer cluster().lost_rank.store(0, .release);
+    const Workers = struct {
+        stops: usize = 0,
+        fn load(_: Plan, _: *const Link, rank: u32, _: []const u8, _: u64) !void {
+            if (rank == 2) return error.SecondPlanLost;
+        }
+        fn awaitReady(_: *@This()) !void {
+            return error.UnexpectedWait;
+        }
+        fn send(w: *@This(), _: u32) !void {
+            w.stops += 1;
+        }
+    };
+    var p: Peer = .{ .link = .{ .group = undefined, .rank = 0, .size = 3 }, .mode = .pipeline, .model = "V41", .split = null };
+    const msg: Plan = .{ .mode = .pipeline, .span = p.span, .hidden = 32, .experts = 8 };
+    try std.testing.expectError(error.SecondPlanLost, msg.sendRuns(&p, "V41", 1, Workers.load));
+    var w: Workers = .{};
+    stopWorkers(&p, &w);
+    try std.testing.expectEqual(@as(usize, 0), w.stops);
+    try std.testing.expectEqual(@as(?u32, 2), recordLostRank(1));
+    try std.testing.expect(p.failed and !p.ready);
+    try std.testing.expectError(error.DistWorkerLoadFailed, p.awaitReady());
+}
+
+test "dist N-rank: direct workers need an explicit ring for soak probes" {
+    const host = [_][]const u8{ "--rank", "0", "--size", "3", "--coordinator", "10.0.0.1:5,10.0.1.1:5", "--device", "-,rdma_en1,rdma_en2" };
+    try std.testing.expectError(error.InvalidArgs, parseProbeArgs(&(host ++ .{ "--soak", "3" })));
+    try std.testing.expectEqual(ProbeMode.ring_soak, (try parseProbeArgs(&(host ++ .{ "--ring", "--soak", "3" }))).mode);
+    try std.testing.expectEqual(ProbeMode.ring, (try parseProbeArgs(&(host ++ .{"--ring"}))).mode);
+}
+
+test "dist N-rank: a partial DeepSeek reply prevents reuse of either pipeline worker" {
+    defer cluster().lost_rank.store(0, .release);
+    const Transport = struct {
+        fn recv(_: *const Link, shape: []const c_int, _: mlx.mlx_dtype, rank: u32) !mlx.mlx_array {
+            try std.testing.expectEqual(@as(u32, 2), rank);
+            if (shape.len == 2) return error.SecondTensorLost;
+            return mlx.mlx_array_new();
+        }
+    };
+    var p: Peer = .{
+        .link = .{ .group = undefined, .rank = 0, .size = 3 },
+        .mode = .pipeline,
+        .model = "V41",
+        .split = null,
+        .planned = true,
+        .ready = true,
+    };
+    try std.testing.expectError(error.SecondTensorLost, receiveDsvPair(&p, 2, &.{ 8, 4, 32 }, .bfloat16, .float32, Transport.recv));
+    try std.testing.expectEqual(@as(?u32, 2), recordLostRank(1));
+    try std.testing.expect(p.failed and !p.ready);
+    try std.testing.expectError(error.DistWorkerLoadFailed, p.awaitReady());
+}
+
 test "dist N-rank: in the host watcher a partial step time cannot hide another worker leaving" {
     if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
     var link: Link = .{ .group = undefined, .rank = 0, .size = 3 };
@@ -5187,6 +5429,7 @@ test "dist N-rank: past a pair DeepSeek-V4.1's and Qwen4's tensor splits form a 
     try groupFits(.tensor, &c, 2);
     try groupFits(.tensor, &c, 4);
     try groupFits(.pipeline, &c, 2);
+    try groupFits(.pipeline, &c, 3);
     try std.testing.expectError(error.DistShardUneven, groupFits(.tensor, &c, 3));
     try std.testing.expectError(error.DistNeedsPair, groupFits(.pipeline, &c, 4));
     try groupFits(.rows, &c, 4);

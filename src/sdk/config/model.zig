@@ -318,6 +318,8 @@ pub const ModelConfig = struct {
     dist_span: ?distributed.LayerSpan = null,
     /// DeepSeek-V4.1 on a two-Mac pair: the worker's layers, kept under their own numbers.
     dist_dsv41: ?@import("../../plugins/deepseek_v41/deepseek_v41.zig").Pair = null,
+    /// The local pipeline worker has opened an SSD bank for its routed experts.
+    dist_streamed_experts: bool = false,
     /// Tensor-parallel rank: its slice of each MoE expert (`applyShard`).
     dist_shard: ?distributed.Shard = null,
     /// Negotiated rank-zero plugin limit. Zero keeps the worker's single shared cache.
@@ -4925,7 +4927,7 @@ fn applyPlannedPart(io: std.Io, allocator: std.mem.Allocator, model_dir: []const
         .shard => |sh| if (plugin_config.hasDist(config)) {
             config.dist_shard = sh;
         } else try config.applyShard(sh),
-        .remote => |r| config.pairDsv41(.{ .lo = r.start, .hi = r.end, .worker = false }),
+        .remote => |r| config.pairDsv41(r),
     }
 }
 
@@ -4975,7 +4977,8 @@ pub fn loadModelWeights(io: std.Io, allocator: std.mem.Allocator, model_dir: []c
     // Scope MTP skipping to non-ModelOpt Qwen4: other families load configured stages unconditionally, and ModelOpt
     // packs can reload MTP expert banks independently of the safetensors key filter.
     const skip_mtp = config.isQwen4() and config.mtp_override == false and !config.modelopt;
-    var weights = try loadWeightsOpt(io, allocator, model_dir, .{ .vision = load_vision, .audio_tower = config.qwen_audio != null or config.pluginHears(), .keep_f16 = keep_f16, .skip = if (config.isQwen4() and config.embedded_ple_payload_bytes != null) qwen4_exp.embeddedTensorName else null, .skip_mtp = skip_mtp, .keep_key = plugin_keep, .defer_qwen4_norms = config.isQwen4(), .dsv41 = config.isDsv41(), .nocache = pluginTensorNocache(config), .modelopt = config.modelopt, .shard_experts = shard_experts });
+    const skip: ?*const fn ([]const u8) bool = if (config.dist_streamed_experts) @import("../weights/streamed.zig").expertTensor else if (config.isQwen4() and config.embedded_ple_payload_bytes != null) qwen4_exp.embeddedTensorName else null;
+    var weights = try loadWeightsOpt(io, allocator, model_dir, .{ .vision = load_vision, .audio_tower = config.qwen_audio != null or config.pluginHears(), .keep_f16 = keep_f16, .skip = skip, .skip_mtp = skip_mtp, .keep_key = plugin_keep, .defer_qwen4_norms = config.isQwen4(), .dsv41 = config.isDsv41(), .nocache = pluginTensorNocache(config), .modelopt = config.modelopt, .shard_experts = shard_experts });
     errdefer weights.deinit();
     // Still lazy here, so the other ranks' tensors are dropped before any byte is read.
     // A `ModelTable.dist` plugin keeps global checkpoint layer names filtered by `keep_key`, without renumbering,

@@ -1191,6 +1191,7 @@ fn loadTensors(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir
         .bank_fit_key = if (fit_key) |k| abi.Str.of(k) else .{},
         .gpu_ceiling_bytes = ceiling,
         .wired_margin_bytes = @import("../../../host/http/server.zig").serverState().wired_limit_margin_bytes,
+        .pair_remote_second = if (config.dist_dsv41) |p| if (p.second) |r| .{ .first = @intCast(r[0]), .count = @intCast(r[1] - r[0]) } else .{} else .{},
         .pair_remote = if (config.dist_dsv41) |p| .{ .first = @intCast(p.lo), .count = @intCast(p.hi - p.lo) } else .{},
         .tp_rank = if (config.dist_shard) |sh| sh.rank else 0,
         .tp_size = if (config.dist_shard) |sh| sh.size else 0,

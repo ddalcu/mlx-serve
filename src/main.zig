@@ -143,6 +143,8 @@ fn printUsage(io: std.Io) void {
         \\                      Ports joined by + are cables to one Mac: port k
         \\                      on each Mac is one end of cable k, and every Mac
         \\                      names the same number (not checked across Macs)
+        \\                      [--worker-expert-ram-gib N] Cache at most N GiB of
+        \\                      routed experts on a DeepSeek-V4.1 pipeline worker.
         \\                      [--model-dir <dir>]... (default ~/.mlx-serve/models)
         \\  dist-probe          Measure the RDMA link: --rank R [--size N]
         \\                      --coordinator <ip:port> --device <rdma_enX>
@@ -630,13 +632,13 @@ fn printUsage(io: std.Io) void {
         \\                        proxied to that host. Off by default.
         \\  --lan-name <name>   Bonjour instance name for --lan-share
         \\                        (default: this Mac's hostname).
-        \\  --dist <pipeline|tensor>  Serve --dist-model across this Mac and a
-        \\                        worker over Thunderbolt RDMA: pipeline splits the
+        \\  --dist <pipeline|tensor>  Serve --dist-model across a group of Macs
+        \\                        over Thunderbolt RDMA: pipeline splits the
         \\                        layers, tensor splits every MoE expert (Qwen3.8-
         \\                        Flash-Next, DeepSeek-V4.1). An H3
         \\                        pack splits each video step's rows instead. The
-        \\                        worker runs `mlx-serve worker`.
-        \\  --dist-model <dir>  The model the two Macs serve (default: --model)
+        \\                        workers run `mlx-serve worker`.
+        \\  --dist-model <dir>  The model the group serves (default: --model)
         \\  --dist-coordinator <ip:port>  This Mac's address the worker dials
         \\  --dist-device <rdma_enX>  The RDMA port facing the worker (`ibv_devinfo`);
         \\                        `rdma_en3+rdma_en4` uses two cables to it: port k
@@ -644,10 +646,14 @@ fn printUsage(io: std.Io) void {
         \\                        names the same number (not checked across Macs)
         \\  --dist-split <n>    Pipeline: layers kept here (default: by free memory)
         \\  --dist-size <n>     Macs in the group, this one included (default 2).
-        \\                        Past 2: --dist pipeline or DeepSeek-V4.1 --dist tensor;
-        \\                        --dist-device lists the port facing each rank
+        \\                        In a full mesh, use --dist pipeline or a supported
+        \\                        tensor split. --dist-device lists the port facing each rank
         \\                        in rank order, this Mac's own `-` (rank 0), and
-        \\                        each worker runs `worker --rank k --size n`
+        \\                        each worker runs `worker --rank k --size n`.
+        \\                        For two separate pipeline workers, give the host
+        \\                        --dist-size 3 --dist-device -,PORT1,PORT2 and
+        \\                        --dist-coordinator IP1:PORT,IP2:PORT. Each worker
+        \\                        joins its own endpoint as an ordinary pair worker.
         \\  --dist-join-timeout <s>  How long after startup a missing worker reads as
         \\                        the group forming before the log names its rank
         \\                        (default 0 for a pair, 600 past it; the load
