@@ -347,7 +347,7 @@ pub fn prefixCacheMemForLoad(config: *model_mod.ModelConfig, launched: u64, revi
         // nobody holds, though the context's KV, not yet allocated, takes every byte past it.
         const share: u64 = if (manualServed(config) > 0) 0 else ctxCacheShare(ctxSizingCacheReserve(config), idle_ceiling, active_mem, transient);
         const clamped = @max(
-            clampedPrefixCacheMem(ask, idle_ceiling, active_mem, ctx_kv, transient),
+            clampedPrefixCacheMem(ask, idle_ceiling, active_mem, if (revise.shares_session) 0 else ctx_kv, transient),
             if (ask == 0) share else @min(ask, share),
         );
         // Publishing the resolved budget is kept on every arch: the ANE gate used to reserve the raw ask.

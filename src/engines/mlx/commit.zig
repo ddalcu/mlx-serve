@@ -4,9 +4,11 @@ const std = @import("std");
 const mlx = @import("../../mlx/ffi.zig");
 const transformer_mod = @import("transformer.zig");
 const generate_mod = @import("generate.zig");
+const HostPrefix = @import("plugin/host_prefix.zig");
 const prefix_cache_mod = @import("cache/prefix_cache.zig");
 const plugin_driver = @import("plugin/driver.zig");
 const plugin_settle = @import("plugin/settle.zig");
+const tensor_prefix = @import("cluster/tensor_prefix.zig");
 const plugin_abi = @import("../../abi/plugin.zig");
 const log = @import("../../sdk/util/log.zig");
 const Generator = generate_mod.Generator;
@@ -149,6 +151,25 @@ fn commitModuleDecodeEnd(sch: *Scheduler, slot: *Slot, gen: *Generator, binding:
     log.debug("[hot-cache] decode-end checkpoint skipped: the module stands past {d} prompt + {d} generated\n", .{ slot.full_prompt.len, forwarded.len });
 }
 
+/// Where a tensor group's host keeps the caches, has every rank save `slot`'s answer with its prompt, so the next turn
+/// reads only what follows it. The tokens then saved, which the caller frees; null where the prompt is saved alone.
+fn extendToAnswer(sch: *Scheduler, slot: *const Slot, gen: *Generator, binding: prefix_cache_mod.ModuleBinding) ?[]u32 {
+    const peer = binding.peer orelse return null;
+    const plugin = binding.xfm.plugin orelse return null;
+    const host = plugin.host_prefix orelse return null;
+    // No way back to the answer's end for a recurrent state that ran past it.
+    if (gen.generated_ids.items.len <= gen.unforwarded_tail or (if (slot.ctx.ssm_entries) |states| states.len > 0 else false)) return null;
+    const forwarded = gen.generated_ids.items[0 .. gen.generated_ids.items.len - gen.unforwarded_tail];
+    const held = heldTokens(sch.allocator, slot.full_prompt, forwarded, &.{}, 0) catch return null;
+    const at = plugin_driver.positionOf(plugin, &gen.ctx);
+    // A plain pipelined step has read a token it has not published, and at a stop one more; `extend` cuts both.
+    const known = at >= held.len and at <= held.len + 2;
+    if (known and (tensor_prefix.extend(peer, gen.ctx.plugin_slot, held, forwarded.len) catch false) and host.extend(gen.ctx.plugin_slot, held)) return held;
+    log.info("  [hot-cache] the answer is not saved with its prompt: the model stands at {d}, not {d} prompt + {d} generated\n", .{ at, slot.full_prompt.len, forwarded.len });
+    sch.allocator.free(held);
+    return null;
+}
+
 /// A cancelled module slot's prompt, as far as it got: its completed boundary when decode had begun, else the last
 /// prefill chunk the plugin forwarded (`AuxHooks.snapshot`). The same prompt then resumes there instead of
 /// prefilling from zero. Nothing is kept under the commit floor, as for a cancelled KV prefill, nor when the slot
@@ -236,10 +257,11 @@ pub fn commitPromptBoundary(sch: *Scheduler, slot: *Slot) void {
     const binding = prefix_cache_mod.ModuleBinding.forVariant(slot.model.transformer orelse return, slot.cache_variant) orelse return;
     if (slot.error_code != null or mlx.errorPending()) return;
     if (binding.peer != null and !slot.tensorPrefixEligible()) return;
-    // The host's snapshot shares the live KV, so the next append copies it. Without room for both, the prompt is kept
-    // when its answer ends.
+    // The host's snapshot shares the live KV, so the next append copies it on every rank. Without room for both here,
+    // or with a prompt so long that another rank may not have it, the prompt is kept when its answer ends.
     if (binding.xfm.plugin.?.host_prefix != null) if (@import("scheduler.zig").prefill_admission_fits) |fits| if (slot.model.config) |cfg| {
-        if (!fits(cfg, slot.full_prompt.len, slot.max_tokens, slot.cache.config, 0, 0, false, slot.enable_mtp)) return;
+        if (slot.full_prompt.len *| cfg.kvBytesPerToken() >= HostPrefix.MOVE_BYTES or
+            !fits(cfg, slot.full_prompt.len, slot.max_tokens, slot.cache.config, 0, 0, false, slot.enable_mtp)) return;
     };
     noteAwaited(sch, slot);
     slot.module_boundary = commitModuleBoundary(slot, slot.full_prompt, gen.ctx.plugin_slot, binding, hc);
@@ -290,11 +312,24 @@ pub fn commitSlotIfApplicable(sch: *Scheduler, slot: *Slot) void {
     if (slot.model.transformer) |xfm| if (prefix_cache_mod.ModuleBinding.forVariant(xfm, slot.cache_variant)) |binding| {
         if (slot.cancelled.load(.acquire)) {
             if (binding.peer == null) commitCancelledModule(sch, slot, xfm, binding, hc);
-            return;
+            // Every rank read a tensor group's prompt whole before its answer began.
+            if (binding.peer == null or xfm.plugin.?.host_prefix == null) return;
         }
         if (binding.peer != null and !slot.tensorPrefixEligible()) return;
         const gen = if (slot.legacy_gen) |*g| g else return;
         if (commitDeclinesPadOnly(gen.generated_ids.items.len, slot.was_pad_only)) return;
+        if (extendToAnswer(sch, slot, gen, binding)) |held| {
+            defer sch.allocator.free(held);
+            if (commitModuleBoundary(slot, held, gen.ctx.plugin_slot, binding, hc)) |whole| if (whole.entry_id != 0) {
+                logDecodeEndCheckpoint(held.len, slot.full_prompt.len);
+                if (slot.module_boundary) |b| hc.dropCoveredBoundary(b, whole.entry_id);
+                publishHotCacheResidency(sch);
+                return;
+            };
+            if (mlx.errorPending()) return;
+        }
+        // The prompt alone, also where some rank did not take its answer.
+        if (binding.xfm.plugin) |b| if (b.host_prefix) |h| h.settle(gen.ctx.plugin_slot, 0);
         const boundary = slot.module_boundary orelse commitModuleBoundary(slot, slot.full_prompt, gen.ctx.plugin_slot, binding, hc) orelse return;
         if (binding.peer == null) commitModuleDecodeEnd(sch, slot, gen, binding, hc, boundary.seq);
         publishHotCacheResidency(sch);

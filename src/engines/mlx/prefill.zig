@@ -658,6 +658,31 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
                     fits = Probe.call(&probe);
                 }
             };
+            // The host's rows, long ones: the first append would copy them on every rank, where rank zero only knows its
+            // own room, and the copy itself takes as long as reading a few hundred tokens.
+            if (hot_matched > 0 and moved_capacity == 0) if (module_binding) |binding| if (binding.xfm.plugin.?.host_prefix != null) {
+                const hc = slot.prefix_cache.?;
+                if (hc.restoredModuleBytes(binding, hot_matched) >= HostPrefix.MOVE_BYTES) {
+                    if (hc.restoredModuleHeld(binding, hot_matched)) {
+                        // The request that saved it was answered, and holds the buffers until the loop frees it.
+                        try beginModulePrompt(slot, binding, slot.full_prompt, 0);
+                        return error.PrefillHeldForMemory;
+                    }
+                    if (hc.restoredModuleCapacity(binding, hot_matched)) |cap| {
+                        probe.warm_capacity = cap;
+                        probe.warm_will_donate = true;
+                        if (Probe.makeRoom(&probe) and hc.moveRestoredModule(binding, hot_matched)) {
+                            fits = true;
+                            moved_capacity = cap;
+                            log.info("[hot-cache] module restore of {d} tokens took its entry over (capacity {d})\n", .{ hot_matched, cap });
+                            publishHotCacheResidency(sch);
+                        } else {
+                            probe.warm_capacity = slot.cache.residentCapacityTokens();
+                            probe.warm_will_donate = false;
+                        }
+                    }
+                }
+            };
             if (!fits) {
                 // The width admission was billed at, read before anything is evicted.
                 if (scheduler_mod.prefill_request_chunk) |pick_pre| {
@@ -677,7 +702,8 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
                 // A shared module restore is billed a whole second copy; taking its entry over moves it instead.
                 // Billed before the entry goes (the pass above left nothing else to evict): while the slot shares
                 // it, dropping it frees nothing.
-                if (!fits and hot_matched > 0) if (module_binding) |binding| if (slot.prefix_cache.?.restoredModuleCapacity(binding, hot_matched)) |cap| if (cap >= slot.full_prompt.len) {
+                if (!fits and hot_matched > 0) if (module_binding) |binding| if (slot.prefix_cache.?.restoredModuleCapacity(binding, hot_matched)) |cap| if (cap >= slot.full_prompt.len or binding.xfm.plugin.?.host_prefix != null) {
+                    // The host's own rows grow a layer at a time; a plugin's state only where it has the room already.
                     probe.warm_capacity = cap;
                     probe.warm_will_donate = true;
                     fits = Probe.makeRoom(&probe);

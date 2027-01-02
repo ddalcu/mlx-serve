@@ -32,6 +32,7 @@ const token_scan = @import("../../../sdk/util/token_scan.zig");
 const crt = @import("../../../sdk/util/crt.zig");
 const restore_dump = @import("restore_dump.zig");
 const plugin_driver = @import("../plugin/driver.zig");
+const HostPrefix = @import("../plugin/host_prefix.zig");
 const tensor_prefix = @import("../cluster/tensor_prefix.zig");
 const plugin_abi = @import("../../../abi/plugin.zig");
 const Array = @import("../../../mlx/ops.zig").Array;
@@ -1008,6 +1009,9 @@ pub const HotPrefixCache = struct {
     module_export_losses_total: u64 = 0,
     /// Byte floor for `restoreWouldPinEntry`; a field so a test can reproduce the live shape.
     restore_pin_min_bytes: u64 = RESTORE_PIN_MIN_BYTES,
+    /// A tensor group's prompts are the live request's rows, taken over by the next turn where two copies do not fit:
+    /// the budget leaves no room for a session beside them.
+    shares_session: bool = false,
     /// Each tagged session's newest shared prompt boundary. Decode-end entries carry their own session and seq.
     /// `session_seq` starts above every order in the SSD index (`seedSessionTips`).
     session_tips: std.AutoHashMapUnmanaged(u64, SessionTip) = .empty,
@@ -1611,6 +1615,26 @@ pub const HotPrefixCache = struct {
 
     const Match = struct { idx: usize, shared: usize, cut: usize = 0 };
 
+    /// Where a cut of `m` at `pos` lands: the host's own state may stand only further back. A plugin says so itself.
+    fn hostReach(m: ModulePayload, pos: usize) usize {
+        const b = m.binding.xfm.plugin orelse return pos;
+        return if (b.host_prefix != null) HostPrefix.reaches(m.snapshot, pos) else pos;
+    }
+
+    /// Drops the prompt `b`, saved while its answer was written, where the entry `by` of prompt and answer restores there
+    /// as well: a conversation then takes one entry a turn. One that a request in line goes on from stays.
+    pub fn dropCoveredBoundary(self: *HotPrefixCache, b: ModuleBoundary, by: u64) void {
+        const whole = for (self.entries.items) |*e| {
+            if (e.id == by) break e.module orelse return;
+        } else return;
+        for (self.entries.items, 0..) |*e, i| {
+            if (e.id != b.entry_id or e.id == by or e.awaited > 0) continue;
+            const m = e.module orelse return;
+            if (!m.shared and HostPrefix.covers(whole.snapshot, m.snapshot)) self.evictAt(i, "saved with its answer");
+            return;
+        }
+    }
+
     fn findBestRestorableMatchWithModule(
         self: *const HotPrefixCache,
         prompt_ids: []const u32,
@@ -1649,7 +1673,7 @@ pub const HotPrefixCache = struct {
                 // worth what the plugin can cut it to, text only: its key covers image rows a cut cannot re-derive. A keyed
                 // request takes none: an imported entry holds no direction, so a cut would replay its window plain.
                 const whole = shared == m.n and m.n < prompt_ids.len;
-                const cut = if (whole or !request.cuts or request.binding.variant != 0 or e.media.len > 0 or spansBelow(media, shared).len > 0) 0 else @min(shared, prompt_ids.len -| 1);
+                const cut = if (whole or !request.cuts or request.binding.variant != 0 or e.media.len > 0 or spansBelow(media, shared).len > 0) 0 else hostReach(m, @min(shared, prompt_ids.len -| 1));
                 const worth = if (whole) m.n else if (request.binding.peer != null) cut else cut -| MODULE_CUT_COST;
                 if (worth <= best_effective) continue;
                 var key: u64 = 0;
@@ -2270,8 +2294,21 @@ pub const HotPrefixCache = struct {
     pub fn restoredModuleCapacity(self: *HotPrefixCache, binding: ModuleBinding, n: usize) ?u64 {
         const i = self.movableRestoredModule(binding, n) orelse return null;
         var info: plugin_abi.AuxSnapshotInfo = .{};
-        if (!plugin_driver.auxDescribe(binding.xfm, self.entries.items[i].module.?.snapshot, &info).isOk() or info.capacity <= n) return null;
+        if (!plugin_driver.auxDescribe(binding.xfm, self.entries.items[i].module.?.snapshot, &info).isOk() or info.capacity < n) return null;
+        // The host's own rows grow a layer at a time once they are the slot's: an answer may end where its buffer does.
+        if (info.capacity == n and (if (binding.xfm.plugin) |b| b.host_prefix == null else true)) return null;
         return info.capacity;
+    }
+
+    /// Whether the request that saved the restored entry still holds its buffers: it was answered, and not yet freed.
+    pub fn restoredModuleHeld(self: *const HotPrefixCache, binding: ModuleBinding, n: usize) bool {
+        const i = self.movableRestoredModule(binding, n) orelse return false;
+        return self.entries.items[i].saved_by != null;
+    }
+
+    pub fn restoredModuleBytes(self: *const HotPrefixCache, binding: ModuleBinding, n: usize) u64 {
+        const i = self.movableRestoredModule(binding, n) orelse return 0;
+        return self.entries.items[i].kv_bytes;
     }
 
     /// Drops the entry `restoredModuleCapacity` named, so the slot's appends write in place; false when none.
@@ -2287,7 +2324,9 @@ pub const HotPrefixCache = struct {
         for (self.entries.items, 0..) |*e, i| {
             if (e.last_used != used) continue;
             const m = e.module orelse return null;
-            if (m.n != n or !ModuleBinding.same(m.binding, binding) or self.moduleExportOwed(m) or m.answering or m.shared) return null;
+            // The host cuts its rows in the buffers they are in; a plugin's cut is a state of its own.
+            const cut = m.n > n and if (binding.xfm.plugin) |b| b.host_prefix != null else false;
+            if ((m.n != n and !cut) or !ModuleBinding.same(m.binding, binding) or self.moduleExportOwed(m) or m.answering or m.shared) return null;
             return i;
         }
         return null;

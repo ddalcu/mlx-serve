@@ -300,7 +300,7 @@ pub fn prefillNeededAtChunk(
     // `bill.streamBudget`); a longer prompt is the plugin's refusal by name.
     if (config.plugin) |b| if (b.parsed.caps.streamed_weights) return 0;
     // A model that sizes its own prompt passes (`ModelTable.passes`) bills them.
-    if (config.passPromptBill(seq, chunk, kv_bits)) |b| return b;
+    if (config.passPromptBill(seq, chunk, kv_bits)) |b| return b -| movedRowsCredit(config, seq, kv_bits, warm);
     if (config.isDsv41()) return dsv41PrefillMemoryNeeded(config, seq, chunk) -| dsv41WarmCredit(config, warm, seq);
     const drafter: u64 = (seq +| @min(@as(u64, max_tokens), transformer_mod.KVCache.RESERVE_GEN_HEADROOM)) *| config.drafter_ctx_bytes_per_token;
     if (config.isGlm5()) return glm5PrefillMemoryNeeded(config, seq, max_tokens, kv_bits, chunk, warm) +| drafter;
@@ -308,6 +308,18 @@ pub fn prefillNeededAtChunk(
     return prefillMemoryNeeded(seq, heads, kv_heads, config.kvBytesPerToken(), hdim, config.prefillScoreHeadDim(), hidden, ffn, kv_bits, chunk, config.prefillAttnKeys(seq), prefillStreamBytesPerToken(config), prefillDequantWeightBytes(config), prefillRequestTerms(config, seq, max_tokens, kv_bits, chunk, warm)) +
         qsaMaskBytes(config, @min(chunk, fwd_rows), seq) +
         drafter;
+}
+
+/// PURE: what a prompt's bill counts that a taken-over prompt already holds, where the host keeps the model's rows. A
+/// buffer that grows is billed the slack its last grow may add and one layer's old copy (`KVCache.grow_at_once`).
+fn movedRowsCredit(config: *const model_mod.ModelConfig, seq: u64, kv_bits: u64, warm: WarmPrefix) u64 {
+    const caps = config.plugin.?.parsed.caps;
+    if (!caps.prefix_cache or caps.owns_decode_state) return 0;
+    const row = kvBytesPerTokenAtBits(config.kvBytesPerToken(), kv_bits);
+    const held = warm.creditedRows(seq) *| row;
+    if (!warm.grows(seq)) return held;
+    const slack = transformer_mod.KVCache.nextCapacity(@intCast(seq), @intCast(seq + 1)) - seq;
+    return held -| slack *| row -| warm.capacity_tokens *| row / @max(config.num_hidden_layers, 1);
 }
 
 /// Headroom a rung must clear beyond its own bill when the long-context gate is what widened
