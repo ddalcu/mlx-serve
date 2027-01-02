@@ -103,14 +103,20 @@ pub fn cachedFormatChat(
     // shipping.
     const engine: ?*const Served = if (lm.engine) |e| (if (e.caps().owns_tokenizer) e else null) else null;
     if (continue_final and engine != null and engine.?.caps().owns_template) return error.ContinuationUnsupported;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const turns = if (chat_config.tool_reminder != null and tools_json != null)
+        try chat_mod.applyToolReminder(arena.allocator(), messages, chat_config.tool_reminder.?, chat_config.partSeparator())
+    else
+        messages;
     var out: Tokenizer.Encoded = .{};
     defer out.deinit(allocator);
     var rendered: []const u8 = "";
     defer allocator.free(rendered);
     if (engine) |e| {
-        out.ids = .fromOwnedSlice(try engine_prompt.encodeChat(allocator, e, chat_config, messages, tools_json, tool_choice_instruction, enable_thinking, reasoning_effort, continue_final));
+        out.ids = .fromOwnedSlice(try engine_prompt.encodeChat(allocator, e, chat_config, turns, tools_json, tool_choice_instruction, enable_thinking, reasoning_effort, continue_final));
     } else {
-        rendered = try chat_mod.renderMarkedChat(allocator, tok, messages, chat_config, tools_json, tool_choice_instruction, enable_thinking, reasoning_effort, continue_final);
+        rendered = try chat_mod.renderMarkedChat(allocator, tok, turns, chat_config, tools_json, tool_choice_instruction, enable_thinking, reasoning_effort, continue_final);
         if (key_opt != null) try cache_ptr.?.start(io, allocator, rendered, tok.borderReach(), &out);
         try chat_mod.encodeRenderedChat(allocator, tok, chat_config, rendered, &out);
     }
@@ -480,4 +486,47 @@ test "cachedFormatChat: a chat that grew takes the ids of its start from the cac
             if (mark and k == 0) lm.tokenize_cache.?.entries.items[0].tokens[2] = 7777;
         }
     }
+}
+
+test "cachedFormatChat: a model's tool_reminder stands behind the tool results where the request has tools, whoever tokenizes" {
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tok = Tokenizer.initEmptyForTests(a, .byte_level_bpe);
+    defer tok.deinit();
+    for (tok.byte_to_unicode, 0..) |cp, byte| {
+        var buf: [4]u8 = undefined;
+        try tok.vocab.put(try a.dupe(u8, buf[0..try std.unicode.utf8Encode(cp, &buf)]), @intCast(byte));
+    }
+    const abi = @import("../../abi/engine.zig");
+    var table = @import("../../testing/fake_engine.zig").own_thread;
+    table.tokenize = struct {
+        fn bytes(_: *anyopaque, text: abi.Str, _: bool, out: [*]u32, cap: usize) callconv(.c) usize {
+            const s = abi.items(u8, text);
+            for (s[0..@min(s.len, cap)], 0..) |c, i| out[i] = c;
+            return s.len;
+        }
+    }.bytes;
+    var served: Served = undefined;
+    served.kind = .llama;
+    served.table = &table;
+    served.handle = &table;
+    served.info.caps = .{ .owns_tokenizer = true };
+    const config = chat_mod.ChatConfig{
+        .chat_template = "{% for m in messages %}[{{ m.role }}]{{ m.content }}{% endfor %}",
+        .bos_token = null, .eos_token = null, .add_bos_token = false, .allocator = a, .renders_tool_turn = true,
+        .tool_reminder = "after {step}",
+    };
+    const chat = [_]chat_mod.Message{ .{ .role = "user", .content = "go" }, .{ .role = "assistant", .content = "ok" }, .{ .role = "tool", .content = "42", .tool_call_id = "c" } };
+    const tools = "[{\"type\":\"function\",\"function\":{\"name\":\"f\",\"parameters\":{\"type\":\"object\"}}}]";
+    for ([_]?*Served{ null, &served }) |engine| for ([_]?[]const u8{ tools, null }) |t| {
+        var lm: LoadedModel = undefined;
+        lm.engine = engine;
+        lm.tokenize_cache = null;
+        const ids = try cachedFormatChat(a, io, &lm, &tok, &config, &chat, t, null, false, null, false);
+        defer a.free(ids);
+        const text = try a.alloc(u8, ids.len);
+        defer a.free(text);
+        for (ids, text) |id, *c| c.* = @intCast(id);
+        try testing.expectEqual(t != null, std.mem.endsWith(u8, text, "[tool]42[user]after 1"));
+    };
 }

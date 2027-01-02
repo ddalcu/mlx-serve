@@ -17,6 +17,7 @@ const ToolCall = @import("types.zig").ToolCall;
 const ChatConfig = @import("types.zig").ChatConfig;
 const renderChatTemplate = @import("render.zig").renderChatTemplate;
 const templateRendersToolTurn = @import("render.zig").templateRendersToolTurn;
+const takesUserBehindTools = @import("render.zig").takesUserBehindTools;
 const qwenLateSystemTemplate = @import("render.zig").qwenLateSystemTemplate;
 const template_mod = @import("template/template.zig");
 
@@ -45,6 +46,16 @@ pub fn adoptChatTemplate(config: *ChatConfig, tmpl: []const u8) !void {
     config.allocator.free(config.chat_template);
     config.chat_template = dup;
     compileChatTemplates(config.allocator, config.chat_template, config);
+    settleToolReminder(config);
+}
+
+/// Turns the model's `tool_reminder` off where its template takes no user turn behind tool results.
+pub fn settleToolReminder(config: *ChatConfig) void {
+    const text = config.tool_reminder orelse return;
+    if (takesUserBehindTools(config.allocator, config) catch false) return;
+    config.allocator.free(text);
+    config.tool_reminder = null;
+    log.warn("[model-settings] tool_reminder is off: the chat template takes no user turn behind tool results\n", .{});
 }
 
 /// `<model_dir>/config.json` (or Mistral's `params.json`) model_type (caller frees), or null. Any read/parse

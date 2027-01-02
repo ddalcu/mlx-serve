@@ -14,6 +14,8 @@ pub const adoptChatTemplate = @import("template_load.zig").adoptChatTemplate;
 pub const formatChat = @import("template_load.zig").formatChat;
 pub const renderMarkedChat = @import("template_load.zig").renderMarkedChat;
 pub const encodeRenderedChat = @import("template_load.zig").encodeRenderedChat;
+pub const settleToolReminder = @import("template_load.zig").settleToolReminder;
+pub const applyToolReminder = @import("tool_reminder.zig").apply;
 pub const renderChatTemplate = @import("render.zig").renderChatTemplate;
 pub const serializeMessagesJson = @import("serialize.zig").serializeMessagesJson;
 pub const serializeMessagesJsonFor = @import("serialize.zig").serializeMessagesJsonFor;
@@ -131,6 +133,7 @@ test {
     _ = @import("serialize.zig");
     _ = @import("template/template.zig");
     _ = @import("template_load.zig");
+    _ = @import("tool_reminder.zig");
     _ = @import("tools/ctrl_tags.zig");
     _ = @import("tools/dsml.zig");
     _ = @import("tools/gemma4.zig");

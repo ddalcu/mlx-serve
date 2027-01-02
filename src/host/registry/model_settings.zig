@@ -40,6 +40,8 @@ pub const Override = struct {
     /// Extra template variables as a JSON object (vLLM/llama.cpp
     /// `chat_template_kwargs`), e.g. `{"preserve_thinking": true}`. Owned.
     chat_template_kwargs: ?[]const u8 = null,
+    /// A text behind every batch of tool results (`chat/tool_reminder.zig`). Owned.
+    tool_reminder: ?[]const u8 = null,
     /// A JSON object deep-merged into the pack's `config.json` before it is parsed — this model's share of
     /// `--config-overrides` (the launch flag still wins a key both name): the per-model way to state a rope
     /// scaling the checkpoint does not carry. Owned.
@@ -58,7 +60,7 @@ pub const Override = struct {
 
     pub fn isEmpty(o: Override) bool {
         return o.keep_resident == null and o.prefix_cache_mem == null and o.ctx_size == null and o.kv_quant == null and o.mtp == null and o.mtp_acceptance == null and
-            o.mtp_greedy_tail == null and o.int8_prefill == null and o.qwen4_w8a8 == null and o.lm_head_mxfp8 == null and o.ane == null and o.stream_experts == null and o.engine == null and o.chat_template_kwargs == null and o.config_overrides == null and o.drafter == null and o.loopcd == null and o.glp == null;
+            o.mtp_greedy_tail == null and o.int8_prefill == null and o.qwen4_w8a8 == null and o.lm_head_mxfp8 == null and o.ane == null and o.stream_experts == null and o.engine == null and o.chat_template_kwargs == null and o.tool_reminder == null and o.config_overrides == null and o.drafter == null and o.loopcd == null and o.glp == null;
     }
 
     /// Whether the model runs on the Neural Engine: the engine setting's choice, else the `ane` switch.
@@ -88,12 +90,14 @@ pub const Override = struct {
 
     pub fn deinit(o: *Override, alloc: std.mem.Allocator) void {
         if (o.chat_template_kwargs) |k| alloc.free(k);
+        if (o.tool_reminder) |r| alloc.free(r);
         if (o.config_overrides) |c| alloc.free(c);
         if (o.drafter) |d| alloc.free(d);
         if (o.loopcd) |l| alloc.free(l);
         if (o.glp) |g| alloc.free(g);
         o.glp = null;
         o.chat_template_kwargs = null;
+        o.tool_reminder = null;
         o.config_overrides = null;
         o.drafter = null;
         o.loopcd = null;
@@ -346,6 +350,9 @@ fn fromValue(alloc: std.mem.Allocator, v: std.json.Value) Override {
     };
     if (obj.get("chat_template_kwargs")) |k| if (k == .object) {
         o.chat_template_kwargs = std.json.Stringify.valueAlloc(alloc, k, .{}) catch null;
+    };
+    if (obj.get("tool_reminder")) |r| if (r == .string and r.string.len > 0) {
+        o.tool_reminder = alloc.dupe(u8, r.string) catch null;
     };
     // An object that names nothing overrides nothing, so it reads as unset.
     if (obj.get("config_overrides")) |c| if (c == .object and c.object.count() > 0) {
@@ -690,7 +697,7 @@ pub fn overrideFor(alloc: std.mem.Allocator, io: std.Io, model_path: []const u8)
     };
     var rows_buf: [16]u8 = undefined;
     var mem_buf: [24]u8 = undefined;
-    if (!o.isEmpty()) log.info("[model-settings] {s}: ctx={d} kv={s} mtp={s} accept={s} greedy_tail={s} int8={s} lm_head_mxfp8={s} ane={s} stream_experts={s} engine={s} drafter={s} kwargs={s} cfg={s} loopcd={s} keep_resident={s} prefix_cache_mem={s}\n", .{
+    if (!o.isEmpty()) log.info("[model-settings] {s}: ctx={d} kv={s} mtp={s} accept={s} greedy_tail={s} int8={s} lm_head_mxfp8={s} ane={s} stream_experts={s} engine={s} drafter={s} kwargs={s} tool_reminder={s} cfg={s} loopcd={s} keep_resident={s} prefix_cache_mem={s}\n", .{
         model_path,
         o.ctx_size orelse 0,
         if (o.kv_quant) |k| k.wireName() else "default",
@@ -707,6 +714,7 @@ pub fn overrideFor(alloc: std.mem.Allocator, io: std.Io, model_path: []const u8)
         if (o.engine) |e| @tagName(e) else "auto",
         o.drafter orelse "auto",
         o.chat_template_kwargs orelse "none",
+        if (o.tool_reminder != null) "on" else "off",
         o.config_overrides orelse "none",
         o.loopcd orelse "off",
         if (o.keep_resident orelse false) "on" else "off",
@@ -919,6 +927,18 @@ test "model_settings: chat_template_kwargs is an object carried verbatim, anythi
     defer a.deinit(t);
     try std.testing.expectEqualStrings("{\"preserve_thinking\":true,\"x\":[1]}", a.chat_template_kwargs.?);
     try std.testing.expect(s.lookup(t, "/m/b").isEmpty());
+}
+
+test "model_settings: tool_reminder is a text, anything else is unset" {
+    const t = std.testing.allocator;
+    var s = try parse(t,
+        \\{"/m/a": {"tool_reminder": "step {step}"}, "/m/b": {"tool_reminder": true}, "/m/c": {"tool_reminder": ""}}
+    );
+    defer s.deinit();
+    var o = s.lookup(t, "/m/a");
+    defer o.deinit(t);
+    try std.testing.expectEqualStrings("step {step}", o.tool_reminder.?);
+    for ([_][]const u8{ "/m/b", "/m/c" }) |path| try std.testing.expect(s.lookup(t, path).isEmpty());
 }
 
 test "model_settings: config_overrides is a JSON object carried verbatim; anything else is unset" {
