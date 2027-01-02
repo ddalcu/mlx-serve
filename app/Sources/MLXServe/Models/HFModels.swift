@@ -320,6 +320,7 @@ struct HFModel: Identifiable, Codable {
     /// to every diffusers repo on HF. nil (tree not checked / unfetchable)
     /// stays conservatively incompatible.
     var isCompatible: Bool {
+        if isCatalogKokoro { return false }
         if isServedMediaRepo { return mediaStructureVerified == true }
         guard let tag = pipelineTag, !tag.isEmpty else { return true }
         return compatiblePipelineTags.contains(tag)
@@ -401,7 +402,10 @@ struct HFModel: Identifiable, Codable {
         case noInAppDownload
     }
 
+    var isCatalogKokoro: Bool { id == AudioModelPreset.kokoro82M.repo }
+
     var speechPackHint: SpeechPackHint? {
+        if isCatalogKokoro { return .inMedia("Kokoro") }
         guard !isCompatible else { return nil }
         let kinds = [config?.modelType].compactMap { $0 } + (tags ?? [])
         // Many uploads carry no config and no family tag, only the name.
@@ -415,7 +419,7 @@ struct HFModel: Identifiable, Codable {
 
     /// The lines under a Discover row's name.
     var rowNotes: (reason: String?, speechPack: SpeechPackHint?) {
-        (incompatibleReason, speechPackHint)
+        (isCatalogKokoro ? nil : incompatibleReason, speechPackHint)
     }
 
     /// Human-readable reason why this model isn't compatible. The row renders

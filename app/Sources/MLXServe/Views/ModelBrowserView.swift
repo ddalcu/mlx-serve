@@ -1699,7 +1699,7 @@ private struct ModelBrowserRow: View {
         } else {
             switch action {
             case .unsupported:
-                Image(systemName: "nosign")
+                Image(systemName: model.isCatalogKokoro ? "speaker.wave.2" : "nosign")
                     .foregroundStyle(.secondary)
                     .font(.app(.caption))
 

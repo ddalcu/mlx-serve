@@ -50,11 +50,23 @@ final class CustomMediaRepoTests: XCTestCase {
         XCTAssertNil(repo("x/whisper", tags: [], pipeline: "text-to-speech").speechPackHint)
     }
 
+    func testCatalogKokoroRoutesToMediaEvenWithoutPipelineMetadata() {
+        for pipeline in ["text-to-speech", "", nil] {
+            let model = repo(AudioModelPreset.kokoro82M.repo, tags: [], pipeline: pipeline)
+            XCTAssertFalse(model.isCompatible)
+            XCTAssertEqual(model.rowNotes.speechPack, .inMedia("Kokoro"))
+            XCTAssertNil(model.rowNotes.reason)
+        }
+    }
+
     func testASpeechPackHintKeepsTheReasonTheRowHasNoDownload() {
         let hebrew = repo("x/Kokoro-82M-Hebrew", tags: ["kokoro"], pipeline: "text-to-speech")
         XCTAssertEqual(hebrew.rowNotes.speechPack, .inMedia("Kokoro"))
         XCTAssertNotNil(hebrew.rowNotes.reason)
         XCTAssertEqual(hebrew.rowNotes.reason, hebrew.incompatibleReason)
+        let copy = repo("x/Kokoro-82M-MLX-Serve", tags: ["kokoro"], pipeline: "text-to-speech")
+        XCTAssertNotNil(copy.rowNotes.reason)
+        XCTAssertEqual(copy.rowNotes.speechPack, .inMedia("Kokoro"))
     }
 
     func testASupertonic3UploadWithNoTagOrModelTypeIsKnownByName() {
