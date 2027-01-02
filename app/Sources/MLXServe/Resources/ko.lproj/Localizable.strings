@@ -2702,3 +2702,17 @@
 "DeepSeek's newest frontier model exactly as released, with nothing squeezed: the best answers this app can give. About 290 GB stays in memory and the download is 512 GB, so it wants a Mac with 512 GB of memory and a fast internal SSD." = "DeepSeek의 최신 프런티어 모델을 압축 없이 출시된 그대로 제공합니다. 이 앱이 낼 수 있는 가장 좋은 답변입니다. 약 290 GB가 메모리에 상주하고 다운로드는 512 GB이므로, 512 GB 메모리와 빠른 내장 SSD를 갖춘 Mac이 필요합니다.";
 "The %@ this app runs is in Models > Media" = "이 앱에서 실행하는 %@ 모델은 모델 > 미디어에 있습니다";
 "No in-app download. The app runs Supertonic 3, converted on your Mac." = "앱 내 다운로드가 없습니다. 이 앱은 Mac에서 변환한 Supertonic 3을 실행합니다.";
+"Message" = "메시지";
+"Attached image" = "첨부된 이미지";
+"Voice assistant" = "음성 어시스턴트";
+"Running a tool" = "도구 실행 중";
+"Finished" = "완료";
+"Stopped with an error" = "오류로 중단됨";
+"Ended" = "종료됨";
+"Loading" = "불러오는 중";
+"Download needed" = "다운로드 필요";
+"Not loaded" = "불러오지 않음";
+"Model: %@" = "모델: %@";
+"%1$@ of %2$@" = "%2$@ 중 %1$@";
+"Download models from" = "모델 다운로드 위치";
+"Config overrides" = "설정 재정의";

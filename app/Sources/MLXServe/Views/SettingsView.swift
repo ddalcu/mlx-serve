@@ -748,7 +748,7 @@ private struct SettingsEngineBadges: View {
     }
 }
 
-private struct SettingsRow<Control: View>: View {
+struct SettingsRow<Control: View>: View {
     let title: String
     let explainer: String
     /// True when this field has been changed since the running server was
@@ -766,6 +766,7 @@ private struct SettingsRow<Control: View>: View {
     /// instead; nil leaves the line off (a row that draws its own).
     var separatorGap: CGFloat? = SettingsCardMetrics.gap
     @ViewBuilder var control: Control
+    @Namespace private var a11y
 
     var body: some View {
         SearchableRow(searchText: [title, explainer] + [cost].compactMap { $0 },
@@ -787,7 +788,9 @@ private struct SettingsRow<Control: View>: View {
                         }
                     }
                     Spacer(minLength: 12)
+                    // Names the control after the row, without renaming buttons beside it.
                     control
+                        .accessibilityLabeledPair(role: .content, id: title, in: a11y)
                         .frame(maxWidth: 280, alignment: .trailing)
                 }
                 Text(L10n.text(explainer))
@@ -808,6 +811,7 @@ private struct SettingsRow<Control: View>: View {
     private var rowTitle: some View {
         HStack(spacing: 6) {
             Text(L10n.text(title)).font(.app(.rowTitle))
+                .accessibilityLabeledPair(role: .label, id: title, in: a11y)
             if isDirty {
                 Image(systemName: "arrow.clockwise.circle.fill")
                     .font(.app(.caption))
@@ -857,6 +861,7 @@ private struct HubEndpointRow: View {
                     Spacer(minLength: 12)
                     TextField("", text: $hub, prompt: Text(verbatim: DownloadManager.defaultHub))
                         .textFieldStyle(.roundedBorder).multilineTextAlignment(.trailing)
+                        .accessibilityLabel(L10n.text("Download models from"))
                         .frame(width: 260).font(.app(.body))
                 }
                 Text(usable ? L10n.text(Self.explainer) : L10n.text(HubEndpointSetting.notUsed))
@@ -1333,6 +1338,7 @@ private struct ThunderboltClusterSectionContent: View {
                     }
                 }
                 .labelsHidden().frame(maxWidth: 320)
+                .accessibilityLabel(L10n.text("Use the pair for"))
             }
             .onAppear { if !models.contains(where: { $0.path == pairModel }) { pairModel = models[0].path } }
             if let m = models.first(where: { $0.path == pairModel }) { pairEstimate(m) }
@@ -1433,6 +1439,7 @@ private struct ThunderboltClusterSectionContent: View {
                         }
                     }
                     .labelsHidden().frame(width: 150)
+                    .accessibilityLabel(L10n.format("Cable %d", index + 1))
                     if rows.count > 1 {
                         Button {
                             appState.serverOptions.clusterDevice = CableList.device(CableList.removing(rows, at: index))
@@ -1953,6 +1960,7 @@ private struct ProviderRow: View {
                 Toggle("", isOn: $entry.enabled)
                     .labelsHidden()
                     .toggleStyle(.switch)
+                    .accessibilityLabel(L10n.text("Enabled"))
                     .onChange(of: entry.enabled) { _, _ in onCommit() }.font(.app(.body))
                 Button(role: .destructive, action: onDelete) { Image(systemName: "trash") }
                     .buttonStyle(.borderless)
@@ -2476,6 +2484,8 @@ private struct ContextSizeRow: View {
                             step: 1
                         )
                         .frame(width: 200)
+                        .accessibilityLabel(L10n.text("Context size"))
+                        .accessibilityValue(Self.formatTokens(appState.serverOptions.ctxSize))
                         Text(Self.formatTokens(appState.serverOptions.ctxSize))
                             .font(.app(.body).monospacedDigit())
                             .frame(minWidth: 56, alignment: .trailing)
@@ -3606,6 +3616,7 @@ private struct VoiceCloneSectionContent: View {
             }
             .labelsHidden()
             .pickerStyle(.menu)
+            .accessibilityLabel(L10n.text("Voice engine"))
             Text(L10n.text(Self.engineExplainer(appState.serverOptions.voiceEngine)))
                 .font(.app(.explainer)).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -3698,6 +3709,7 @@ private struct VoiceCloneSectionContent: View {
                 }
                 .labelsHidden()
                 .frame(width: 260)
+                .accessibilityLabel(L10n.text("Voice"))
                 Button {
                     previewer.preview(appState.serverOptions.lfm3Voice, engine: .lfm3)
                 } label: {
@@ -4281,6 +4293,7 @@ private func snappingSlider(
             step: 1
         )
         .frame(width: 200)
+        .accessibilityValue(L10n.text(label))
         Text(L10n.text(label))
             .font(.app(.body).monospacedDigit())
             .frame(minWidth: 70, alignment: .trailing)

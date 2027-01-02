@@ -918,6 +918,8 @@ private struct AgentEditor: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .contentShape(Rectangle())
                     .onTapGesture { showAdvancedTools.toggle() }
+                    .accessibilityAddTraits(.isButton)
+                    .accessibilityAction { showAdvancedTools.toggle() }
             }
         .onChange(of: showAdvancedTools) { _, expanded in
             // Seed from the coarse resolution so the two views can never

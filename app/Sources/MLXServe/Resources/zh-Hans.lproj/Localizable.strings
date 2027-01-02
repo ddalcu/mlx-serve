@@ -3135,3 +3135,12 @@
 "DeepSeek's newest frontier model exactly as released, with nothing squeezed: the best answers this app can give. About 290 GB stays in memory and the download is 512 GB, so it wants a Mac with 512 GB of memory and a fast internal SSD." = "DeepSeek 最新的前沿模型，按发布原样提供，未做任何压缩：这是本应用能给出的最佳回答。约 290 GB 常驻内存，下载 512 GB，需要 512 GB 内存和高速内置 SSD 的 Mac。";
 "The %@ this app runs is in Models > Media" = "本应用运行的 %@ 位于“模型 > 媒体”";
 "No in-app download. The app runs Supertonic 3, converted on your Mac." = "不支持应用内下载。本应用运行在你的 Mac 上转换的 Supertonic 3。";
+"Message" = "消息";
+"Attached image" = "附加的图片";
+"Voice assistant" = "语音助手";
+"Ended" = "已结束";
+"Loading" = "加载中";
+"Download needed" = "需要下载";
+"Not loaded" = "未加载";
+"Model: %@" = "模型：%@";
+"%1$@ of %2$@" = "%1$@，共 %2$@";

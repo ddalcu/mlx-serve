@@ -25,6 +25,7 @@ struct SidebarSessionLabel<Status: View>: View {
                     Image(systemName: "bubble.left")
                         .font(.app(.subheadline, weight: .medium))
                         .foregroundStyle(.secondary)
+                        .accessibilityHidden(true)
                 }
             }
             .frame(width: 16)

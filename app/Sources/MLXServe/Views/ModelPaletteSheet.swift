@@ -214,8 +214,12 @@ struct ModelPaletteSheet: View {
     // MARK: - Actions
 
     private func moveSelection(_ delta: Int) -> KeyPress.Result {
-        select(ModelPalette.move(ModelPalette.clamped(selection, count: matches.count),
-                                 by: delta, count: matches.count))
+        let index = ModelPalette.move(ModelPalette.clamped(selection, count: matches.count),
+                                      by: delta, count: matches.count)
+        select(index)
+        if let index, matches.indices.contains(index) {
+            AccessibilityNotification.Announcement(matches[index].spokenLabel).post()
+        }
         return .handled
     }
 
@@ -252,6 +256,12 @@ struct ModelPaletteSheet: View {
     private func close() { appState.modelPalettePresented = false }
 }
 
+extension ModelPaletteRow {
+    var spokenLabel: String {
+        [author, L10n.text(title), L10n.text(detail)].filter { !$0.isEmpty }.joined(separator: ", ")
+    }
+}
+
 /// Equatable leaf row so moving the pointer only redraws the old and new
 /// highlighted rows instead of re-diffing the whole palette.
 struct ModelPaletteRowView: View, Equatable {
@@ -286,6 +296,7 @@ struct ModelPaletteRowView: View, Equatable {
                         .font(.app(.callout, weight: .medium))
                         .foregroundStyle(isCurrent ? Color.accentColor : .secondary)
                         .frame(width: 16)
+                        .accessibilityHidden(true)
                     VStack(alignment: .leading, spacing: 1) {
                         HStack(alignment: .firstTextBaseline, spacing: 5) {
                             if !row.author.isEmpty {
@@ -321,6 +332,7 @@ struct ModelPaletteRowView: View, Equatable {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .accessibilityAddTraits(isCurrent ? .isSelected : [])
 
             if let onOpenSettings {
                 Button(action: onOpenSettings) {

@@ -58,6 +58,13 @@ struct ChatModelPill: View {
         return server.chatModelInfo == nil || !pill.isResident ? .orange : .green
     }
 
+    private var spokenStatus: String {
+        if pill.isLoading { return L10n.text("Loading") }
+        if needsDownload { return L10n.text("Download needed") }
+        if server.status != .running { return L10n.text("Server not running") }
+        return L10n.text(statusColor == .green ? "Ready" : "Not loaded")
+    }
+
     /// The pick is local and not in memory while the server runs, so the next
     /// message waits for its load.
     private func waitsForLoad(_ pill: ChatModelPillState) -> Bool {
@@ -195,6 +202,8 @@ struct ChatModelPill: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityLabel(L10n.format("Model: %@", ModelDisplayName.pretty(pill.name)))
+        .accessibilityValue(spokenStatus)
         .fixedSize()
         // The palette's ONE presentation (⌘L lands here too): a popover, so a click outside closes it.
         .popover(isPresented: $appState.modelPalettePresented) {
