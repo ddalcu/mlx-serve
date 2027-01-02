@@ -320,6 +320,18 @@ fn ramFirstContextForLoad(config: *const model_mod.ModelConfig, kv_bits: u64, ac
     );
 }
 
+/// Entries beside a chosen size when no count was given: the bytes decide there. Limited, because each entry
+/// holds two or more buffers a layer of the 499,000 a process may have, and picking one to drop compares them all.
+pub const ENTRIES_BESIDE_A_SIZE: u32 = 512;
+
+/// `launched` entries, unless a byte budget was chosen for the model and no count.
+pub fn entryLimit(config: *const model_mod.ModelConfig, launched: u32, launched_bytes: u64) u32 {
+    const l = http_server.launch();
+    const chosen = config.prefix_cache_mem_override orelse if (l.prefix_cache_mem_explicit) launched_bytes else 0;
+    if (chosen == 0 or launched == 0 or l.prefix_cache_entries_explicit) return launched;
+    return @max(launched, ENTRIES_BESIDE_A_SIZE);
+}
+
 /// `revise` marks a post-load re-clamp (#364): the cache's own resident bytes come off the
 /// machine read so it never bills itself, and the budget lines stay quiet. The model's `prefix_cache_mem` setting
 /// outranks `launched`, the launch flag's ask.
@@ -539,6 +551,27 @@ test "the published hot-cache budget is retired when the cache is dropped" {
     try t.expectEqual(@as(u64, 0), resolvedPrefixCacheMem());
     clearResolvedPrefixCacheMem();
     try t.expectEqual(http_server.launch().prefix_cache_mem_bytes, resolvedPrefixCacheMem());
+}
+
+test "entryLimit: a chosen size raises the default count, a given count and no byte budget leave it" {
+    const l = http_server.launch();
+    const saved = l.*;
+    defer l.* = saved;
+    const Case = struct { size: ?u64 = null, key: ?u64 = null, count: ?u32 = null, want: u32 };
+    for ([_]Case{
+        .{ .want = 32 },
+        .{ .size = 24 << 30, .want = 512 },
+        .{ .key = 24 << 30, .want = 512 },
+        .{ .size = 0, .want = 32 },
+        .{ .size = 24 << 30, .key = 0, .want = 32 },
+        .{ .size = 24 << 30, .count = 8, .want = 8 },
+        .{ .key = 24 << 30, .count = 1000, .want = 1000 },
+    }) |c| {
+        l.prefix_cache_entries_explicit = c.count != null;
+        l.prefix_cache_mem_explicit = c.size != null;
+        const config: model_mod.ModelConfig = .{ .prefix_cache_mem_override = c.key };
+        try testing.expectEqual(c.want, entryLimit(&config, c.count orelse 32, c.size orelse PREFIX_CACHE_MEM_DEFAULT));
+    }
 }
 
 test "resolvedPrefixCacheMem: RAM-off bills zero despite a configured disk tier" {

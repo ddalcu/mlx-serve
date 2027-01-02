@@ -421,7 +421,10 @@ fn printUsage(io: std.Io) void {
         \\                        Default 0.25; 0 = the old schedule.
         \\  --prefix-cache-entries <n>
         \\                      Hot prefix cache LRU capacity in entries
-        \\                        (default: 32). 0 disables all prefix reuse.
+        \\                        (default: 32, or 512 with a chosen
+        \\                        --prefix-cache-mem or a model's own
+        \\                        prefix_cache_mem). 0 disables all prefix
+        \\                        reuse.
         \\  --no-prefix-cache-ram
         \\                      Disable idle RAM retention; an enabled SSD tier
         \\                        still persists and restores reusable prefixes
@@ -1275,6 +1278,7 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, args[i], "--prefix-cache-entries") and i + 1 < args.len) {
             i += 1;
             server_mod.launch().prefix_cache_capacity = std.fmt.parseInt(u32, args[i], 10) catch 1;
+            server_mod.launch().prefix_cache_entries_explicit = true;
         } else if (std.mem.eql(u8, args[i], "--prefix-cache-mem") and i + 1 < args.len) {
             // Wave 1.B — KV-bytes budget for the hot prefix cache. Accepts
             // `<n>{KB,MB,GB}` (a bare number is GB), or `0`/`off` to disable

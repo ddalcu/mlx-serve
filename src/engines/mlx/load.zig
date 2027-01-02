@@ -945,7 +945,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         const new_hc = try sch.allocator.create(prefix_cache_mod.HotPrefixCache);
         new_hc.* = prefix_cache_mod.HotPrefixCache.initWithMem(
             sch.allocator,
-            if (ram_prefix_cache) params.prefix_cache_capacity else 0,
+            if (ram_prefix_cache) @import("admission/hot_cache_plan.zig").entryLimit(params.config, params.prefix_cache_capacity, params.prefix_cache_mem_bytes) else 0,
             clamped_prefix_mem,
         );
         entry.prefix_cache = new_hc;

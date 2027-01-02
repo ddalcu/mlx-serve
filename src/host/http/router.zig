@@ -893,7 +893,7 @@ fn bodyRejectReason(allocator: std.mem.Allocator, path: []const u8, body: []cons
     return check(parsed.value.object);
 }
 
-/// Live requests, then every hot-cache entry no live request restored from, each row stamped
+/// Live requests, then the published hot-cache entries no live request restored from, each row stamped
 /// with its model's context limit.
 fn liveSessions(registry: *ModelRegistry, buf: *[2 * instr.MAX_SESSIONS]instr.Session) []instr.Session {
     const sch = http_server.launch().global_scheduler orelse return buf[0..0];

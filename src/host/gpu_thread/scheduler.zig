@@ -243,7 +243,7 @@ pub const Scheduler = struct {
     /// Per-slot context snapshot for `/metrics.json`, published with the above under `queue_mu`.
     live_sessions: [metrics_mod.MAX_SESSIONS]metrics_mod.Session = undefined,
     live_session_count: usize = 0,
-    /// Every ready model's hot-cache entries for `/metrics.json`, under `digest_mu`.
+    /// The hot-cache entries of all ready models that were used last, for `/metrics.json`, under `digest_mu`.
     cached_sessions: [metrics_mod.MAX_SESSIONS]metrics_mod.Session = undefined,
     cached_session_count: usize = 0,
 
