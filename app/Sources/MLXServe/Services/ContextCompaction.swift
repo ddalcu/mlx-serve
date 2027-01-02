@@ -96,6 +96,12 @@ enum ContextCompaction {
         return marker
     }
 
+    /// The request when automatic summaries are off: every message, with any earlier summary. nil when they are on.
+    static func unsummarized(_ source: [ChatMessage], autoSummarize: Bool,
+                             buildMessages: ([ChatMessage]) -> [[String: Any]]) -> [[String: Any]]? {
+        autoSummarize ? nil : appendingSummary(to: buildMessages(source), source: source)
+    }
+
     static func appendingSummary(to messages: [[String: Any]], source: [ChatMessage]) -> [[String: Any]] {
         guard let summary = activeMessages(source).first, summary.contextCheckpoint != nil else { return messages }
         var messages = messages

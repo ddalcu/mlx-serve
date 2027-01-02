@@ -92,7 +92,9 @@ struct QuickLauncherView: View {
                         .lineLimit(2)
                 }
                 if let answer = convo.messages.last(where: { $0.role == .assistant }) {
-                    if answer.content.isEmpty && answer.isStreaming {
+                    if let notice = answer.errorNotice {
+                        ChatErrorCard(notice: notice, onIncreaseContext: nil)
+                    } else if answer.content.isEmpty && answer.isStreaming {
                         GeneratingIndicator()
                     } else {
                         MarkdownText(answer.content, streaming: answer.isStreaming)

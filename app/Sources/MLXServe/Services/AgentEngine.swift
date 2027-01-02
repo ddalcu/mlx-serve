@@ -89,12 +89,14 @@ enum AgentEngine {
     ///   - historyImages: send every user message's media (the server renders each
     ///     where it was sent), not only the last one's. Off for Gemma's raw-pixel
     ///     format, ~9 MB an image against the server's body cap.
+    ///   - trimToFit: drop the oldest messages past the budget. Off keeps every one.
     static func buildAgentHistory(
         messages allMessages: [ChatMessage],
         contextLength: Int,
         maxTokens: Int,
         buildMultimodalContent: ((String, ChatMessage) -> Any)? = nil,
-        historyImages: Bool = false
+        historyImages: Bool = false,
+        trimToFit: Bool = true
     ) -> [[String: Any]] {
 
         let allMessages = ContextCompaction.activeMessages(allMessages)
@@ -106,7 +108,8 @@ enum AgentEngine {
         // Cap generation reservation to 40% of context so history always gets ≥60%.
         // The actual max_tokens sent to the API is unchanged — this only affects budget math.
         let effectiveMaxTokens = min(maxTokens, contextLength * 2 / 5)
-        let budget = max(1024, contextLength - effectiveMaxTokens - safetyBuffer - systemPromptCost)
+        let budget = trimToFit
+            ? max(1024, contextLength - effectiveMaxTokens - safetyBuffer - systemPromptCost) : Int.max / 4
 
         // --- Pinning ---
 

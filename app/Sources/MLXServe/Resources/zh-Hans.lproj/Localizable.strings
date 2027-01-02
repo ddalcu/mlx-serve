@@ -3133,6 +3133,8 @@
 "DeepSeek's newest frontier model, packed to 2.7 bits per weight for the Sushi engine so its weights stay in memory on a Mac with 256 GB, for top-tier reasoning, coding and agent work. A 400 GB download, about half of it a lookup table read from disk as it runs. Text only: no image input on this engine yet." = "DeepSeek 最新的前沿模型，压缩到 2.7 比特供 Sushi 引擎运行，权重可常驻 256 GB 的 Mac，适合顶级推理、编程和智能体任务。下载 400 GB，约一半是运行时从磁盘读取的查找表。仅支持文本：此引擎暂不支持图像输入。";
 "The full weights, for 512 GB" = "完整权重，适合 512 GB";
 "DeepSeek's newest frontier model exactly as released, with nothing squeezed: the best answers this app can give. About 290 GB stays in memory and the download is 512 GB, so it wants a Mac with 512 GB of memory and a fast internal SSD." = "DeepSeek 最新的前沿模型，按发布原样提供，未做任何压缩：这是本应用能给出的最佳回答。约 290 GB 常驻内存，下载 512 GB，需要 512 GB 内存和高速内置 SSD 的 Mac。";
+"Summarize long chats automatically" = "自动总结长对话";
+"Near the context limit, replaces older messages with a summary. Off never summarizes: once a chat no longer fits, you get an error instead of a reply." = "接近上下文上限时，用摘要替换较早的消息。关闭后不再总结：对话超出上下文时，会显示错误而不是回复。";
 "The %@ this app runs is in Models > Media" = "本应用运行的 %@ 位于“模型 > 媒体”";
 "No in-app download. The app runs Supertonic 3, converted on your Mac." = "不支持应用内下载。本应用运行在你的 Mac 上转换的 Supertonic 3。";
 "Message" = "消息";

@@ -58,6 +58,7 @@ enum SettingsReset {
                 f("toolAutocorrect") { $0.toolAutocorrect = $1.toolAutocorrect },
                 f("quitKeepsRunning") { $0.quitKeepsRunning = $1.quitKeepsRunning },
                 f("restartOnCrash") { $0.restartOnCrash = $1.restartOnCrash },
+                f("autoSummarizeChats") { $0.autoSummarizeChats = $1.autoSummarizeChats },
             ]
 
         case .lanSharing:

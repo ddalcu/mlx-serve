@@ -734,6 +734,12 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
             try Task.checkCancellation()
             guard let current = session(sessionId) else { throw CancellationError() }
             let source = current.messages
+            // A chat that no longer fits then gets the server's refusal with its counts.
+            if let messages = ContextCompaction.unsummarized(
+                source, autoSummarize: appState.serverOptions.autoSummarizeChats, buildMessages: buildMessages) {
+                contextMeasurements.removeValue(forKey: sessionId)
+                return messages
+            }
             let raw = ContextCompaction.transcript(source)
             let sourceDigest = ContextCompaction.fingerprint(raw)
             func checkedSessionIndex() throws -> Int {
@@ -1101,6 +1107,22 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
         }
     }
 
+    /// With summaries off, a local chat overflows visibly instead of losing its oldest messages.
+    static func agentHistory(_ source: [ChatMessage], contextLength: Int, maxTokens: Int, serverPreprocess: Bool,
+                             autoSummarize: Bool, chatIsLocal: Bool) -> [[String: Any]] {
+        AgentEngine.buildAgentHistory(
+            messages: source,
+            contextLength: contextLength,
+            maxTokens: maxTokens,
+            buildMultimodalContent: { text, msg in
+                buildMultimodalContent(text: text, images: msg.images ?? [], videos: msg.videos ?? [],
+                                       audio: msg.audio ?? [], serverPreprocess: serverPreprocess)
+            },
+            historyImages: serverPreprocess,
+            trimToFit: autoSummarize || !chatIsLocal
+        )
+    }
+
     /// Agent loop: call model with tools (streaming), execute tool calls, feed results back, repeat.
     /// Stops when the model responds with content (no tool calls) or after 150 iterations.
     private func runAgentLoop(api: APIClient, sessionId: UUID, config turnConfig: TurnConfig,
@@ -1158,17 +1180,12 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
                 modelContextLength: server.chatModelInfo?.contextLength
             )
             let useServerPreprocess = wantsServerImagePreprocess
+            let autoSummarize = appState.serverOptions.autoSummarizeChats
+            let chatIsLocal = server.chatIsLocal
             let buildHistory: ([ChatMessage]) -> [[String: Any]] = { source in
-                AgentEngine.buildAgentHistory(
-                    messages: source,
-                    contextLength: contextLength,
-                    maxTokens: turnMax,
-                    buildMultimodalContent: { text, msg in
-                        Self.buildMultimodalContent(text: text, images: msg.images ?? [], videos: msg.videos ?? [],
-                                                    audio: msg.audio ?? [], serverPreprocess: useServerPreprocess)
-                    },
-                    historyImages: useServerPreprocess
-                )
+                Self.agentHistory(source, contextLength: contextLength, maxTokens: turnMax,
+                                  serverPreprocess: useServerPreprocess,
+                                  autoSummarize: autoSummarize, chatIsLocal: chatIsLocal)
             }
             let history = buildHistory(session(sessionId)?.messages ?? [])
             let userMsg = history.last { ($0["role"] as? String) == "user" }?["content"] as? String ?? ""
