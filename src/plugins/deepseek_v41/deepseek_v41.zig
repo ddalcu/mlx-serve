@@ -776,7 +776,8 @@ pub const Dec = struct {
     fn init(gpa: std.mem.Allocator, cfg: *const Config) !Dec {
         const nax = device.naxAvailable();
         // Without NAX the affine moe_up / moe_down lose to today's MoE kernels at every row count.
-        var d: Dec = .{ .in_proj = try dkern.in_proj.Kernels.build(), .idx_score = try dkern.idx_score.build(), .topk = try dkern.topk.Kernels.build(), .wq_b = try dkern.wq_b.build(), .attn = if (nax) try dkern.attn.build() else null, .wo_a = try dkern.wo_a.build(), .ffn_in = try dkern.ffn_in.build(), .moe_up = if (nax) try dkern.moe_up.build(cfg.dsv4_swiglu_limit) else null, .moe_fp4 = try dkern.moe_fp4.buildWith(cfg.dsv4_swiglu_limit, device.device().isM3Ultra() and moeM3Enabled(env.get(.MLX_SERVE_DSV41_MOE_M3))), .moe_down = if (nax) try dkern.moe_down.build() else null };
+        const m3_idx = !nax and device.device().isM3Ultra() and idxM3Enabled(env.get(.MLX_SERVE_DSV41_IDX_M3));
+        var d: Dec = .{ .in_proj = try dkern.in_proj.Kernels.build(), .idx_score = try dkern.idx_score.buildWith(m3_idx), .topk = try dkern.topk.Kernels.build(), .wq_b = try dkern.wq_b.build(), .attn = if (nax) try dkern.attn.build() else null, .wo_a = try dkern.wo_a.build(), .ffn_in = try dkern.ffn_in.build(), .moe_up = if (nax) try dkern.moe_up.build(cfg.dsv4_swiglu_limit) else null, .moe_fp4 = try dkern.moe_fp4.buildWith(cfg.dsv4_swiglu_limit, device.device().isM3Ultra() and moeM3Enabled(env.get(.MLX_SERVE_DSV41_MOE_M3))), .moe_down = if (nax) try dkern.moe_down.build() else null };
         errdefer d.deinit();
         try dkern.topk.probe(gpa, &d.topk.?, mlx.gpuStream());
         return d;
@@ -817,6 +818,10 @@ fn head8From(v: ?[*:0]const u8) bool {
 }
 
 fn moeM3Enabled(v: ?[*:0]const u8) bool {
+    return v == null or v.?[0] != '0';
+}
+
+fn idxM3Enabled(v: ?[*:0]const u8) bool {
     return v == null or v.?[0] != '0';
 }
 
@@ -4453,6 +4458,25 @@ fn indexerQWithNb(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, w: A, q: A,
     const ihd = c.dsv4_index_head_dim;
     const owner = m.latest(li, Dsv41Model.isOwner);
     const keys = try sc.keep(try st.layers[owner].idx_k.?.view(nb, sc.s));
+    const cand_src = c.dsv41_candidate_source;
+    const bs: usize = c.dsv41_candidate_block_size;
+    const n_blocks = (nb + bs - 1) / bs;
+    const kb: usize = c.dsv41_candidate_topk_blocks;
+    const k = @min(@as(usize, c.dsv4_index_topk), nb);
+
+    // Short-context bypass on M3 Ultra (non-exact): when total keys nb <= index_topk and all blocks fit
+    // in kb, every visible key is selected regardless of score; skip indexer matmul and topk completely.
+    if (!m.exact.on and m.trace == null and device.device().isM3Ultra() and idxM3Enabled(env.get(.MLX_SERVE_DSV41_IDX_M3)) and nb <= c.dsv4_index_topk and !(cand_src >= 0 and li == @as(usize, @intCast(cand_src)) and n_blocks > kb)) {
+        if (cand_src >= 0 and li == @as(usize, @intCast(cand_src))) sh.cand = none;
+        const lens_h = try sc.a.alloc(i32, L);
+        defer sc.a.free(lens_h);
+        for (lens_h, 0..) |*v, l| v.* = @intCast((p0 + l + 1) / r);
+        const cols = try sc.reshape(try sc.arange(0, nb), &.{ 1, ci(nb) });
+        if (lens_h[0] == nb) return try sc.broadcast(cols, &.{ ci(L), ci(nb) });
+        const lens_i = try sc.ints(lens_h, &.{ ci(L), 1 });
+        return try sc.where(try sc.op2(mlx.mlx_less, cols, lens_i), cols, try sc.i(-1));
+    }
+
     if (try indexerFused(sc, m, li, w, q, keys, p0, r, sh)) |picks| return picks;
     const wscale = 1.0 / @sqrt(@as(f32, @floatFromInt(ihd))) / @sqrt(@as(f32, @floatFromInt(ih)));
     const lens_h = try sc.a.alloc(i32, L);
@@ -4460,12 +4484,6 @@ fn indexerQWithNb(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, w: A, q: A,
     for (lens_h, 0..) |*v, l| v.* = @intCast((p0 + l + 1) / r);
     const lens_i = try sc.ints(lens_h, &.{ ci(L), 1 });
     const ninf = try sc.f(-std.math.inf(f32));
-
-    const cand_src = c.dsv41_candidate_source;
-    const bs: usize = c.dsv41_candidate_block_size;
-    const n_blocks = (nb + bs - 1) / bs;
-    const kb: usize = c.dsv41_candidate_topk_blocks;
-    const k = @min(@as(usize, c.dsv4_index_topk), nb);
 
     // Later index layers with compact int32 candidate block IDs score only the candidate blocks directly.
     if (cand_src >= 0 and li > @as(usize, @intCast(cand_src)) and sh.cand.ctx != null and mlx.mlx_array_dtype(sh.cand) == .int32) {
@@ -4528,7 +4546,7 @@ fn indexerQWithNb(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, w: A, q: A,
 /// `indexerQ` on the fused score and top-k kernels; null (nothing moved) where they decline. The candidate source's
 /// blocks then travel as ids `[L, kb]` i32, which only this path reads (the chain's are a bool mask).
 fn indexerFused(sc: *Scope, m: *Dsv41Model, li: usize, w: A, q: A, keys: A, p0: usize, r: usize, sh: *Shared) !?A {
-    if (m.trace != null) return null;
+    if (m.trace != null or m.exact.on) return null;
     const ks = &(m.dec.idx_score orelse return null);
     const kt = &(m.dec.topk orelse return null);
     const src = m.cfg.dsv41_candidate_source;

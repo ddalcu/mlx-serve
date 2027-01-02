@@ -311,3 +311,40 @@ Lossless server measurements (median tok/s, three prompts each; `zig-out-m3/loss
 Only a1/b1 used the same binary. All runs passed 11/11 short checks and 6/6 long retrievals; ready resident
 326,329,885,944 bytes. The first trial logged both projections at 30,720 slots (5120 -> 4608, 2304 -> 5120).
 The reserved E8M0 0xff NaN fix followed d1. These timings are exploratory, not evidence of a speedup.
+
+
+### Phase 4: non-NAX decode attention, batched attention, indexer gather, MoE GroupCost & DraftAhead (2026-12-18)
+
+Implemented the full M3 Ultra (non-NAX) decode specialization stack gated by `isM3Ultra()` with per-feature toggles
+(`MLX_SERVE_DSV41_ATTN_M3`, `MLX_SERVE_DSV41_IDX_M3`, `MLX_SERVE_DSV41_DRAFT_AHEAD`, `MLX_DSPARK_GROUP_MOE_MS`):
+
+1. **non-NAX `dec_attn_sg` (`kernels/dec_attn_sg.metal`, `decode/attn.zig`)**:
+   - 16 heads/TG (`TG=256`, 8 simdgroups), `KT=32` chunks, Q register-cached across chunks, double-buffered 8-key PV tiles,
+     runtime `K` in `meta[4]` (zero per-step Metal PSO JIT recompilation), minimal split counts at `R >= 4`.
+   - At `R <= 2` fuses through `dec_wo_a` + `dec_ffn_in`; at `R >= 3` routes through `dec_attn_sg -> attnMerge -> compiled .attn_out`
+     (ubench showed non-NAX scalar `dec_ffn_in` regresses +60 us at `R=6`: `192.6` vs `132.9 us`).
+   - Microbenchmark (`DSV41_DEC_UBENCH=1`, `K=512, R=6`): `94.2 -> 56.4 us` (1K), `99.8 -> 59.7 us` (32K), `103.7 -> 64.5 us` (128K), **1.61–1.67× faster**.
+2. **non-NAX `dec_attn_batched_sg` (`kernels/dec_attn_batched_sg.metal`) + MoE concave `GroupCost` (`spec/dflash/policy.zig`)**:
+   - Enables `can_batch_attn` on M3 Ultra (up to 8 states in one dispatch, runtime `k_max` in `slot_meta[32]`), eliminating per-slot
+     attention loops and concat overhead. Verified across unequal lengths, ring wrap, and `K=0` (`relRms 1.46e-3..2.13e-3`).
+   - Added concave MoE unique-expert saturation term `moe_ms * (1 - (250/256)^R)` to `GroupCost` on M3 Ultra.
+3. **non-NAX `dec_idx_score_sg` (`kernels/dec_idx_score_sg.metal`, `decode/idx_score.zig`) + `dec_topk` fusion + short-context bypass**:
+   - Restores `indexerFused` (`dec_idx_score_sg` FULL/GATHER -> `dec_topk` fused selection) on M3 Ultra, plus short-context
+     bypass when `nb <= index_topk` (skipping indexer GEMM + topk when all visible keys are selected).
+   - Microbenchmark (`DSV41_DEC_UBENCH=1`, `R=6`): 4K full `57.1 -> 19.1 us` (**2.99×**), 32K full `212.1 -> 88.9 us` (**2.39×**),
+     128K full `768.8 -> 317.2 us` (**2.42×**), 128K candidate-block gather `782.5 -> 54.7 us` (**14.31×**).
+   - 20-layer decode ubench (`layers 20..40`, `ctx=4096`): `R=1: 557.7 -> 549.5 us/layer`, `R=6: 1287.7 -> 1244.4 us/layer`; layer equivalence 38/38 passed.
+4. **DSpark `DraftAhead` async overlap & hybrid PLD tail extension (`spec/dspark.zig`, `generate/generator.zig`)**:
+   - Launches next-round greedy DSpark draft asynchronously via `dsparkDraftLaunch` right after `commitMain` to overlap with host
+     commit/streaming, and fills truncated DSpark verify slots with high-confidence (`suffix >= 3`) PLD continuations.
+
+**Verification & same-binary A/B (`--kv-quant off`, `zig-out-m3/lossless-opt/ab_long_summary.json`):**
+- `scripts/check-m3-profile.sh`: passed (generic `67.9 MB`, M3 profile `39.5 MB`, lint clean, M3 contracts **15/15** gates 1–4, 0 problems).
+- Both Lossless and 256GB-v3 passed **11/11** quality checks and **42K** needle retrieval.
+
+| Model / Arm (same binary, `kv-quant off`) | Text | Code | 4-stream agg | 42K prefill | 42K decode (180 tok) | Quality |
+|---|---:|---:|---:|---:|---:|---|
+| Lossless (new M3 opts OFF) | 110.0 | 97.5 | 115.05 | 1162.0 | 84.0 | 11/11 |
+| Lossless (new M3 opts ON) | 109.5 | **98.5** | **117.0** | 1162.0 | **87.0 (+3.6%)** | 11/11 |
+| 256GB-v3 (new M3 opts OFF) | 97.5 | 91.0 | 91.65 | 1015.0 | 76.5 | — |
+| 256GB-v3 (new M3 opts ON) | **99.0** | 91.0 | **102.1 (+11.4%)** | **1025.5** | **80.0 (+4.6%)** | **11/11** |

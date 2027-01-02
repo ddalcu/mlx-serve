@@ -295,6 +295,20 @@ pub fn priorCostMs(states: usize, rows: usize, base_ms: f32, per_state_ms: f32, 
     return base_ms + per_state_ms * @as(f32, @floatFromInt(states)) + per_row_ms * @as(f32, @floatFromInt(rows -| states));
 }
 
+/// Concave MoE unique-expert bandwidth term: `1 - (1 - k/E)^rows` for E=256 experts, k=6 active per row.
+/// Models how MoE active expert weight reads grow steeply at small batch sizes and saturate at wider batches.
+pub fn moeExpertFraction(rows: usize) f32 {
+    const keep: f32 = 250.0 / 256.0;
+    return 1.0 - std.math.pow(f32, keep, @as(f32, @floatFromInt(rows)));
+}
+
+/// GroupCost with optional concave MoE expert-saturation term (`moe_ms == 0` reduces to `priorCostMs`).
+pub fn priorCostMsMoe(states: usize, rows: usize, base_ms: f32, per_state_ms: f32, per_row_ms: f32, moe_ms: f32) f32 {
+    const lin = priorCostMs(states, rows, base_ms, per_state_ms, per_row_ms);
+    if (moe_ms <= 0) return lin;
+    return lin + moe_ms * moeExpertFraction(rows);
+}
+
 /// What a DSpark group round's verify costs: `base + per_state * states + per_row * (rows - states)` ms, one row a slot
 /// being the group's plain step. Fitted on an M5 Ultra (`DSV41_GROUP`); the M3 Ultra profile starts from the same shape
 /// and the initial scale is seeded from the machine's measured plain step (`seedFromPlain`), then refined by verify
@@ -305,10 +319,12 @@ pub const GroupCost = struct {
     const BASE: f32 = 12;
     const PER_STATE: f32 = 4.6;
     const PER_ROW: f32 = 4.4;
-    // M3 Ultra fit (`scripts/calibrate-dspark-cost.py`, 461 concurrent group-round samples): 14.960 / 6.114 / 2.757 ms.
+    // M3 Ultra MoE concave fit (concurrent group-round samples, states=2..4 rows=9..24):
+    // base + per_state*S + per_row*(R-S) + moe_ms*(1 - (250/256)^R).
     const M3_ULTRA_BASE: f32 = 14.96;
-    const M3_ULTRA_PER_STATE: f32 = 6.114;
-    const M3_ULTRA_PER_ROW: f32 = 2.757;
+    const M3_ULTRA_PER_STATE: f32 = 3.50;
+    const M3_ULTRA_PER_ROW: f32 = 1.20;
+    const M3_ULTRA_MOE_MS: f32 = 115.0;
 
     scale: f32 = 1,
     /// True once seeded from a measured plain step or a verify sample; later seeds never overwrite learned scale.
@@ -333,8 +349,15 @@ pub const GroupCost = struct {
         return envF32("MLX_DSPARK_PER_ROW", d);
     }
 
+    fn moeMs() f32 {
+        if (!offload.isM3Ultra()) return 0;
+        const str = @import("../../../../env.zig").span(.MLX_DSPARK_GROUP_MOE_MS) orelse return M3_ULTRA_MOE_MS;
+        const v = std.fmt.parseFloat(f32, str) catch return M3_ULTRA_MOE_MS;
+        return if (std.math.isFinite(v) and v >= 0) v else M3_ULTRA_MOE_MS;
+    }
+
     fn prior(states: usize, rows: usize) f32 {
-        return priorCostMs(states, rows, base(), perState(), perRow());
+        return priorCostMsMoe(states, rows, base(), perState(), perRow(), moeMs());
     }
 
     /// Seed the prior's machine scale from the model's measured plain step (the DSpark solo ladder's normalizer).
@@ -363,7 +386,8 @@ pub const GroupCost = struct {
         const fixed = base();
         const state_ms = perState();
         const row_ms = perRow();
-        for (states..MAX_GROUP_ROWS + 1) |r| out[r] = self.scale * priorCostMs(states, r, fixed, state_ms, row_ms);
+        const moe_ms = moeMs();
+        for (states..MAX_GROUP_ROWS + 1) |r| out[r] = self.scale * priorCostMsMoe(states, r, fixed, state_ms, row_ms, moe_ms);
         return out;
     }
 
@@ -785,6 +809,17 @@ test "GroupCost: seeds its prior scale from the measured plain step once, then v
     try testing.expectApproxEqAbs(@as(f32, 0.5), later.scale, 1e-4);
     try testing.expectApproxEqAbs(@as(f32, 18.0 + 5.0 * 2 + 1.4 * 2), priorCostMs(2, 4, 18.0, 5.0, 1.4), 1e-4);
     try testing.expectApproxEqAbs(@as(f32, 18.0 + 5.0 * 3), priorCostMs(3, 3, 18.0, 5.0, 1.4), 1e-4);
+}
+
+test "GroupCost: MoE concave saturation cost is monotone and sub-linear in rows" {
+    const c4 = priorCostMsMoe(4, 4, 14.96, 3.5, 1.2, 115.0);
+    const c12 = priorCostMsMoe(4, 12, 14.96, 3.5, 1.2, 115.0);
+    const c24 = priorCostMsMoe(4, 24, 14.96, 3.5, 1.2, 115.0);
+    try testing.expect(c12 > c4 and c24 > c12);
+    // Marginal cost per row decreases as unique experts saturate.
+    try testing.expect((c24 - c12) / 12.0 < (c12 - c4) / 8.0);
+    // moe_ms == 0 reduces identically to priorCostMs.
+    try testing.expectApproxEqAbs(priorCostMs(2, 6, 18.0, 5.0, 1.4), priorCostMsMoe(2, 6, 18.0, 5.0, 1.4, 0.0), 1e-5);
 }
 
 const WARM: f32 = 10;
