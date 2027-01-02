@@ -172,13 +172,14 @@ enum ToolCallDisplay {
         case "listFiles":
             if result.hasPrefix("No files found") { return "nothing found" }
             let truncated = result.contains("[... truncated at 200 entries]")
+            let stoppedEarly = result.contains("[... stopped after scanning ")
             let entries = result
                 .split(separator: "\n", omittingEmptySubsequences: true)
-                .filter { !$0.hasPrefix("[... truncated") }
+                .filter { !$0.hasPrefix("[... truncated") && !$0.hasPrefix("[... stopped after scanning ") }
             guard !entries.isEmpty else { return nil }
-            return truncated
-                ? "200+ files found"
-                : "\(entries.count) file\(entries.count == 1 ? "" : "s") found"
+            if truncated { return "200+ files found" }
+            if stoppedEarly { return "\(entries.count)+ files found" }
+            return "\(entries.count) file\(entries.count == 1 ? "" : "s") found"
         default:
             return nil
         }
