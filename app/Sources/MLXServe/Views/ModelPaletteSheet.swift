@@ -211,10 +211,7 @@ struct ModelPaletteSheet: View {
                                       by: delta, count: matches.count)
         select(index)
         if let index, matches.indices.contains(index) {
-            // GGUF versions of one model share a title; the detail tells them apart.
-            let row = matches[index]
-            let title = L10n.text(row.title), detail = L10n.text(row.detail)
-            AccessibilityNotification.Announcement(detail.isEmpty ? title : "\(title), \(detail)").post()
+            AccessibilityNotification.Announcement(matches[index].spokenLabel).post()
         }
         return .handled
     }
@@ -250,6 +247,12 @@ struct ModelPaletteSheet: View {
     }
 
     private func close() { appState.modelPalettePresented = false }
+}
+
+extension ModelPaletteRow {
+    var spokenLabel: String {
+        [author, L10n.text(title), L10n.text(detail)].filter { !$0.isEmpty }.joined(separator: ", ")
+    }
 }
 
 /// Equatable leaf row so moving the pointer only redraws the old and new

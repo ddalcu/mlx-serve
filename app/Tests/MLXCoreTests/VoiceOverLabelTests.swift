@@ -53,6 +53,29 @@ final class VoiceOverLabelTests: XCTestCase {
         XCTAssertTrue(tree.contains { label($0) == "You" }, "\(tree.map(label))")
     }
 
+    func testSavedTaskTranscriptNamesTheToolAndSystem() throws {
+        var result = ChatMessage(role: .system, content: "Done")
+        result.toolCallId = "call-1"
+        result.toolName = "readFile"
+        let saved = try JSONDecoder().decode(ChatMessage.self, from: JSONEncoder().encode(result))
+        let labels = try elements(MessageBubble(message: saved)).map(label)
+        XCTAssertTrue(labels.contains(L10n.format("Tool: %@", "readFile")))
+        XCTAssertFalse(labels.contains(L10n.text("Assistant")))
+
+        let system = ChatMessage(role: .system, content: "Notice")
+        XCTAssertTrue(try elements(MessageBubble(message: system)).map(label).contains(L10n.text("System")))
+    }
+
+    func testPaletteAnnouncementKeepsPublisherAndQuant() {
+        func spoken(_ publisher: String, _ detail: String) -> String {
+            ModelPaletteRow(tag: "local", title: "Qwen 3", author: publisher,
+                            detail: detail, section: "", searchText: "").spokenLabel
+        }
+        XCTAssertEqual(spoken("mlx-community", "Q4_K_M"), "mlx-community, Qwen 3, Q4_K_M")
+        XCTAssertNotEqual(spoken("mlx-community", "Q4_K_M"), spoken("other", "Q4_K_M"))
+        XCTAssertEqual(spoken("", ""), "Qwen 3")
+    }
+
     func testAGeneratedPictureIsNamedByItsPrompt() throws {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).png")
         let bitmap = try XCTUnwrap(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 4, pixelsHigh: 4, bitsPerSample: 8,
@@ -77,6 +100,13 @@ final class VoiceOverLabelTests: XCTestCase {
         let slider = try XCTUnwrap(tree.first { role($0) == "AXSlider" }, "\(tree.map(role))")
         XCTAssertEqual(read(slider, "accessibilityValueDescription") as? String
                        ?? read(slider, "accessibilityValue") as? String, "0:00 of 1:30")
+    }
+
+    func testSeekSliderEndsAtTheDurationOfASubsecondClip() throws {
+        let tree = try elements(Color.red.frame(width: 200, height: 20)
+            .seekAccessibility(AudioClipPlayer(), path: "/tmp/short.wav", total: 0.5))
+        let slider = try XCTUnwrap(tree.first { role($0) == "AXSlider" })
+        XCTAssertEqual(read(slider, "accessibilityMaxValue") as? Double, 0.5)
     }
 
     func testMovingTheSeekBarUpdatesItsPositionAtOnce() throws {

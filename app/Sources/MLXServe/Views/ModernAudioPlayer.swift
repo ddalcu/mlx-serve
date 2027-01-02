@@ -608,11 +608,13 @@ private struct SeekSlider: View {
     var body: some View {
         // `elapsed` is not published, so the position is re-read while VoiceOver is on.
         TimelineView(.periodic(from: .now, by: voiceOver ? 1 : 3600)) { _ in
-            let now = player.loadedPath == path ? player.elapsed : 0
-            Slider(value: Binding(get: { player.loadedPath == path ? min(player.elapsed, total) : 0 }, set: { player.seek(to: $0); player.objectWillChange.send() }),
-                   in: 0...max(total, 1), step: min(5, max(total, 1))) { Text(L10n.text("Seek")) }
-                .accessibilityValue(L10n.format("%1$@ of %2$@", AudioClipPlayer.clock(now), AudioClipPlayer.clock(total)))
-                .disabled(path.isEmpty || player.loadedPath != path || total <= 0)
+            let duration = total.isFinite && total > 0 ? total : 0
+            let bound = duration > 0 ? duration : 1
+            let now = player.loadedPath == path ? min(player.elapsed, duration) : 0
+            Slider(value: Binding(get: { player.loadedPath == path ? min(player.elapsed, duration) : 0 }, set: { player.seek(to: $0); player.objectWillChange.send() }),
+                   in: 0...bound, step: min(5, bound)) { Text(L10n.text("Seek")) }
+                .accessibilityValue(L10n.format("%1$@ of %2$@", AudioClipPlayer.clock(now), AudioClipPlayer.clock(duration)))
+                .disabled(path.isEmpty || player.loadedPath != path || duration == 0)
         }
     }
 }

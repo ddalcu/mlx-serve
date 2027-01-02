@@ -4636,6 +4636,19 @@ struct MessageBubble: View {
         }
     }
 
+    private var spokenAuthor: String {
+        // Saved task transcripts include tool results as system messages.
+        if message.toolCallId != nil {
+            guard let name = message.toolName, !name.isEmpty else { return L10n.text("Result") }
+            return L10n.format("Tool: %@", name)
+        }
+        switch message.role {
+        case .user: return L10n.text("You")
+        case .assistant: return L10n.text("Assistant")
+        case .system: return L10n.text("System")
+        }
+    }
+
     private var messageBody: some View {
         HStack(alignment: .top, spacing: 10) {
             if message.role == .user { Spacer(minLength: 60) }
@@ -4838,7 +4851,7 @@ struct MessageBubble: View {
             .frame(maxWidth: .infinity,
                    alignment: message.role == .user ? .trailing : .leading)
             .accessibilityElement(children: .contain)
-            .accessibilityLabel(L10n.text(message.role == .user ? "You" : "Assistant"))
+            .accessibilityLabel(spokenAuthor)
         }
         .onAppear { longTurnExpanded = foldStore?.isExpanded(message.id) ?? false }
         // Hover must cover the transparent action row too, or it vanishes as
