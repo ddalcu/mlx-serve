@@ -54,7 +54,6 @@ If one Mac has already processed a long prompt, another can reuse that work. Sha
 - **Spend less time waiting for code.** Muse Glimmer 1.5 generated code about **4× faster** with its DFlash2 assistant. In a separate test on an M5 Ultra, Qwen3.6 27B on MLX delivered **28% more tokens per second** across five file edits with multi-token prediction.
 - **Pick up where you left off.** The video editor restores your saved prompt when you reopen the app. Long chats start their next reply sooner, and histories full of photos, video, or audio use less memory.
 - **Stay in control of agents.** Stop ends the running command. The sandbox keeps earlier folders accessible when you switch projects and refuses to launch commands or terminals if it can't open the selected folder.
-- **Long chats** in the app can keep every message: turn off Settings → Server → “Summarize long chats automatically”, and a chat that outgrows the context shows an error instead of being summarized.
 - **See progress as the model thinks.** Token counts update during reasoning. The app also stays more responsive during voice chats, while browsing models, and as long replies come in.
 - **Download with confidence.** Cancelling a download keeps the models you already have. Interrupted downloads no longer leave half-installed models behind.
 - **Safer sharing by default.** Unapproved websites can't use your server, network clients can't use your saved provider keys, and unattended agents stay inside their working folders.
