@@ -40,6 +40,7 @@ fn addLib(b: *std.Build, version: []const u8, slice: Slice) void {
     // member named 'mas'/...").
     ios_options.addOption(bool, "mas", true);
     ios_options.addOption(bool, "llama_engine", false);
+    ios_options.addOption(bool, "m3_ultra", false);
     ios_options.addOption([]const u8, "mlx_c_version", "unknown");
     ios_options.addOption([]const u8, "llama_tag", "unknown");
     ios_options.addOption([]const u8, "git_sha", "");

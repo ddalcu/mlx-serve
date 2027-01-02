@@ -19,7 +19,16 @@ const denied = [_][]const u8{ "src/mlx/", "src/engines/", "src/host/", "src/kern
 /// Zig caches the configure phase: every input the scan reads is declared, so a new plugin folder, a changed
 /// `config.zig` closure, a new fixture or a deleted registry re-runs it. `units`: the main graph builds `-Dunits`.
 /// Returns the registered plugins' names.
-pub fn generate(b: *std.Build, units: bool) []const []const u8 {
+pub fn m3ProfileNames(a: std.mem.Allocator, names: []const []const u8) []const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    for (names) |n| {
+        if (std.mem.eql(u8, n, "deepseek_v4") or std.mem.eql(u8, n, "deepseek_v41")) out.append(a, n) catch @panic("OOM");
+    }
+    return out.items;
+}
+
+pub fn generate(b: *std.Build, units: bool, m3_only: bool) []const []const u8 {
+    if (m3_only and !units) std.process.fatal("-Dtarget-m3ultra requires -Dunits (the default on macOS)", .{});
     const a = b.allocator;
     const io = b.graph.io;
     const root = b.root.root_dir.handle;
@@ -51,7 +60,14 @@ pub fn generate(b: *std.Build, units: bool) []const []const u8 {
         m.* = std.mem.indexOf(u8, text, ".kind = .media") != null;
     }
     const full = renderFull(a, split.plugins, split.templates, jsons.items) catch @panic("OOM");
-    const facade = renderFacade(a, units, split.plugins, in_config, jsons.items) catch @panic("OOM");
+    var f_plugins: std.ArrayList([]const u8) = .empty;
+    var f_config: std.ArrayList(bool) = .empty;
+    for (split.plugins, in_config) |n, c| {
+        if (m3_only and !(std.mem.eql(u8, n, "deepseek_v4") or std.mem.eql(u8, n, "deepseek_v41"))) continue;
+        f_plugins.append(a, n) catch @panic("OOM");
+        f_config.append(a, c) catch @panic("OOM");
+    }
+    const facade = renderFacade(a, units, f_plugins.items, f_config.items, jsons.items) catch @panic("OOM");
     const test_core = renderTestCore(a, split.plugins, is_media, split.templates) catch @panic("OOM");
     const test_core_llama = renderTestCoreLlama(a, split.plugins, is_media) catch @panic("OOM");
     const test_media = renderTestMedia(a, split.plugins, is_media) catch @panic("OOM");

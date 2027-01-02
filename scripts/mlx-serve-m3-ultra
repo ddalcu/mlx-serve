@@ -1,0 +1,146 @@
+#!/bin/sh
+# mlx-serve M3 Ultra 512 GiB single-model launcher (profile build, watchdog restart).
+#
+#   mlx-serve-m3-ultra start [port] [extra args]   start under watchdog (idempotent)
+#   mlx-serve-m3-ultra stop                        stop the watchdog and its child
+#   mlx-serve-m3-ultra status                      show state and /v1/models
+#   mlx-serve-m3-ultra fg [port] [extra args]      run in the foreground (no watchdog)
+#   mlx-serve-m3-ultra watch [port] [extra args]   run the restart loop in the foreground
+#
+# Environment:
+#   MLX_REPO (default ~/mlx-serve-m3), MLX_BIN (default $MLX_REPO/zig-out-m3/bin/mlx-serve)
+#   MLX_MODEL (default .../DeepSeek-V4.1-Flash-1214-MLX-256GB-v3), MLX_MODEL_DIR
+#   MLX_PORT (default 8080), MLX_PIDFILE (default ~/.mlx-serve-m3.pid),
+#   MLX_LOG (default ~/mlx-serve-m3.log), MLX_RESTART_DELAY (default 3)
+#   MLX_KV_QUANT (default 8), MLX_MAX_CONCURRENT (default 4),
+#   MLX_PREFIX_CACHE_ENTRIES (default 32), MLX_PREFIX_CACHE_DISK (default 1),
+#   MLX_EXTRA_ARGS (optional extra flags), MLX_WARMUP_FULL=1 (adds --warmup-full)
+#   MLX_SERVE_DSV41_ENGRAM_LRU_MB is left to the profile default (16 GiB) unless the caller sets it.
+
+REPO=${MLX_REPO:-$HOME/mlx-serve-m3}
+BIN=${MLX_BIN:-$REPO/zig-out-m3/bin/mlx-serve}
+MODEL=${MLX_MODEL:-$HOME/.mlx-serve/models/botdevhq/DeepSeek-V4.1-Flash-1214-MLX-256GB-v3}
+MODEL_DIR=${MLX_MODEL_DIR:-$HOME/.mlx-serve/models}
+PIDFILE=${MLX_PIDFILE:-$HOME/.mlx-serve-m3.pid}
+LOG=${MLX_LOG:-$HOME/mlx-serve-m3.log}
+PORT=${MLX_PORT:-8080}
+RESTART_DELAY=${MLX_RESTART_DELAY:-3}
+KV=${MLX_KV_QUANT:-8}
+EXTRA=${MLX_EXTRA_ARGS:-}
+
+args() {
+	printf "%s\n" \
+		--model "$MODEL" --serve --port "$PORT" --host 0.0.0.0 \
+		--log-level info --model-dir "$MODEL_DIR" --metrics \
+		--pld --pld-draft-len 5 --pld-key-len 3 --dspark --no-w8a8 \
+		--max-concurrent "${MLX_MAX_CONCURRENT:-4}" \
+		--kv-quant "$KV" \
+		--prefix-cache-entries "${MLX_PREFIX_CACHE_ENTRIES:-32}" \
+		--prefix-cache-disk "${MLX_PREFIX_CACHE_DISK:-1}" \
+		$EXTRA \
+		${MLX_WARMUP_FULL:+--warmup-full} \
+		"$@"
+}
+
+run_child() {
+	cd "$REPO" || exit 1
+	export PATH=/opt/homebrew/bin:/opt/homebrew/sbin:$PATH
+	if [ ! -x "$BIN" ]; then
+		echo "[mlx-serve-m3-ultra] binary not found: $BIN (build with: cd $REPO && zig build -Doptimize=ReleaseFast -Dtarget-m3ultra --prefix zig-out-m3)" >&2
+		return 1
+	fi
+	# shellcheck disable=SC2046
+	exec "$BIN" $(args "$@")
+}
+
+running() { [ -s "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null; }
+
+port_busy() { lsof -nP -iTCP:"$PORT" -sTCP:LISTEN >/dev/null 2>&1; }
+
+watch_loop() {
+	child=""
+	stop=0
+	trap 'stop=1; if [ -n "$child" ]; then kill "$child" 2>/dev/null || true; fi' TERM INT
+	while [ "$stop" -eq 0 ]; do
+		( run_child "$@" ) &
+		child=$!
+		wait "$child"
+		rc=$?
+		child=""
+		[ "$stop" -ne 0 ] && break
+		echo "[mlx-serve-m3-ultra] child exited rc=$rc; restarting in ${RESTART_DELAY}s at $(date)" >>"$LOG"
+		sleep "$RESTART_DELAY"
+	done
+}
+
+cmd=${1:-status}
+shift 2>/dev/null || true
+# __watch is the internal supervisor mode used by start.
+if [ "$cmd" = "__watch" ]; then
+	PORT=${1:-$PORT}
+	shift 2>/dev/null || true
+	watch_loop "$@"
+	exit $?
+fi
+if [ "$cmd" = "__child" ]; then
+	PORT=${1:-$PORT}
+	shift 2>/dev/null || true
+	run_child "$@"
+	exit $?
+fi
+if [ -n "$1" ] && [ "$1" -eq "$1" ] 2>/dev/null; then PORT=$1; shift; fi
+
+case $cmd in
+start)
+	if running; then echo "already running (pid $(cat "$PIDFILE"), port $PORT)"; exit 0; fi
+	if port_busy; then echo "port $PORT is already in use" >&2; exit 1; fi
+	mkdir -p "$(dirname "$LOG")"
+	printf '\n=== mlx-serve-m3-ultra start %s (port %s) ===\n' "$(date)" "$PORT" >>"$LOG"
+	nohup "$0" __watch "$PORT" "$@" </dev/null >>"$LOG" 2>&1 &
+	echo $! >"$PIDFILE"
+	echo "starting mlx-serve-m3-ultra on 0.0.0.0:$PORT (watchdog pid $(cat "$PIDFILE")) log $LOG"
+	i=0
+	while [ "$i" -lt 180 ]; do
+		if ! running; then echo "start failed (watchdog exited):" >&2; tail -20 "$LOG" >&2; rm -f "$PIDFILE"; exit 1; fi
+		if curl -sf -m 3 "http://127.0.0.1:$PORT/v1/models" >/dev/null 2>&1; then
+			curl -s -m 5 "http://127.0.0.1:$PORT/v1/models" | python3 -c 'import json,sys; d=json.load(sys.stdin)["data"][0]; print("ready:", d["id"], d["state"], round(d.get("bytes_resident",0)/1e9,1), "GB resident")'
+			exit 0
+		fi
+		sleep 1
+		i=$((i + 1))
+	done
+	echo "started but /v1/models not ready yet (see $LOG)" >&2
+	exit 1
+	;;
+stop)
+	if running; then
+		p=$(cat "$PIDFILE")
+		kill "$p" 2>/dev/null || true
+		i=0
+		while kill -0 "$p" 2>/dev/null && [ "$i" -lt 30 ]; do sleep 1; i=$((i + 1)); done
+		kill -9 "$p" 2>/dev/null || true
+		echo stopped
+	else
+		echo "not running"
+	fi
+	rm -f "$PIDFILE"
+	;;
+status)
+	if running; then
+		echo "running (watchdog pid $(cat "$PIDFILE"), port $PORT)"
+		curl -s -m 5 "http://127.0.0.1:$PORT/v1/models" | python3 -c 'import json,sys; d=json.load(sys.stdin)["data"][0]; print(d["id"], d["state"], round(d.get("bytes_resident",0)/1e9,1), "GB resident")' 2>/dev/null || true
+	else
+		echo "not running"
+	fi
+	;;
+fg)
+	run_child "$@"
+	;;
+watch)
+	watch_loop "$@"
+	;;
+*)
+	echo "usage: $0 start|stop|status|fg|watch [port] [extra args]" >&2
+	exit 2
+	;;
+esac

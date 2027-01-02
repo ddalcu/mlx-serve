@@ -1833,6 +1833,7 @@ pub fn main(init: std.process.Init) !void {
     defer _ = mlx.mlx_string_free(ver);
     try mlx.check(mlx.mlx_version(&ver));
     log.info("mlx-serve {s} (MLX {s})\n", .{ display_version, mlx.mlx_string_data(ver) });
+    if (comptime build_options.m3_ultra) log.info("Build profile: m3-ultra (llama.cpp/ANE excluded, NAX disabled)\n", .{});
 
     // Echo the resolved arguments — makes drafter/target mismatches obvious
     // from the log without having to scroll through the whole launch line in

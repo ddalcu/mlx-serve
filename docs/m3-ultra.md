@@ -80,7 +80,12 @@ without changing the model or the generic build.
 **Goal:** make the fork a lean, reproducible M3 Ultra 512 GB engine that upstream can review and merge.
 
 - Build profile (`-Dtarget-m3ultra` or equivalent) trimming unused M5-NAX/ANE/media code paths from the binary
-  while keeping the generic build as the default.
+  while keeping the generic build as the default. Implemented as `zig build -Doptimize=ReleaseFast -Dtarget-m3ultra
+  --prefix zig-out-m3`: the server facade/units are restricted to the `deepseek_v4` and `deepseek_v41` plugins, the
+  embedded llama.cpp library and ANE ObjC bridge are not linked, and the startup log and profile checks document it as the M3 target (NAX probes false on M3 hardware).
+  The binary is built and load-tested with `scripts/check-m3-profile.sh`; `scripts/mlx-serve-m3-ultra` wraps the
+  profile binary with a watchdog restart loop (the server is left at its normal resident footprint and started
+  directly, so the watchdog owns the child PID).
 - Single-model resident fast path: startup kernel/pool warmup, persistent caches, memory-pressure resilience,
   automatic restart/watchdog integration in the launch wrapper.
 - Reproducible benchmark suite and CI matrix (generic build + M3 profile), docs (this file + README/flag docs),
@@ -91,6 +96,29 @@ without changing the model or the generic build.
 - Measured startup time, RSS/wired memory, and binary size improvements recorded; benchmark table reproducible
   by one command.
 - Upstream PR opened with only generic-safe, profile-gated changes.
+
+### Phase 3 implementation notes
+
+- Launcher: `scripts/mlx-serve-m3-ultra start|stop|status|fg|watch` (install as `~/bin/mlx-serve-m3-ultra`).
+  `start` spawns a supervisor loop that restarts the server after a crash/exit; `stop` terminates both, and
+  `MLX_WARMUP_FULL=1` adds `--warmup-full` for a model whose first load should complete the whole warm plan.
+  `MLX_SERVE_DSV41_ENGRAM_LRU_MB` stays unset by default so the `m3-ultra-512` profile default (16 GiB) applies.
+- Profile check: `scripts/check-m3-profile.sh` builds both binaries, verifies `--version`/`--help`, asserts the
+  profile binary is smaller than generic, runs lint and the targeted profile tests. The same steps run in
+  `.github/workflows/m3-profile.yml`.
+
+### Measured results (2026-12-18, mac512 under co-tenant load)
+
+| Build | decode text/code (tok/s) | prefill 10.5k (tok/s) | prefill 42k (tok/s) | 4-way aggregate | quality | needle |
+|---|---|---|---|---|---|---|
+| base `c68bdd41` | 97.5 / 81.5 | 243 | 224 | 104.1 | 11/11 | pass |
+| Phase 1 `5ba198a0` | 98.0 / 91.0 | 231 | 220 | 104.8 | 11/11 | pass |
+| Phase 2b (non-NAX `qmm_mv`, T-typed MMA + post-MMA scale), profile build | 98.0 / 91.0 | 815 | 952 | 99.4 | 11/11 | pass |
+
+The Phase 2 prefill improvement is 3.5–4.3× over Phase 1; decode and 4-way numbers are still limited by the
+co-tenant `mlx_lm.server` (Llama-3.1-70B-4bit) and screen sharing, so the clean-machine targets remain pending.
+Profile binary size: 66.8 MB generic → 38.0 MB `-Dtarget-m3ultra` (2026-12-18, ReleaseFast). Cold start to
+`/v1/models` ready: 28 s (warmup 2.25 s, 245.7 GB resident, same as Phase 1).
 
 ## Measurement protocol (mac512)
 

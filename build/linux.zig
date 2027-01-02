@@ -40,6 +40,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     build_options.addOption(bool, "ios", false);
     build_options.addOption(bool, "units", units);
     build_options.addOption(bool, "llama_engine", true);
+    build_options.addOption(bool, "m3_ultra", false);
     // The corpus replay and benchmark tests run tens of seconds in Debug (#639), so
     // `zig build test` skips them and `zig build test -Dslow-tests` runs them.
     build_options.addOption(bool, "slow_tests", b.option(bool, "slow-tests", "Also run the slow corpus-replay and benchmark tests") orelse false);
