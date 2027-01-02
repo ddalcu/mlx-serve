@@ -28,7 +28,7 @@ struct GenerationDefaultsRows: View {
                     Text("All parameters").font(.app(.body))
                     Text(L10n.format("Off: %@ · On: custom value", L10n.text(inheritance))
                          + (allowsForce ? L10n.text(" · Force: ignore client override") : ""))
-                        .font(.app(.caption2)).foregroundStyle(.secondary)
+                        .font(.app(.explainer)).foregroundStyle(.secondary)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 GenerationModeSwitch(value: profile.mode(fields: fields), allowsForce: allowsForce,
@@ -86,7 +86,7 @@ struct GenerationParameterRow: View {
                  + Text(" · ").font(.app(.caption)).foregroundColor(.secondary)
                  + Text(verbatim: field.parameterName).font(.app(.caption).monospaced()).foregroundColor(.secondary))
                 Text(verbatim: field.help)
-                    .font(.app(.caption2)).foregroundStyle(.secondary)
+                    .font(.app(.explainer)).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -283,7 +283,7 @@ struct GlobalGenerationDefaultsView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text("Defaults for app chats and external API clients. Model rules override global rules. Applies to the next request.")
-                .font(.app(.caption)).foregroundStyle(.secondary)
+                .font(.app(.explainer)).foregroundStyle(.secondary)
             GenerationDefaultsRows(profile: $profile, inheritance: "Model default")
                 .disabled(!loaded)
             if let error {

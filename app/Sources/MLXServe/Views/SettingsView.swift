@@ -192,7 +192,7 @@ struct SettingsView: View {
 
         SettingsSection(
             category: .voice,
-            subtitle: "Your wake phrase and voice for hands-free mode, and how meeting transcripts start, stop and get their notes."
+            subtitle: "How the app listens and speaks: wake phrase, voice, dictation and meeting transcripts."
         ) {
             WakePhraseSectionContent()
             VoiceSilenceRow(timeout: $appState.serverOptions.voiceSilenceTimeout)
@@ -590,9 +590,9 @@ private struct RestartBanner: View {
                 .foregroundStyle(.orange)
             VStack(alignment: .leading, spacing: 2) {
                 Text(L10n.text("Some changes require a server restart"))
-                    .font(.app(.subheadline).weight(.semibold))
+                    .font(.app(.rowTitle).weight(.semibold))
                 Text(L10n.text("Click Restart Now to apply, or Discard to revert the unsaved server-launch fields."))
-                    .font(.app(.caption))
+                    .font(.app(.explainer))
                     .foregroundStyle(.secondary)
             }
             Spacer()
@@ -700,7 +700,7 @@ private struct SettingsSection<Content: View>: View {
                         SettingsEngineBadges(engines: category.applicableEngines)
                     }
                     Text(L10n.text(subtitle))
-                        .font(.app(.caption))
+                        .font(.app(.explainer))
                         .foregroundStyle(.secondary)
                 }
             }
@@ -935,7 +935,7 @@ private struct ModelFoldersSectionContent: View {
                 Text(unavailable
                      ? L10n.format("That folder isn't reachable right now, so downloads are going to %@ instead.", ModelRoots.builtInRoot)
                      : L10n.text(Self.defaultExplainer))
-                    .font(.app(.caption2))
+                    .font(.app(.explainer))
                     .foregroundStyle(unavailable ? .orange : .secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -1006,7 +1006,7 @@ private struct ModelFoldersSectionContent: View {
                     }
                 }
                 Text(L10n.text(Self.explainer))
-                    .font(.app(.caption2))
+                    .font(.app(.explainer))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -1049,7 +1049,7 @@ private struct LanSharingSectionContent: View {
             VStack(alignment: .leading, spacing: 4) {
                 Label("Over your network", systemImage: "network").font(.app(.headline)).padding(.top, 8)
                 Text("Any machine on your network, Mac or Linux, can take whole jobs: a chat, a picture, a storyboard shot. It works over Wi-Fi or Ethernet, and each machine works on its own.")
-                    .font(.app(.caption)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    .font(.app(.explainer)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
         }
         if let m = meta["lanShareEnabled"] {
@@ -1102,7 +1102,7 @@ private struct LanSharingSectionContent: View {
         SearchableRow(searchText: ["Privacy", Self.privacyNote],
                       separatorGap: nil) {
             Text(L10n.text(Self.privacyNote))
-                .font(.app(.caption))
+                .font(.app(.explainer))
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(.top, 4)
@@ -1119,7 +1119,7 @@ private struct LanSharingSectionContent: View {
         return VStack(alignment: .leading, spacing: 4) {
             if names.isEmpty {
                 Text(L10n.text("No local models yet — download one first."))
-                    .font(.app(.caption))
+                    .font(.app(.explainer))
                     .foregroundStyle(.tertiary)
             }
             ForEach(names, id: \.self) { name in
@@ -1185,7 +1185,7 @@ private struct ThunderboltClusterSectionContent: View {
             VStack(alignment: .leading, spacing: 4) {
                 Label("Thunderbolt pair", systemImage: "bolt.horizontal.fill").font(.app(.headline)).padding(.top, 12)
                 Text("Two Macs joined by a Thunderbolt 5 cable work on the same job together: one video made faster, or a chat model too big for one Mac. Only the two Macs on the cable take part.")
-                    .font(.app(.caption)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    .font(.app(.explainer)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
         }
         SearchableRow(searchText: ["Pair", "Join", "Thunderbolt"], separatorGap: nil) {
@@ -1242,7 +1242,7 @@ private struct ThunderboltClusterSectionContent: View {
             case .off:
                 status(L10n.text("Thunderbolt pairing is turned off on this Mac."), "bolt.slash", .secondary)
                 Text("To turn it on, on both Macs: shut down, then hold the power button until Options appears and open it. Choose Utilities ▸ Terminal, type rdma_ctl enable, press Return, and restart.")
-                    .font(.app(.caption2)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    .font(.app(.explainer)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             case .noCable:
                 if unplugged.isEmpty {
                     status(L10n.text("Connect the other Mac to this one with a Thunderbolt 5 cable."), "cable.connector", .secondary)
@@ -1257,7 +1257,7 @@ private struct ThunderboltClusterSectionContent: View {
                     status(L10n.format("%@ is waiting to pair with this Mac.", leader), "bolt.horizontal.circle", .accentColor)
                     if !haveIt {
                         Text(L10n.format("It runs %@, which this Mac doesn't have. Download the same model here to join.", model))
-                            .font(.app(.caption)).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                            .font(.app(.explainer)).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
                     }
                     HStack(spacing: 12) {
                         Button { pairing { await ThunderboltPairing.join(appState: appState, ports: ports) } } label: {
@@ -1273,7 +1273,7 @@ private struct ThunderboltClusterSectionContent: View {
                     leadControls
                 }
                 Text("The first time, macOS asks for your password to set up the cable. It stays set up after restarts.")
-                    .font(.app(.caption2)).foregroundStyle(.secondary)
+                    .font(.app(.explainer)).foregroundStyle(.secondary)
             case .reconnect(let role):
                 status(L10n.text("Paired, but the cable needs setting up again after a restart."), "arrow.triangle.2.circlepath", .orange)
                 Button { pairing { await ThunderboltPairing.reconnect(role, appState: appState, ports: ports) } } label: {
@@ -1328,7 +1328,7 @@ private struct ThunderboltClusterSectionContent: View {
         let models = pairable
         if models.isEmpty {
             Text("A pair runs MiniMax-H3 (video), or Qwen3.8-Flash-Next or DeepSeek-V4.1 (chat). Download one on both Macs to use it.")
-                .font(.app(.caption)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                .font(.app(.explainer)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         } else {
             HStack(spacing: 8) {
                 Text("Use the pair for").font(.app(.caption))
@@ -1354,7 +1354,7 @@ private struct ThunderboltClusterSectionContent: View {
                 .buttonStyle(.link)
             }
             Text("This Mac leads and restarts its server; then click Join on the other Mac. Both need the same model.")
-                .font(.app(.caption2)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                .font(.app(.explainer)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }
     }
 
@@ -1386,7 +1386,7 @@ private struct ThunderboltClusterSectionContent: View {
             Text(L10n.format("About %@ on this Mac and %@ on %@.",
                              MemoryInfo.format(share.here), MemoryInfo.format(share.there), otherName))
         }
-        .font(.app(.caption2)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        .font(.app(.explainer)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
     }
 
     private var unpairButton: some View {
@@ -1603,17 +1603,17 @@ private struct ClusterMapView: View {
                 }
                 if let together {
                     Text(verbatim: together)
-                        .font(.app(.caption)).foregroundStyle(.secondary)
+                        .font(.app(.explainer)).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 Divider()
-                Text("On your network").font(.app(.caption).weight(.semibold)).foregroundStyle(.secondary)
+                Text("On your network").font(.app(.explainer).weight(.semibold)).foregroundStyle(.secondary)
                 let peers = networkMachines
                 if peers.isEmpty {
                     Text(appState.serverOptions.lanDiscoverEnabled
                          ? L10n.text("No other machines found yet. They show up here when they share models.")
                          : L10n.text("Turn on finding network models below to see your other machines."))
-                        .font(.app(.caption)).foregroundStyle(.secondary)
+                        .font(.app(.explainer)).foregroundStyle(.secondary)
                 } else {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(alignment: .top, spacing: 20) {
@@ -1727,7 +1727,7 @@ private struct VideoClusterAdviceRow: View {
         let advice = ClusterVideoAdvice.of(cluster)
         VStack(alignment: .leading, spacing: 4) {
             Label {
-                Text(verbatim: advice.text(worker: cluster.workerName)).font(.app(.caption))
+                Text(verbatim: advice.text(worker: cluster.workerName)).font(.app(.explainer))
             } icon: {
                 Image(systemName: { if case .tooSlow = advice { return "tortoise" } else { return "bolt.horizontal" } }())
                     .foregroundStyle({ if case .tooSlow = advice { return Color.orange } else { return Color.accentColor } }())
@@ -1862,7 +1862,7 @@ private struct ProvidersSectionContent: View {
         VStack(alignment: .leading, spacing: 8) {
             if formState.providerEntries.isEmpty {
                 Text(L10n.text("No providers yet."))
-                    .font(.app(.caption))
+                    .font(.app(.explainer))
                     .foregroundStyle(.tertiary)
             }
             ForEach($formState.providerEntries) { $entry in
@@ -1890,7 +1890,7 @@ private struct ProvidersSectionContent: View {
                 Text(L10n.text(saveError)).font(.app(.caption)).foregroundStyle(.red)
             }
             Text(L10n.text("Keys are stored in plain text in ~/.mlx-serve/providers.json. Prefer an environment variable name for a shared machine. Provider models are never shared over the LAN."))
-                .font(.app(.caption))
+                .font(.app(.explainer))
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
@@ -2216,7 +2216,7 @@ private struct ServerSectionContent: View {
 
                 if appState.startupModelMode == .lastUsed {
                     Text(L10n.text("Resolved each time the app starts, so it keeps up as you switch models."))
-                        .font(.app(.caption2))
+                        .font(.app(.explainer))
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.trailing)
                         .fixedSize(horizontal: false, vertical: true)
@@ -2492,7 +2492,7 @@ private struct ContextSizeRow: View {
                     }
                 }
                 Text(L10n.text(ContextSizeDisplay.helpText))
-                    .font(.app(.caption2))
+                    .font(.app(.explainer))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
 
@@ -2568,7 +2568,7 @@ private struct SpecDecodeSectionContent: View {
         let pldUsable = appState.serverOptions.enablePLD && !drafterActive
 
         Text(L10n.text("Drafters are chosen per model: Model Settings, Speculation."))
-            .font(.app(.caption2))
+            .font(.app(.explainer))
             .foregroundStyle(.secondary)
         if let m = meta["enablePLD"] {
             let explainer = drafterActive
@@ -2762,7 +2762,7 @@ private struct PerformanceSectionContent: View {
                     }
                     if server.residentChatModel?.engine.isMlxPath == true, let b = server.batching, appState.serverOptions.batchedDecode {
                         Text(L10n.text(b.label))
-                            .font(.app(.caption))
+                            .font(.app(.explainer))
                             .foregroundStyle(b.supported ? .secondary : Color.orange)
                     }
                 }
@@ -2957,7 +2957,7 @@ private struct NeuralEngineSectionContent: View {
                         .toggleStyle(.switch)
                     if let caution = AnePrefillAdvice.liveCaution {
                         Text(L10n.text(caution))
-                            .font(.app(.caption2))
+                            .font(.app(.explainer))
                             .foregroundStyle(.orange)
                             .multilineTextAlignment(.trailing)
                             .fixedSize(horizontal: false, vertical: true)
@@ -3125,7 +3125,7 @@ private struct EngineGroup<Content: View>: View {
             VStack(alignment: .leading, spacing: 14) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(name).font(.app(.headline))
-                    Text(L10n.text(blurb)).font(.app(.caption2)).foregroundStyle(.secondary)
+                    Text(L10n.text(blurb)).font(.app(.explainer)).foregroundStyle(.secondary)
                 }
                 VStack(alignment: .leading, spacing: 18) { content }
             }
@@ -3328,7 +3328,7 @@ private struct WakePhraseSectionContent: View {
                     .textFieldStyle(.roundedBorder)
                     .frame(maxWidth: 220)
                 Text(L10n.text(Self.explainer))
-                    .font(.app(.caption2)).foregroundStyle(.secondary)
+                    .font(.app(.explainer)).foregroundStyle(.secondary)
             }
         }
     }
@@ -3481,10 +3481,11 @@ private struct TranscribeSectionContent: View {
     private var nemotron: Bool { appState.serverOptions.transcribeEngine == .nemotron }
 
     var body: some View {
-        SettingsRow(title: "Transcription model", explainer: "What turns speech into words for dictation, voice mode, Telegram voice notes and tray transcripts. Nemotron 3.5 Transcribe is one model that also times words, tells speakers apart and writes the notes; it has to be on this Mac (convert NVIDIA's checkpoint with scripts/convert_nemotron_transcribe.py).") {
+        SettingsRow(title: "Transcription model", explainer: SettingsSearch.transcriptionExplainer) {
             Picker("", selection: $appState.serverOptions.transcribeEngine) {
-                ForEach(ServerOptions.TranscribeEngine.allCases) { engine in
+                ForEach(VoiceASR.pickerEngines(in: appState.localModels, selected: appState.serverOptions.transcribeEngine)) { engine in
                     Text(verbatim: L10n.text(engine.label)).font(.app(.body)).tag(engine)
+                        .disabled(!VoiceASR.canSelect(engine, in: appState.localModels))
                 }
             }
             .labelsHidden()
@@ -3562,7 +3563,7 @@ private struct VoiceCloneSectionContent: View {
     }
 
     var body: some View {
-        SearchableRow(searchText: ["Voice engine", "Kokoro", "LFM3", "Phonon", "cloned", "Custom TTS"]) {
+        SearchableRow(searchText: SettingsSearch.voiceEngineRow) {
             engineBody
         }
         // The clip control only makes sense for the backend that can USE it —
@@ -3617,7 +3618,7 @@ private struct VoiceCloneSectionContent: View {
             .pickerStyle(.menu)
             .accessibilityLabel(L10n.text("Voice engine"))
             Text(L10n.text(Self.engineExplainer(appState.serverOptions.voiceEngine)))
-                .font(.app(.caption2)).foregroundStyle(.secondary)
+                .font(.app(.explainer)).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
         // Stop a preview when the engine changes — otherwise a Kokoro sample
@@ -3664,7 +3665,7 @@ private struct VoiceCloneSectionContent: View {
             .frame(maxWidth: .infinity, alignment: .leading)
 
             Text(L10n.text("Voices blend: type several separated by commas (af_bella,af_sky) to make a new one."))
-                .font(.app(.caption2)).foregroundStyle(.secondary)
+                .font(.app(.explainer)).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             if let e = previewer.error {
                 Text(L10n.text(e)).font(.app(.caption)).foregroundStyle(.orange)
@@ -3690,7 +3691,7 @@ private struct VoiceCloneSectionContent: View {
             if !lfm3Ready {
                 HStack(spacing: 8) {
                     Text(L10n.text("Speaking needs LFM3 Audio 2B (about 2.5 GB)."))
-                        .font(.app(.caption)).foregroundStyle(.secondary)
+                        .font(.app(.explainer)).foregroundStyle(.secondary)
                     Button {
                         downloads.start(repoId: LFM3Voice.repo) {
                             appState.refreshModels()
@@ -3755,7 +3756,7 @@ private struct VoiceCloneSectionContent: View {
                         .help("Remove the clip — voice mode falls back to the system voice")
                 } else {
                     Text(L10n.text("None — voice mode uses the system voice."))
-                        .font(.app(.caption)).foregroundStyle(.secondary)
+                        .font(.app(.explainer)).foregroundStyle(.secondary)
                 }
             }
             HStack(spacing: 8) {
@@ -3768,7 +3769,7 @@ private struct VoiceCloneSectionContent: View {
             }
             .font(.app(.caption))
             Text(L10n.text(Self.explainer))
-                .font(.app(.caption2)).foregroundStyle(.secondary)
+                .font(.app(.explainer)).foregroundStyle(.secondary)
             if let voiceError {
                 Text(L10n.text(voiceError)).font(.app(.caption)).foregroundStyle(.red)
             }
@@ -4068,7 +4069,7 @@ private struct MessagingSectionContent: View {
                     }
                 }
                 Text(L10n.text(Self.lockExplainer))
-                    .font(.app(.caption2))
+                    .font(.app(.explainer))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -4082,13 +4083,13 @@ private struct MessagingSectionContent: View {
                 Divider()
                     .padding(.bottom, 6)
                 Text("Setup")
-                    .font(.app(.caption).weight(.semibold))
+                    .font(.app(.explainer).weight(.semibold))
                 Text("1. In Telegram, open @BotFather and send /newbot.")
-                    .font(.app(.caption2)).foregroundStyle(.secondary)
+                    .font(.app(.explainer)).foregroundStyle(.secondary)
                 Text("2. Copy the token it gives you and paste it above.")
-                    .font(.app(.caption2)).foregroundStyle(.secondary)
+                    .font(.app(.explainer)).foregroundStyle(.secondary)
                 Text("3. Turn on “Enable Telegram bot”, then send your bot the pairing code above to lock it to your chat.")
-                    .font(.app(.caption2)).foregroundStyle(.secondary)
+                    .font(.app(.explainer)).foregroundStyle(.secondary)
                 Link("Open @BotFather ↗", destination: URL(string: "https://t.me/botfather")!)
                     .font(.app(.caption2))
             }
@@ -4333,7 +4334,7 @@ struct CustomVoiceFields: View {
             }
             if choices.isEmpty || (!config.model.isEmpty && selected == nil) {
                 Text("Speech model unavailable. Check installed models and server status.")
-                    .font(.app(.caption)).foregroundStyle(.secondary)
+                    .font(.app(.explainer)).foregroundStyle(.secondary)
             }
             if !config.model.isEmpty {
                 Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 8) {

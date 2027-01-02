@@ -85,6 +85,10 @@ final class VzGuestTests: XCTestCase {
         let share = VzGuest.multiDirectoryShare(["proj-abc": "/Users/d/proj", "lib-def": "/Users/d/lib"])
         XCTAssertEqual(Set(share.directories.keys), ["proj-abc", "lib-def"])
         XCTAssertEqual(share.directories["proj-abc"]?.url.path, "/Users/d/proj")
+        let next = VzGuest.multiDirectoryShare(["proj-abc": "/Users/d/proj", "lib-def": "/Users/d/other"],
+                                               keeping: share.directories)
+        XCTAssertTrue(next.directories["proj-abc"] === share.directories["proj-abc"])
+        XCTAssertEqual(next.directories["lib-def"]?.url.path, "/Users/d/other")
         XCTAssertEqual(VzGuest.multiDirectoryShare([:]).directories.count, 0,
                        "an empty set is valid — mounts as an empty /projects")
     }

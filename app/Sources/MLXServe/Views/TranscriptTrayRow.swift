@@ -25,8 +25,17 @@ final class TrayTranscript: ObservableObject {
     /// The audio of recordings not yet transcribed, written as it arrives.
     nonisolated static let recordings = folder.appendingPathComponent(".recording")
 
-    /// `model` is the ASR chosen when recording began, so a change to the model list cannot strand the stop.
-    enum Phase: Equatable { case idle, starting, recording(since: Date, model: String), transcribing, note(String) }
+    /// Keep the engine with its model so changing Settings during a recording cannot turn a speech-only pack into the notes writer.
+    struct RecordingASR: Equatable {
+        let engine: ServerOptions.TranscribeEngine
+        let model: String
+
+        func notesModel(options: ServerOptions, chatModel: String, models: [LocalModel]) -> String? {
+            TrayTranscript.notesModel(setting: options.transcriptNotesModel, chatModel: chatModel, models: models, engine: engine, asr: model)
+        }
+    }
+
+    enum Phase: Equatable { case idle, starting, recording(since: Date, asr: RecordingASR), transcribing, note(String) }
     @Published private(set) var phase = Phase.idle
     /// Not observed: its meter would redraw the tray many times a second.
     private let recorder = AudioRecorder()
@@ -65,10 +74,10 @@ final class TrayTranscript: ObservableObject {
     }
 
     /// The ASR to transcribe with, once the server runs and every pack is whole.
-    private var readyASR: String? {
+    private var readyASR: RecordingASR? {
         let engine = app?.serverOptions.transcribeEngine ?? .combo
         guard let app, app.server.status == .running, Self.missingRepos(app.localModels, engine: engine).isEmpty else { return nil }
-        return Self.asrPath(app.localModels, engine: engine)
+        return Self.asrPath(app.localModels, engine: engine).map { RecordingASR(engine: engine, model: $0) }
     }
 
     private func tick() async {
@@ -83,7 +92,7 @@ final class TrayTranscript: ObservableObject {
         case .idle, .note:
             guard let asr = readyASR else { return }
             if let left = Self.leftovers(in: Self.recordings).first(where: { !tried.contains($0) }) {
-                await finish(left, model: asr)
+                await finish(left, asr: asr)
                 return
             }
             // A call that turns the camera on starts one; a stop while it stays on does not restart it.
@@ -96,7 +105,7 @@ final class TrayTranscript: ObservableObject {
     }
 
     func start() async {
-        guard let app, let model = readyASR else { return }
+        guard let app, let asr = readyASR else { return }
         // A second click while the microphone prompt is up must not start a second recording.
         switch phase { case .idle, .note: phase = .starting; default: return }
         guard await AudioRecorder.requestPermission() else { phase = .note("Microphone access is off"); return }
@@ -109,7 +118,7 @@ final class TrayTranscript: ObservableObject {
             mic = file
             recorder.sink = { file.write($0) }
             try recorder.start()
-            phase = .recording(since: since, model: model)
+            phase = .recording(since: since, asr: asr)
             if desktop { startDesktop(since) }
         } catch {
             mic?.close()
@@ -131,25 +140,24 @@ final class TrayTranscript: ObservableObject {
     }
 
     func stop() async {
-        guard case .recording(_, let model) = phase else { return }
+        guard case .recording(_, let asr) = phase else { return }
         desktopAudio.stop()
         _ = recorder.stop()
         recorder.sink = nil
         mic?.close()
         desk?.close()
         (mic, desk) = (nil, nil)
-        await finish(stamp, model: model)
+        await finish(stamp, asr: asr)
     }
 
     /// Transcribe the recording `stamp` from its files and open the result.
-    private func finish(_ stamp: String, model: String) async {
+    private func finish(_ stamp: String, asr: RecordingASR) async {
         guard let app else { return }
         tried.insert(stamp)
         phase = .transcribing
-        let notesModel = Self.notesModel(setting: app.serverOptions.transcriptNotesModel, chatModel: app.selectedModelPath, models: app.localModels,
-                                         engine: app.serverOptions.transcribeEngine, asr: model)
+        let notesModel = asr.notesModel(options: app.serverOptions, chatModel: app.selectedModelPath, models: app.localModels)
         do {
-            let saved = try await Self.save(stamp, model: model, server: app.server.baseURL, notesModel: notesModel)
+            let saved = try await Self.save(stamp, model: asr.model, server: app.server.baseURL, notesModel: notesModel)
             guard let file = saved.file else { phase = .note("Nothing was heard"); return }
             NSWorkspace.shared.open(file)
             phase = saved.notesFailure.map { .note(L10n.format("Saved without notes: %@", $0)) } ?? .idle
@@ -482,7 +490,7 @@ struct TranscriptTrayRow: View {
     private func subtitle(ready: Bool, downloading: Bool, engine: ServerOptions.TranscribeEngine) -> String {
         switch transcript.phase {
         case .idle, .starting:
-            if ready { return "Record, then open as Markdown" }
+            if ready { return "Save speech as text" }
             return downloading ? "Downloading speech models…" : engine == .nemotron ? "Needs Nemotron 3.5 Transcribe" : "Needs speech models"
         case .recording(let since, _): return L10n.format("Recording since %@", since.formatted(date: .omitted, time: .shortened))
         case .transcribing: return "Transcribing…"

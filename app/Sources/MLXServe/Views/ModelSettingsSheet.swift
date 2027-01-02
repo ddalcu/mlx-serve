@@ -534,7 +534,7 @@ struct ModelSettingsSheet: View {
                                                inherited: inheritedGeneration)
                             .disabled(override.extra["generation_defaults"] != nil)
                         Text("Applies to the next request without reloading. Model rules replace global values and their client-override policy.")
-                            .font(.app(.caption)).foregroundStyle(.secondary)
+                            .font(.app(.explainer)).foregroundStyle(.secondary)
                     } label: {
                         HStack {
                             Text("Generation defaults").font(.app(.body))

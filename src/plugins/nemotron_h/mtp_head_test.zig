@@ -271,3 +271,37 @@ test "nemotron_h served: MTP rounds through the plugin's head emit the serial st
         try testing.expectEqualSlices(u32, &out[0], &out[1]);
     }
 }
+
+test "nemotron_h MTP admission: TensorFold is billed even beside a different head" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const preflight = @import("../../engines/mlx/runtime/preflight.zig");
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const a = testing.allocator;
+    var p = fixture.Pack.init(0x6e12);
+    defer p.deinit();
+    var hp = fixture.Pack.init(0x6e13);
+    defer hp.deinit();
+    var b = try open(&p, &hp, true, 0x6e12);
+    defer b.close();
+    const file = "mtp-4bit.safetensors";
+    const whole = preflight.modelDiskBytes(io, b.dir);
+    try b.tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data = "{\"weight_map\":{\"w\":\"model.safetensors\"}}" });
+    try b.tmp.dir.createDirPath(io, "mtp");
+    const marker = "{\"mtp.fc.weight\":{}}";
+    var payload: [8 + marker.len]u8 = undefined;
+    std.mem.writeInt(u64, payload[0..8], marker.len, .little);
+    @memcpy(payload[8..], marker);
+    try b.tmp.dir.writeFile(io, .{ .sub_path = "mtp/weights.safetensors", .data = &payload });
+    const model = preflight.modelDiskBytes(io, b.dir);
+    try testing.expectEqual(whole, model + (try b.tmp.dir.statFile(io, file, .{})).size);
+    const need = preflight.loadRequirementBytes(whole);
+    const short = plugin_head.loadWithRoom(io, a, &b.xfm, b.dir, .{ .weights = model, .available = need - 1 });
+    defer if (short) |h| plugin_head.destroy(h, a);
+    try testing.expect(short == null);
+    // Once indexed, this same sidecar is part of the bill already.
+    try b.tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data = "{\"weight_map\":{\"w\":\"model.safetensors\",\"h\":\"mtp-4bit.safetensors\"}}" });
+    try testing.expectEqual(whole, preflight.modelDiskBytes(io, b.dir));
+    const h = plugin_head.loadWithRoom(io, a, &b.xfm, b.dir, .{ .weights = whole, .available = need }) orelse return error.TestHeadNotLoaded;
+    defer plugin_head.destroy(h, a);
+    try testing.expect(h.draft_head == null and h.rerank_coarse == null);
+}

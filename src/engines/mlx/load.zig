@@ -140,13 +140,15 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     defer if (in_dir_drafter) |p| sch.allocator.free(p);
     makeRoomInRam(sch, params.entry.id, model_bytes);
     const live_before = mlxActiveBytes();
+    var mtp_room: plugin_head.Room = .{};
     if (!scheduler_mod.globals().skip_mem_preflight) {
         const gb = 1024.0 * 1024.0 * 1024.0;
         const sidecar: []const u8 = chosen_drafter orelse in_dir_drafter orelse "";
         const drafter_bytes: u64 = if (sidecar.len == 0 or dflash_mod.probeIsDspine2(sch.io, sch.allocator, sidecar)) 0 else drafterResidentBytes(modelDiskBytes(sch.io, sidecar), dflash_mod.sidecarQuantBits(sch.io, sch.allocator, sidecar));
         const mtp_bytes, const coarse_bytes = mtpBill(sch, params);
-        const weights_bytes = model_bytes + drafter_bytes + mtp_bytes + coarse_bytes;
-        const avail_bytes = availForLoad(sch.registry, sch.io, weights_bytes);
+        const weights_bytes = model_bytes +| drafter_bytes;
+        // The MTP estimate can yield caches. Only the plugin knows which optional file it will open.
+        const avail_bytes = availForLoad(sch.registry, sch.io, weights_bytes +| mtp_bytes +| coarse_bytes);
         log.info("[preflight] weights ~{d:.2} GB, available {d:.2} GB\n", .{
             @as(f64, @floatFromInt(model_bytes)) / gb,
             @as(f64, @floatFromInt(avail_bytes)) / gb,
@@ -154,7 +156,8 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         if (drafter_bytes > 0) log.info("[preflight] drafter ~{d:.2} GB at {s}\n", .{ @as(f64, @floatFromInt(drafter_bytes)) / gb, sidecar });
         if (mtp_bytes > 0) log.info("[preflight] mtp sidecar ~{d:.2} GB\n", .{@as(f64, @floatFromInt(mtp_bytes)) / gb});
         if (coarse_bytes > 0) log.info("[preflight] mtp coarse head ~{d:.2} GB\n", .{@as(f64, @floatFromInt(coarse_bytes)) / gb});
-        switch (preflightVerdict(model_bytes, drafter_bytes, avail_bytes, in_dir_drafter != null)) {
+        const verdict = preflightVerdict(model_bytes, drafter_bytes, avail_bytes, in_dir_drafter != null);
+        switch (verdict) {
             .fits => {},
             .drop_drafter => {
                 log.warn("[dflash] sidecar at {s} skipped: model + drafter need ~{d:.1} GB free, {d:.1} GB available; the model loads without it\n", .{
@@ -185,6 +188,12 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
                 });
                 return error.InsufficientMemory;
             },
+        }
+        // A rank share or a plugin's own resident bill need not include the same shards as modelDiskBytes.
+        if (params.config.plugin) |b| {
+            if (b.table.weights.resident_bytes == null and params.config.dist_span == null and !distributed.serves(params.model_dir)) {
+                mtp_room = .{ .weights = if (verdict == .drop_drafter) model_bytes else weights_bytes, .available = avail_bytes };
+            }
         }
     }
 
@@ -686,11 +695,11 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     // bind only disables the head — the model still serves.
     var mtp_ptr: ?*mtp_mod.MtpModel = null;
     var mtp_cost_profile: mtp_mod.MtpCostProfile = .generic;
-    if (mtp_enabled) mtp_graft.ensure(sch.allocator, sch.io, params.model_dir, params.config);
+    if (mtp_enabled) mtp_room.grafted = mtp_graft.ensure(sch.allocator, sch.io, params.model_dir, params.config);
     // A served model's head is its plugin's (`SpecHooks.head`), never a legacy arm reading the shell's config.
     var plugin_mtp: ?*plugin_head.Head = null;
     if (served) {
-        if (mtp_enabled) plugin_mtp = plugin_head.load(sch.io, sch.allocator, xfm_ptr, params.model_dir);
+        if (mtp_enabled) plugin_mtp = plugin_head.loadWithRoom(sch.io, sch.allocator, xfm_ptr, params.model_dir, mtp_room);
         if (plugin_mtp) |h| {
             mtp_cost_profile = h.m5NaxCostProfile(xfm_ptr);
             log.info("MTP head ready (depth={d}, profile={s}).\n", .{
@@ -1100,7 +1109,7 @@ fn fitAccel(sch: *Scheduler, params: anytype, billed: u64) !u64 {
         return (try declineAccel(sch.allocator, sch.io, params.model_dir, params.config, billed)) orelse billed;
     if (scheduler_mod.globals().skip_mem_preflight) return billed;
     const mtp_bytes, const coarse_bytes = mtpBill(sch, params);
-    const with = billed + mtp_bytes + coarse_bytes;
+    const with = billed +| mtp_bytes +| coarse_bytes;
     if (!memInsufficientForLoad(with, availForLoad(sch.registry, sch.io, with))) return billed;
     return (try declineAccel(sch.allocator, sch.io, params.model_dir, params.config, billed)) orelse billed;
 }

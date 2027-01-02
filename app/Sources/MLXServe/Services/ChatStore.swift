@@ -347,7 +347,7 @@ final class ChatStore {
         CREATE INDEX terminal_sessions_by_group ON terminal_sessions (group_id, position);
         """
 
-    static let version = 2
+    static let version = 3
 
     /// Every step the file is missing runs in ONE transaction, so a crash
     /// midway leaves nothing and the next launch redoes it. Version 1 imports
@@ -365,9 +365,10 @@ final class ChatStore {
             let version = try database.userVersion()
             guard version < Self.version else { return }
             if version < 1 { try database.execute(Self.schemaV1) }
-            try database.execute(Self.schemaV2)
+            if version < 2 { try database.execute(Self.schemaV2) }
+            if version < 3 { try database.execute("ALTER TABLE sidebar_groups ADD COLUMN root_path TEXT") }
             if version < 1, let legacyHistoryPath { imported = try importLegacy(from: legacyHistoryPath) }
-            if let legacySidebar { try SidebarStore(database: database).importLegacy(legacySidebar) }
+            if version < 2, let legacySidebar { try SidebarStore(database: database).importLegacy(legacySidebar) }
             try database.setUserVersion(Self.version)
         }
         guard imported, let legacyHistoryPath else { return }

@@ -320,6 +320,7 @@ struct HFModel: Identifiable, Codable {
     /// to every diffusers repo on HF. nil (tree not checked / unfetchable)
     /// stays conservatively incompatible.
     var isCompatible: Bool {
+        if isCatalogKokoro { return false }
         if isServedMediaRepo { return mediaStructureVerified == true }
         guard let tag = pipelineTag, !tag.isEmpty else { return true }
         return compatiblePipelineTags.contains(tag)
@@ -394,6 +395,32 @@ struct HFModel: Identifiable, Codable {
         "nvidia/GLM-5.3-Flash-FP4-Local",
         "thinkingmachines/Inkling-2-Mini",
     ]
+
+    /// A speech pack Discover does not download, and where it can be had instead.
+    enum SpeechPackHint: Equatable {
+        case inMedia(String)
+        case noInAppDownload
+    }
+
+    var isCatalogKokoro: Bool { id == AudioModelPreset.kokoro82M.repo }
+
+    var speechPackHint: SpeechPackHint? {
+        if isCatalogKokoro { return .inMedia("Kokoro") }
+        guard !isCompatible else { return nil }
+        let kinds = [config?.modelType].compactMap { $0 } + (tags ?? [])
+        // Many uploads carry no config and no family tag, only the name.
+        let spokenName = pipelineTag == "text-to-speech"
+            ? id.split(separator: "/").last?.lowercased() ?? "" : ""
+        if kinds.contains("kokoro") || spokenName.hasPrefix("kokoro-") { return .inMedia("Kokoro") }
+        if kinds.contains("gradium_phonon_tts") { return .inMedia("Phonon") }
+        if kinds.contains("supertonic") || spokenName.hasPrefix("supertonic-3") { return .noInAppDownload }
+        return nil
+    }
+
+    /// The lines under a Discover row's name.
+    var rowNotes: (reason: String?, speechPack: SpeechPackHint?) {
+        (isCatalogKokoro ? nil : incompatibleReason, speechPackHint)
+    }
 
     /// Human-readable reason why this model isn't compatible. The row renders
     /// it verbatim, so the lookup runs here. `mlx-serve` is the repo's own name.

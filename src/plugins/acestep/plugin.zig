@@ -193,10 +193,10 @@ fn encode(ep: *anyopaque, out: *abi.Str) callconv(.c) Verdict {
 /// A tiny random ACE-Step: DiT hidden 64 x 2 layers, condition encoders at 32 (one layer each), a one-layer Qwen3
 /// text encoder over a byte-level tokenizer, and an Oobleck decoder at 64 → 4 channels on the published strides.
 pub fn conformanceFixture(a: std.mem.Allocator) !sdk.fixture.Fixture {
-    return fixtureWithLayers(a, 2);
+    return fixtureWithLayers(a, 2, 1, 1);
 }
 
-fn fixtureWithLayers(a: std.mem.Allocator, comptime layers: usize) !sdk.fixture.Fixture {
+fn fixtureWithLayers(a: std.mem.Allocator, comptime layers: usize, comptime text_layers: usize, comptime cond_layers: usize) !sdk.fixture.Fixture {
     const T = sdk.tensors.Tensors;
     const d = 64; // DiT hidden
     const hd = 32; // head_dim (DiT and encoders)
@@ -234,7 +234,8 @@ fn fixtureWithLayers(a: std.mem.Allocator, comptime layers: usize) !sdk.fixture.
     }
     inline for (.{ "lyric_encoder", "timbre_encoder" }, .{ th, ac }) |e, in| {
         try lin(&t, "encoder." ++ e ++ ".embed_tokens", enc, in, true);
-        try encLayer(&t, "encoder." ++ e ++ ".layers.0", enc, hd);
+        inline for (0..cond_layers) |li|
+            try encLayer(&t, "encoder." ++ e ++ std.fmt.comptimePrint(".layers.{d}", .{li}), enc, hd);
         try t.fill("encoder." ++ e ++ ".norm.weight", .{}, &.{enc}, .BF16, 1);
     }
     try lin(&t, "encoder.text_projector", enc, th, false);
@@ -242,11 +243,12 @@ fn fixtureWithLayers(a: std.mem.Allocator, comptime layers: usize) !sdk.fixture.
     try t.rand("null_condition_emb", .{}, &.{ 1, 1, enc }, .BF16, 0.5);
     try t.rand("silence_latent", .{}, &.{ 1, 300, ac }, .BF16, 0.5);
 
-    // Text encoder: Qwen3, one layer at 32 (2 heads x 16, 1 KV head).
+    // Text encoder: Qwen3 at 32 (2 heads x 16, 1 KV head).
     var te = T.init(a, 32);
     try te.rand("embed_tokens.weight", .{}, &.{ 320, th }, .BF16, 0.5);
     try te.fill("norm.weight", .{}, &.{th}, .BF16, 1);
-    try encLayer(&te, "layers.0", th, 16);
+    inline for (0..text_layers) |li|
+        try encLayer(&te, std.fmt.comptimePrint("layers.{d}", .{li}), th, 16);
 
     // VAE decoder: channels 64, 32, 16, 8, 4, 4 over strides 10, 6, 4, 4, 2 (bf16 convs, f32 Snake).
     var v = T.init(a, 33);
@@ -274,19 +276,20 @@ fn fixtureWithLayers(a: std.mem.Allocator, comptime layers: usize) !sdk.fixture.
     const model_cfg = std.fmt.comptimePrint(
         \\{{"model_type":"acestep","hidden_size":64,"num_hidden_layers":{d},"num_attention_heads":2,"num_key_value_heads":1,
         \\ "head_dim":32,"intermediate_size":128,"encoder_hidden_size":32,"encoder_intermediate_size":64,
-        \\ "encoder_num_attention_heads":2,"encoder_num_key_value_heads":1,"num_lyric_encoder_hidden_layers":1,
-        \\ "num_timbre_encoder_hidden_layers":1,"text_hidden_dim":32,"audio_acoustic_hidden_dim":64,"in_channels":192,
+        \\ "encoder_num_attention_heads":2,"encoder_num_key_value_heads":1,"num_lyric_encoder_hidden_layers":{d},
+        \\ "num_timbre_encoder_hidden_layers":{d},"text_hidden_dim":32,"audio_acoustic_hidden_dim":64,"in_channels":192,
         \\ "patch_size":2,"sliding_window":16,"timbre_fix_frame":30,"sample_rate":48000,"vae_hop":1920}}
-    , .{layers});
+    , .{ layers, cond_layers, cond_layers });
+    const text_cfg = std.fmt.comptimePrint(
+        \\{{"model_type":"qwen3","hidden_size":32,"num_hidden_layers":{d},"num_attention_heads":2,"num_key_value_heads":1,
+        \\ "head_dim":16,"rms_norm_eps":1e-06,"rope_theta":1000000.0}}
+    , .{text_layers});
     return .{
         .files = try a.dupe(sdk.fixture.File, &.{
             .{ .name = "config.json", .bytes = model_cfg },
             .{ .name = "model.safetensors", .bytes = try t.bytes() },
             .{ .name = "vae.safetensors", .bytes = try v.bytes() },
-            .{ .name = "text_encoder/config.json", .bytes =
-            \\{"model_type":"qwen3","hidden_size":32,"num_hidden_layers":1,"num_attention_heads":2,"num_key_value_heads":1,
-            \\ "head_dim":16,"rms_norm_eps":1e-06,"rope_theta":1000000.0}
-            },
+            .{ .name = "text_encoder/config.json", .bytes = text_cfg },
             .{ .name = "text_encoder/tokenizer.json", .bytes = try sdk.byte_tokenizer.json(a, &.{.{ .id = 300, .content = "<|endoftext|>" }}) },
             .{ .name = "text_encoder/model.safetensors", .bytes = try te.bytes() },
         }),
@@ -356,12 +359,33 @@ test "acestep plugin: a seeded song on the tiny pack is a deterministic stereo W
     try testing.expectEqualStrings("task \"cover\" / \"complete\" needs 'src_audio' (base64 WAV of the source track)", (try pack.run("{\"prompt\":\"p\",\"task\":\"complete\"}")).refused.why.slice());
 }
 
-test "acestep plugin: cancellation inside a diffusion step preserves seeded replay" {
+test "acestep plugin: cancellation during encode releases the low-memory text encoder" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var pack = try MediaPack.open(arena.allocator());
+    defer pack.close();
+    const engine: *Engine = @ptrCast(@alignCast(pack.engine));
+    engine.e.low_mem = true;
+    // Start once with a resident encoder, then let the next request reload it.
+    for (0..2) |_| {
+        try pack.expectLeaves(pack.fx.body, &.{}, "encode", 0);
+        try testing.expect(engine.e.te_w == null);
+    }
+}
+
+test "acestep plugin: cancellation inside encoding and diffusion preserves seeded replay" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var pack = try MediaPack.openFixture(a, try fixtureWithLayers(a, 9));
+    var pack = try MediaPack.openFixture(a, try fixtureWithLayers(a, 9, 4, 2));
     defer pack.close();
+
+    // Three polls precede the final text layer, then the outer text poll.
+    // Both condition stacks must yield before their final layer as well.
+    try pack.expectLeaves(pack.fx.body, &.{}, "encode", 2);
+    try pack.expectLeaves(pack.fx.body, &.{}, "encode", 4);
+    try pack.expectLeaves(pack.fx.body, &.{}, "encode", 5);
+    try pack.expectLeaves(pack.fx.body, &.{}, "encode", 6);
 
     // Layer eight ends the first evaluated group. With one poll allowed, the
     // client must still leave before the next diffuse progress report.

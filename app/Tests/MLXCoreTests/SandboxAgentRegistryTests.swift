@@ -178,7 +178,7 @@ final class SandboxAgentRegistryTests: XCTestCase {
     // invisible on the host, while the configured workspace share sat empty.
     // Every agent session starts in the folder the user picked (`/workspace`
     // for the default, `/projects/<slug>` for a hot-mounted one); a missing
-    // share stays loud but non-fatal.
+    // share must stop the launch.
     func testBootstrapStartsAgentSessionsInTheirWorkspace() {
         for spec in SandboxAgentRegistry.all {
             let s = SandboxAgentRegistry.bootstrapScript(for: spec, model: "m", cwd: "/projects/app-1a2b3c")
@@ -192,6 +192,7 @@ final class SandboxAgentRegistryTests: XCTestCase {
             }
             XCTAssertTrue(s.contains("share missing"),
                           "\(spec.id): a missing share must be loud, never a silent /root session")
+            XCTAssertTrue(s.split(separator: "\n").first { $0.contains("share missing") }?.contains("exit 1") == true)
         }
     }
 

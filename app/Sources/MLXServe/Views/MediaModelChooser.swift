@@ -106,7 +106,7 @@ struct MediaModelChooser<P: MediaModelSizing>: View {
         return HStack(alignment: .top, spacing: 8) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(cur.name)
-                    .font(.app(.subheadline).weight(.semibold))
+                    .font(.app(.rowTitle).weight(.semibold))
                     .foregroundStyle(.primary)
                     .lineLimit(1)
                 if !cur.detail.isEmpty || cur.ram != nil {

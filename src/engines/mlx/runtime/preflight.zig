@@ -297,18 +297,32 @@ pub fn availForLoad(registry: ?*model_registry_mod.ModelRegistry, io: std.Io, ne
     return if (cache_budget.yieldForLoad(sch, want - avail) > 0) availBesidePrompts(registry, io, need) else avail;
 }
 
+const LoadProbe = struct {
+    registry: ?*model_registry_mod.ModelRegistry,
+    io: std.Io,
+
+    fn read(self: LoadProbe) u64 {
+        return loadAvail(self.registry);
+    }
+
+    fn pause(self: LoadProbe) void {
+        std.Io.sleep(self.io, .fromMilliseconds(100), .real) catch {};
+    }
+};
+
 /// `availForLoad` with the old prompts kept.
 fn availBesidePrompts(registry: ?*model_registry_mod.ModelRegistry, io: std.Io, need: u64) u64 {
-    var avail = loadAvail(io);
+    const probe: LoadProbe = .{ .registry = registry, .io = io };
+    var avail = probe.read();
     if (memInsufficientForLoad(need, avail)) {
         const released = if (registry) |r| r.releaseMediaSets(io, null) else 0;
         if (released > 0) {
             model_registry_mod.generations().last_unload.record(model_registry_mod.monotonicMs(), released);
-            avail = loadAvail(io);
+            avail = probe.read();
         }
     }
     if (!waitForUnload(need, avail, model_registry_mod.generations().last_unload, model_registry_mod.monotonicMs())) return avail;
-    return settledAvail(need, avail, io, loadAvail, pauseLoadAvail);
+    return settledAvail(need, avail, probe, LoadProbe.read, LoadProbe.pause);
 }
 
 const UNLOAD_SETTLE_MS = model_registry_mod.UNLOAD_SETTLE_MS;
@@ -320,35 +334,31 @@ fn waitForUnload(need: u64, avail: u64, mark: model_registry_mod.UnloadMark, now
     return !memInsufficientForLoad(need, avail +| mark.bytes);
 }
 
-pub fn loadAvail(_: std.Io) u64 {
+pub fn loadAvail(registry: ?*model_registry_mod.ModelRegistry) u64 {
     if (comptime @import("builtin").os.tag == .macos) {
         // Zero means unknown to every preflight caller. Even one byte refuses any known load.
-        const room = loadRamRoom() orelse return 0;
-        return @max(room, 1);
+        const room = loadRamRoom(registry) orelse return 0;
+        return @max(room.available(), 1);
     }
     return effectiveAvailableBytes(status.getLoadAvailableMemBytes(), status.getProcAvailableMemBytes(), loadGpuLimit());
 }
 
-/// RAM a load can still take beside everything resident (`getLoadRoomBytes`; iOS's per-process headroom
-/// already is what the process may take). Null when unreadable.
-pub fn loadRamRoom() ?u64 {
+/// Host and Metal space available to a load. Null only when neither limit is readable.
+pub fn loadRamRoom(registry: ?*model_registry_mod.ModelRegistry) ?model_registry_mod.LoadRoom {
     if (comptime @import("builtin").os.tag == .macos) {
         // RAM already excludes wired pages. Only Metal's static limit needs the live arrays
         // deducted, and the allocator can reuse its pool. Use the same room for idle eviction.
         const ram = system.memoryOverrides().load_available orelse system.tryGetLoadRoomBytes();
         const limit = loadGpuLimit();
-        if (limit == 0) return ram;
-        const gpu = limit -| mlxActiveBytes();
-        return @min(gpu, ram orelse gpu);
+        if (limit == 0) return .{ .ram = ram orelse return null };
+        const other = if (registry) |r| r.otherMetalBytes() else 0;
+        const gpu = limit -| mlxActiveBytes() -| other;
+        return .{ .ram = ram orelse std.math.maxInt(u64), .metal = gpu };
     }
     const proc = status.getProcAvailableMemBytes();
-    if (proc > 0) return proc;
+    if (proc > 0) return .{ .ram = proc };
     if (status.getLoadAvailableMemBytes() == 0) return null;
-    return status.getLoadRoomBytes();
-}
-
-fn pauseLoadAvail(io: std.Io) void {
-    std.Io.sleep(io, .fromMilliseconds(100), .real) catch {};
+    return .{ .ram = status.getLoadRoomBytes() };
 }
 
 /// Memory an unload just freed reaches the OS over a second or two (150 GB of wired weights on an
@@ -403,6 +413,18 @@ pub fn mtpSidecarDiskBytes(io: std.Io, allocator: std.mem.Allocator, model_dir: 
     return wholeFileBytes(io, dir, rel);
 }
 
+/// A selected MTP file outside the shard set that modelDiskBytes already counted.
+pub fn extraMtpBytes(io: std.Io, dir: std.Io.Dir, rel: []const u8, grafted: bool) u64 {
+    if (!grafted) {
+        if (model_discovery.indexShardSet(io, dir)) |indexed| {
+            var set = indexed;
+            defer model_discovery.freeShardSet(&set);
+            if (set.contains(rel)) return 0;
+        } else if (std.mem.indexOfScalar(u8, rel, '/') == null) return 0;
+    }
+    return wholeFileBytes(io, dir, rel);
+}
+
 /// The coarse shortlist head an MTP bind builds from the trunk head (`mtp.buildRerankCoarse`, or the draft-only head
 /// `buildDraftHead` keeps instead), billed with the weights when the load carries an MTP head: a served model whose
 /// facts declare one (`SpecFacts.mtp_layout`), a legacy model whose pack ships one.
@@ -427,7 +449,7 @@ const PreflightVerdict = enum { fits, drop_drafter, refuse };
 /// The load preflight over the model AND its sidecar: a sidecar the checkpoint
 /// brought along (`drafter_optional`) is dropped before the model is refused.
 pub fn preflightVerdict(weights_bytes: u64, drafter_bytes: u64, avail_bytes: u64, drafter_optional: bool) PreflightVerdict {
-    if (!memInsufficientForLoad(weights_bytes + drafter_bytes, avail_bytes)) return .fits;
+    if (!memInsufficientForLoad(weights_bytes +| drafter_bytes, avail_bytes)) return .fits;
     if (drafter_optional and drafter_bytes > 0 and !memInsufficientForLoad(weights_bytes, avail_bytes)) return .drop_drafter;
     return .refuse;
 }
@@ -780,17 +802,105 @@ test "Metal load room: a third pack must fit its warmup beside two busy models" 
     const pack = 8 * GiB;
     try testing.expect(gateEstimateBytes(0, pack, 0, 0) <= 9 * GiB);
     try testing.expectEqual(PreflightVerdict.refuse, preflightVerdict(pack, 0, availForLoad(null, testing.io, pack), false));
-    try testing.expectEqual(9 * GiB, loadAvail(testing.io));
-    try testing.expectEqual(@as(?u64, 9 * GiB), loadRamRoom());
+    try testing.expectEqual(9 * GiB, loadAvail(null));
+    try testing.expectEqual(@as(u64, 9 * GiB), loadRamRoom(null).?.available());
 
     // Exactly enough after 1 GiB leaves. The reusable pool does not reduce the working set again.
     mem.mlx.?.active = 22 * GiB;
-    try testing.expectEqual(PreflightVerdict.fits, preflightVerdict(pack, 0, loadAvail(testing.io), false));
+    try testing.expectEqual(PreflightVerdict.fits, preflightVerdict(pack, 0, loadAvail(null), false));
     mem.load_available = 7 * GiB;
-    try testing.expectEqual(7 * GiB, loadAvail(testing.io));
+    try testing.expectEqual(7 * GiB, loadAvail(null));
     mem.mlx.?.active = 33 * GiB;
-    try testing.expect(memInsufficientForLoad(pack, loadAvail(testing.io)));
-    try testing.expectEqual(@as(?u64, 0), loadRamRoom());
+    try testing.expect(memInsufficientForLoad(pack, loadAvail(null)));
+    try testing.expectEqual(@as(u64, 0), loadRamRoom(null).?.available());
+}
+
+test "Metal load room: a resident Splash model shares the ceiling with MLX" {
+    if (comptime @import("builtin").os.tag != .macos) return error.SkipZigTest;
+    const GiB: u64 = 1 << 30;
+    const mem = system.memoryOverrides();
+    const saved = mem.*;
+    defer mem.* = saved;
+    mem.* = .{
+        .device_working_set = 64 * GiB,
+        .static_ceiling = 32 * GiB,
+        .load_available = 40 * GiB,
+        .mlx = .{ .active = 10 * GiB, .pool = 3 * GiB },
+    };
+    const reg = try model_registry_mod.ModelRegistry.init(testing.allocator, testing.io, null, 3, 0, null);
+    defer reg.deinit();
+    const native = try reg.registerStub("native", "native", 0);
+    const other = try reg.registerStub("other", "other", 0);
+    var engine: @import("../../../host/engines/served.zig").Served = undefined;
+    engine.kind = .splash;
+    other.engine = &engine;
+    defer other.engine = null;
+    reg.mutex.lockUncancelable(testing.io);
+    reg.markReadyLocked(native, 10 * GiB);
+    reg.markReadyLocked(other, 13 * GiB);
+    reg.mutex.unlock(testing.io);
+
+    // The 8 GiB pack fits the remaining 9 GiB until warmup is included.
+    const pack = 8 * GiB;
+    const avail = availForLoad(reg, testing.io, pack);
+    try testing.expectEqual(PreflightVerdict.refuse, preflightVerdict(pack, 0, avail, false));
+    try testing.expectEqual(9 * GiB, avail);
+    mem.mlx.?.active -= GiB;
+    try testing.expectEqual(10 * GiB, availForLoad(reg, testing.io, pack));
+    // Available RAM already excludes these wired pages. Never debit it twice.
+    mem.load_available = 7 * GiB;
+    try testing.expectEqual(7 * GiB, availForLoad(reg, testing.io, 1));
+    mem.load_available = 40 * GiB;
+    engine.kind = .ane;
+    try testing.expectEqual(23 * GiB, availForLoad(reg, testing.io, 1));
+    engine.kind = .sushi;
+    var active: u64 = 15 * GiB;
+    engine.table = &@import("../../../testing/fake_engine.zig").memory_only;
+    engine.handle = &active;
+    try testing.expectEqual(8 * GiB, availForLoad(reg, testing.io, 1));
+    active = 13 * GiB;
+    try testing.expectEqual(10 * GiB, availForLoad(reg, testing.io, 1));
+    engine.kind = .llama;
+    try testing.expectEqual(10 * GiB, availForLoad(reg, testing.io, 1));
+    other.state = .unloaded;
+    try testing.expectEqual(23 * GiB, availForLoad(reg, testing.io, 1));
+}
+
+test "Metal load room: an idle GGUF frees Metal space but its file pages already count as free RAM" {
+    if (comptime @import("builtin").os.tag != .macos) return error.SkipZigTest;
+    const GiB: u64 = 1 << 30;
+    const mem = system.memoryOverrides();
+    const saved = mem.*;
+    defer mem.* = saved;
+    mem.* = .{
+        .device_working_set = 32 * GiB,
+        .load_available = 40 * GiB,
+        .mlx = .{ .active = 0, .pool = 0 },
+    };
+    const reg = try model_registry_mod.ModelRegistry.init(testing.allocator, testing.io, null, 2, 0, null);
+    defer reg.deinit();
+    const gguf = try reg.registerStub("gguf", "gguf", 0);
+    var engine: @import("../../../host/engines/served.zig").Served = undefined;
+    engine.kind = .llama;
+    gguf.engine = &engine;
+    defer gguf.engine = null;
+    reg.mutex.lockUncancelable(testing.io);
+    reg.markReadyLocked(gguf, 23 * GiB);
+    reg.mutex.unlock(testing.io);
+
+    const need = loadRequirementBytes(8 * GiB);
+    const metal_only = loadRamRoom(reg).?;
+    mem.load_available = 9 * GiB;
+    const both = loadRamRoom(reg).?;
+    var victims: [1]*model_registry_mod.LoadedModel = undefined;
+    reg.mutex.lockUncancelable(testing.io);
+    defer reg.mutex.unlock(testing.io);
+    try testing.expectEqual(@as(usize, 0), reg.planRamEvictionsLocked("new", &victims, both, need));
+    gguf.keep_resident = true;
+    try testing.expectEqual(@as(usize, 0), reg.planRamEvictionsLocked("new", &victims, metal_only, need));
+    gguf.keep_resident = false;
+    try testing.expectEqual(@as(usize, 1), reg.planRamEvictionsLocked("new", &victims, metal_only, need));
+    try testing.expect(victims[0] == gguf);
 }
 
 test "Metal load room: only two unknown limits bypass preflight" {
@@ -803,13 +913,13 @@ test "Metal load room: only two unknown limits bypass preflight" {
     defer system.reading_override = vm;
     system.reading_override = system.plantVm(0, 16384, .{ .wired = 0, .anonymous = 0, .compressor = 0, .purgeable = 0, .file = 0 });
     mem.* = .{ .device_working_set = 10 * GiB, .mlx = .{ .active = 2 * GiB, .pool = 0 } };
-    try testing.expectEqual(8 * GiB, loadAvail(testing.io));
+    try testing.expectEqual(8 * GiB, loadAvail(null));
     mem.device_working_set = 0;
-    try testing.expectEqual(@as(u64, 0), loadAvail(testing.io));
+    try testing.expectEqual(@as(u64, 0), loadAvail(null));
     mem.load_available = 5 * GiB;
-    try testing.expectEqual(5 * GiB, loadAvail(testing.io));
+    try testing.expectEqual(5 * GiB, loadAvail(null));
     mem.load_available = 0;
-    try testing.expect(memInsufficientForLoad(GiB, loadAvail(testing.io)));
+    try testing.expect(memInsufficientForLoad(GiB, loadAvail(null)));
 }
 
 test "effectiveAvailableBytes is capped by the GPU working-set limit" {
@@ -857,6 +967,24 @@ test "the preflight bills an MTP sidecar the index never names, never an in-chec
     try std.testing.expectEqual(@as(u64, 0), mtpSidecarDiskBytes(io, std.testing.allocator, dir, false));
     try tmp.dir.deleteFile(io, "mtp/weights.safetensors");
     try std.testing.expectEqual(@as(u64, 0), mtpSidecarDiskBytes(io, std.testing.allocator, dir, true));
+}
+
+test "MTP admission: root and nested files share the load's shard accounting" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = tmp.dir;
+    const root = "mtp.safetensors";
+    const nested = "mtp/weights.safetensors";
+    try dir.createDirPath(io, "mtp");
+    try dir.writeFile(io, .{ .sub_path = root, .data = "1234" });
+    try dir.writeFile(io, .{ .sub_path = nested, .data = "123456" });
+    try testing.expectEqual(@as(u64, 0), extraMtpBytes(io, dir, root, false));
+    try testing.expectEqual(@as(u64, 4), extraMtpBytes(io, dir, root, true));
+    try testing.expectEqual(@as(u64, 6), extraMtpBytes(io, dir, nested, false));
+    try dir.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data = "{\"weight_map\":{\"w\":\"mtp/weights.safetensors\"}}" });
+    try testing.expectEqual(@as(u64, 4), extraMtpBytes(io, dir, root, false));
+    try testing.expectEqual(@as(u64, 0), extraMtpBytes(io, dir, nested, false));
 }
 
 test "media bill: CUDA checks the weights against RAM and only the working set against the GPU" {

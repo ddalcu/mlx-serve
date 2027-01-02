@@ -140,7 +140,7 @@ struct ChatModelPill: View {
                     // built from stays the identity and is still what the menu
                     // rows carry underneath — this is the label, not a rename.
                     Text(ModelDisplayName.pretty(pill.name))
-                        .font(compact ? .app(.callout, weight: .semibold) : .app(.callout, weight: .medium))
+                        .font(compact ? .app(.callout, weight: .semibold) : .app(.rowTitle, weight: .medium))
                         .lineLimit(1)
                         .truncationMode(.middle)
                         .frame(maxWidth: compact ? Self.compactNameWidth : Self.maxNameWidth,
