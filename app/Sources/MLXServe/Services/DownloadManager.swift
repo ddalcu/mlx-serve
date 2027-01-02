@@ -1707,6 +1707,37 @@ class DownloadManager: ObservableObject {
         }
     }
 
+    /// What `cancel(repoId)` would delete right now, in the words its button shows; nil when every file stays.
+    func cancelWarning(_ repoId: String) -> String? {
+        let isLive = activeTasks[repoId] != nil
+        if !isLive, bundleFetches[repoId] != nil, case .bundle(let bundle) = lastRequest[repoId] {
+            return cancelWarning(bundle)
+        }
+        let everything = "Deletes what has downloaded so far."
+        let partials = "Deletes the unfinished files. Finished ones stay."
+        if packFileFetches.contains(repoId) || gemFetches.contains(repoId) { return partials }
+        switch lastRequest[repoId] {
+        case .resume: return nil
+        case .update: return partials
+        case .gguf: return isLive ? everything : partials
+        case .mlxVariant: return everything
+        case .repo, .bundle, nil:
+            if isLive { return everything }
+            let wipes = FileManager.default.fileExists(atPath: newLayoutDir(for: repoId))
+                && Self.downloadedGgufPaths(rootDir: modelsDir, repoId: repoId).isEmpty
+            return wipes ? everything : nil
+        }
+    }
+
+    /// The same for `cancelBundle`.
+    func cancelWarning(_ bundle: MediaBundle) -> String? {
+        let created = bundle.components.compactMap { bundleFetches[$0.repo] }
+        guard !created.isEmpty else { return nil }
+        guard created.contains(true) else { return "Deletes the unfinished files. Finished ones stay." }
+        let keepsOne = bundle.components.contains { bundleFetches[$0.repo] == nil && componentReady($0) }
+        return keepsOne ? "Deletes the unfinished model. Finished ones stay." : "Deletes what has downloaded so far."
+    }
+
     /// Post-await cleanup for the start() wrappers. When the task was cancelled
     /// mid-flight, drop the (possibly `.failed`) row and wipe the whole download
     /// dir. Runs after `download()` has fully returned, so the file handle is

@@ -454,7 +454,7 @@ struct TranscriptTrayRow: View {
                 Image(systemName: "folder")
             }
             .buttonStyle(.plain)
-            .help("Open the transcripts folder")
+            .hoverCard("Open the transcripts folder")
             if (missing.isEmpty && !engineMissing) || recording {
                 Toggle("", isOn: Binding(get: { recording }, set: { on in
                     Task {

@@ -118,8 +118,7 @@ struct SeedField: View {
                         .modifier(PaneChip(square: true))
                 }
                 .buttonStyle(.plain)
-                .help("Roll a new seed")
-                .accessibilityLabel("Roll a new seed")
+                .hoverCard("Roll a new seed", "The same prompt gives a different result.")
             }
         }
     }

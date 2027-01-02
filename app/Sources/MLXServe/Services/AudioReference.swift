@@ -29,6 +29,13 @@ enum AudioReference {
         }
     }
 
+    private static let recordedPrefix = "ref-recorded-"
+    /// What Settings stores as the name of a voice clip recorded there.
+    static let recordedLabel = "Recorded clip"
+
+    /// Whether this clip was recorded in the app, so there is no original elsewhere.
+    static func isRecording(_ url: URL) -> Bool { url.lastPathComponent.hasPrefix(recordedPrefix) }
+
     // MARK: - Public entry points
 
     /// Normalize a clip recorded by `AudioRecorder` (float32-LE 16 kHz mono
@@ -41,7 +48,7 @@ enum AudioReference {
         guard !samples.isEmpty else { throw RefError.emptyRecording }
         let resampled = try resample(samples, from: sourceSampleRate, to: targetSampleRate)
         let wav = wavData(fromMonoFloat: resampled, sampleRate: Int(targetSampleRate))
-        return try writeTempWav(wav)
+        return try writeTempWav(wav, prefix: recordedPrefix)
     }
 
     /// Normalize an arbitrary audio file (any container/rate AVFoundation can
@@ -205,11 +212,11 @@ enum AudioReference {
         return (out, processing.sampleRate)
     }
 
-    private static func writeTempWav(_ data: Data) throws -> URL {
+    private static func writeTempWav(_ data: Data, prefix: String = "ref-") throws -> URL {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("mlx-serve-tts-ref", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let url = dir.appendingPathComponent("ref-\(UUID().uuidString).wav")
+        let url = dir.appendingPathComponent("\(prefix)\(UUID().uuidString).wav")
         try data.write(to: url)
         return url
     }

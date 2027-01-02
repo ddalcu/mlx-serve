@@ -333,7 +333,7 @@ struct ModelPaletteRowView: View, Equatable {
                 }
                 .buttonStyle(.plain)
                 .font(.app(.callout))
-                .help(hasOverrides ? "Model settings (this model has its own context / KV settings)" : "Model settings")
+                .hoverCard("Model settings", hasOverrides ? "Custom settings are active for this model." : "")
             }
         }
         // The settings button fills the row's height, no more.

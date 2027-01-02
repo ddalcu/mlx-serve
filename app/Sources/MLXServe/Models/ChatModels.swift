@@ -279,6 +279,8 @@ struct ChatAudio: Identifiable, Codable, Equatable {
     var path: String?
     var pcm: Data       // float32-LE 16 kHz mono samples; empty when the file is gone
 
+    static let recordingName = "Recording"
+
     enum CodingKeys: String, CodingKey { case id, name, path }
 
     init(name: String, pcm: Data, path: String? = nil) {

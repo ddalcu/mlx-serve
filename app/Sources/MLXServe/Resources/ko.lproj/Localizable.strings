@@ -41,7 +41,6 @@
 "Wants to run “%@”. %@" = "“%@” 실행 요청. %@";
 "Couldn't read video" = "비디오를 읽지 못했습니다";
 "Create an integration at notion.so/my-integrations and share pages with it." = "notion.so/my-integrations에서 통합을 만들고 해당 통합에 페이지를 공유하세요.";
-"Thinking · %@" = "생각 중 · %@";
 "Thinking · %lld tokens" = "생각 중 · %lld토큰";
 "the sandbox guest has no ssh channel — turn on guest networking in Settings → Agent Sandbox" = "샌드박스 게스트에 ssh 채널이 없습니다 — 설정 → 에이전트 샌드박스에서 게스트 네트워크를 켜세요";
 "%lld token%@" = "%lld토큰";
@@ -75,6 +74,7 @@
 "Start the server and load the selected model." = "서버를 시작하고 선택한 모델을 로드합니다.";
 "Chat" = "채팅";
 "Back" = "뒤로";
+"Forward" = "앞으로";
 "Remove this reference image" = "이 참조 이미지 제거";
 "mulling" = "곰곰이 생각 중";
 "Share all models" = "모든 모델 공유";
@@ -179,9 +179,11 @@
 "Playlist" = "재생 목록";
 "Previous" = "이전";
 "Radio" = "라디오";
+"Reset %@…" = "%@ 재설정…";
 "Repeat" = "반복";
 "Seek" = "탐색";
 "Shuffle" = "셔플";
+"AI Radio" = "AI 라디오";
 "Start AI Radio" = "AI 라디오 시작";
 "Stereo" = "스테레오";
 "Stop AI Radio" = "AI 라디오 정지";
@@ -337,7 +339,8 @@
 "System RAM: %@" = "시스템 RAM: %@";
 "German" = "독일어";
 "Downloaded and ready to use" = "다운로드 완료, 사용 준비됨";
-"Take the note back into the composer; nothing is sent while you edit" = "메모를 입력창으로 되돌립니다. 편집하는 동안에는 전송하지 않습니다";
+"Edit this note" = "이 메모 편집";
+"Puts it back in the composer. Nothing is sent while you edit." = "메모를 입력창으로 되돌립니다. 편집하는 동안에는 전송하지 않습니다.";
 "From an attached first frame" = "첨부한 첫 프레임에서";
 "Recommended" = "권장";
 "Common tempos" = "일반적인 템포";
@@ -438,7 +441,7 @@
 "Download another" = "다른 항목 다운로드";
 "jazz-handing" = "발랄하게 구상 중";
 "%@ · %lld GPU · %lld GB" = "%@ · GPU %lld개 · %lld GB";
-"Copy the ssh command — opens another session into the same guest" = "ssh 명령 복사 — 같은 게스트에 다른 세션을 엽니다";
+"Copy the ssh command" = "ssh 명령 복사";
 "%@ — no longer installed" = "%@ — 설치되어 있지 않음";
 "No cloud, no API keys. All processing stays on your device." = "클라우드도, API 키도 필요 없습니다. 모든 처리는 기기에서 이루어집니다.";
 "env" = "환경";
@@ -449,11 +452,11 @@
 "This agent can't answer until %@ is on disk. Nothing is downloaded automatically." = "이 에이전트는 %@이(가) 디스크에 있어야 답변할 수 있습니다. 자동으로 다운로드되지 않습니다.";
 "Change viewpoint" = "시점 변경";
 "Delete task" = "작업 삭제";
+"Removes the task, its past runs and its files." = "작업, 지난 실행 기록, 작업 파일을 제거합니다.";
 "The reference recording was empty." = "참조 녹음이 비어 있습니다.";
 "MiniMax-H3 REF2VA was trained on six labelled sections starting with “%@”. retention_analysis: is what states each reference's role. Try Examples or Prompt tips above." = "MiniMax-H3 REF2VA는 “%@”로 시작하는 여섯 개의 라벨이 있는 섹션으로 학습되었습니다. retention_analysis:에는 각 참조의 역할을 적습니다. 위의 예시 또는 프롬프트 팁을 참고하세요.";
 "Don't show again" = "다시 표시하지 않음";
 "Q4_0 (≈4× smaller, some quality cost)" = "Q4_0(≈4배 작음, 품질 일부 손실)";
-"ON in this chat" = "이 채팅에서 켜짐";
 "%lld tool%@" = "도구 %lld개";
 "About to send…" = "전송 준비 중…";
 "Off (dense bf16)" = "끔(밀집 bf16)";
@@ -462,6 +465,20 @@
 "%@ model%@ on disk" = "디스크에 모델 %@개";
 "Answer as agent" = "에이전트로 응답";
 "Cancel download" = "다운로드 취소";
+"Deletes what has downloaded so far." = "지금까지 다운로드한 내용을 삭제합니다.";
+"The file stays on disk." = "파일은 디스크에 그대로 남습니다.";
+"The folder stays on disk." = "폴더는 디스크에 그대로 남습니다.";
+"This chat stays as it is." = "이 채팅은 그대로 유지됩니다.";
+"The same prompt gives a different result." = "같은 프롬프트로 다른 결과가 나옵니다.";
+"Fetches only what is missing." = "빠진 부분만 다운로드합니다.";
+"Other quants of this model stay." = "이 모델의 다른 양자화 버전은 그대로 남습니다.";
+"Deletes the unfinished files. Finished ones stay." = "완료되지 않은 파일을 삭제합니다. 완료된 파일은 유지됩니다.";
+"Deletes the unfinished model. Finished ones stay." = "완료되지 않은 모델을 삭제합니다. 완료된 모델은 유지됩니다.";
+"Pause download" = "다운로드 일시 정지";
+"Resume download" = "다운로드 재개";
+"Resume this download" = "이 다운로드 재개";
+"Update from %@: %lld file, %@" = "%@에서 업데이트: 파일 %lld개, %@";
+"Update from %@: %lld files, %@" = "%@에서 업데이트: 파일 %lld개, %@";
 "Paste raw PAT for headless auth — we base64-encode it" = "헤드리스 인증용 원시 PAT를 붙여넣으세요 — base64로 인코딩합니다";
 "Neural Engine prefill boost" = "Neural Engine 프리필 가속";
 "Reading settings…" = "설정 읽는 중…";
@@ -598,7 +615,6 @@
 "Generate Image" = "이미지 생성";
 "Model unreachable" = "모델에 연결할 수 없음";
 "Needs about %@ — your Mac can use about %@ for a model." = "약 %@이(가) 필요합니다 — 이 Mac은 모델에 약 %@을(를) 사용할 수 있습니다.";
-"Tools · %@" = "도구 · %@";
 "LTX-Video 2.5 (8-bit, best quality, ~59 GB)" = "LTX-Video 2.5(8비트, 최고 품질, 약 59GB)";
 "Questions" = "질문";
 "Presence penalty" = "존재 페널티";
@@ -614,7 +630,8 @@
 "no working folder is set for this session — the agent's file tools always run confined to one, in every mode. Set a working folder (the folder icon on the Agent pill, or Settings → Agent Sandbox) and retry." = "이 세션에 작업 폴더가 설정되지 않았습니다 — 에이전트의 파일 도구는 모든 모드에서 항상 하나의 폴더 안에서만 실행됩니다. 작업 폴더를 설정한 후(에이전트 표시의 폴더 아이콘 또는 설정 → 에이전트 샌드박스) 다시 시도하세요.";
 "api key" = "API 키";
 "Composing music" = "음악 작곡 중";
-"Remove the source image (back to text-to-image)" = "소스 이미지 제거(텍스트-이미지로 돌아가기)";
+"Remove the source image" = "소스 이미지 제거";
+"Back to text-to-image." = "텍스트-이미지로 돌아갑니다.";
 "This model is %@. Click to unlock and delete it." = "이 모델은 %@ 상태입니다. 잠금을 해제하고 삭제하려면 클릭하세요.";
 "Installing — the app will relaunch" = "설치 중 — 앱이 다시 실행됩니다";
 "No 3D model yet" = "아직 3D 모델이 없습니다";
@@ -945,7 +962,7 @@
 "Show earlier messages" = "이전 메시지 보기";
 "Composing" = "작곡 중";
 "Generate Anyway" = "그래도 생성";
-"Model settings (this model has its own context / KV settings)" = "모델 설정 (이 모델 전용 컨텍스트 / KV 설정)";
+"Custom settings are active for this model." = "이 모델에 사용자 지정 설정이 적용 중입니다.";
 "Go ahead…" = "말씀하세요…";
 "Repetition penalty" = "반복 페널티";
 "None loaded — models load on demand" = "로드된 모델 없음 — 필요할 때 모델을 로드함";
@@ -996,7 +1013,6 @@
 "THIS MAC" = "이 MAC";
 "Strong at coding and multi-step agent work like using tools." = "코딩과 도구 사용 같은 다단계 에이전트 작업에 강합니다.";
 "Generate a variation of an existing image, guided by the prompt (image-to-image)." = "프롬프트에 따라 기존 이미지의 변형을 생성합니다(이미지-투-이미지).";
-"Model Settings for the selected model (context, KV cache, MTP)" = "선택한 모델의 모델 설정(컨텍스트, KV 캐시, MTP)";
 "Name" = "이름";
 "Match generation size" = "생성 크기에 맞춤";
 "Restore" = "복원";
@@ -1115,6 +1131,7 @@
 "768 × 1344 (9:16 portrait) — 2.9x slower" = "768 × 1344 (9:16 세로) — 2.9배 느림";
 "brassy" = "당당하게";
 "Delete model" = "모델 삭제";
+"Unlock to delete" = "잠금 해제 후 삭제";
 "Check Now" = "지금 확인";
 "Enable Assistant MTP Drafter model" = "Assistant MTP 드래프터 모델 활성화";
 "Preview reference" = "참조 미리보기";
@@ -1139,7 +1156,7 @@
 "The model is loaded when the run starts." = "실행이 시작될 때 모델이 로드됩니다.";
 "Telegram conversation (view only)" = "Telegram 대화(보기 전용)";
 "ON" = "켜짐";
-"Remove the clip — voice mode falls back to the system voice" = "클립 제거 — 음성 모드는 시스템 음성으로 돌아갑니다";
+"Voice mode falls back to the system voice." = "음성 모드는 시스템 음성으로 돌아갑니다.";
 "768 × 1344 (portrait 9:16)" = "768 × 1344 (세로 9:16)";
 "120 — pop / house" = "120 — 팝 / 하우스";
 "768 × 1024 (3:4 portrait) — 1.8x slower" = "768 × 1024 (3:4 세로) — 1.8배 느림";
@@ -1315,7 +1332,8 @@
 "Copy the entire log to the clipboard" = "전체 로그를 클립보드에 복사";
 "Double-click to open" = "이중 클릭하여 열기";
 "Loading %@…" = "%@ 로드 중…";
-"Unload from memory (the model reloads on its next use)" = "메모리에서 내리기(다음에 사용할 때 모델을 다시 로드함)";
+"Unload from memory" = "메모리에서 내리기";
+"The model reloads on its next use." = "다음에 사용할 때 모델을 다시 로드합니다.";
 "From a normal map" = "노멀 맵에서";
 "Remove this reference" = "이 참조 제거";
 "Unsupported architecture" = "지원되지 않는 아키텍처";
@@ -1533,7 +1551,7 @@
 "Change Model" = "모델 변경";
 "Name is too long" = "이름이 너무 깁니다";
 "Edit Reply" = "답변 편집";
-"Regenerate this reply (⌘R)" = "이 답변 다시 생성(⌘R)";
+"Regenerate this reply" = "이 답변 다시 생성";
 "Duration" = "길이";
 "Thinking" = "생각";
 "Copy Path" = "경로 복사";
@@ -1545,6 +1563,7 @@
 "Delete" = "삭제";
 "None (app defaults)" = "없음(앱 기본값)";
 "Delete chat" = "채팅 삭제";
+"Removes the chat and its messages." = "채팅과 그 메시지를 제거합니다.";
 "daydreaming" = "상상의 나래를 펴는 중";
 "Remove photo" = "사진 제거";
 "wrangling" = "생각을 정리하는 중";
@@ -1583,7 +1602,7 @@
 "malformed" = "형식 오류";
 "The file is kept at %@." = "파일은 %@에 보관됩니다.";
 "Stop the running server." = "실행 중인 서버를 중단합니다.";
-"Open Server Log in a separate window (easier copy/paste)" = "별도의 윈도우에서 서버 로그 열기(복사하여 붙여넣기가 더 쉬움)";
+"Open the log in a separate window." = "별도 윈도우에서 로그를 엽니다.";
 "Max tokens" = "최대 토큰";
 "Create speech" = "음성 생성";
 "Chinese" = "중국어";
@@ -1780,7 +1799,7 @@
 "Microphone access needed" = "마이크 접근 필요";
 "Branch Chat From Here" = "여기서 채팅 분기";
 "Reaction meme" = "리액션 밈";
-"ON in another chat — click to move it here" = "다른 채팅에서 켜짐 — 클릭하여 여기로 이동";
+"On in another chat. Click to move it here." = "다른 채팅에서 켜져 있습니다. 클릭하면 여기로 옮깁니다.";
 "The %@ session could not start" = "%@ 세션을 시작할 수 없습니다";
 "Tokens guessed ahead" = "미리 추측한 토큰";
 "Install" = "설치";
@@ -1823,12 +1842,15 @@
 "Also offer test builds published before a release. They get new models first and can have bugs." = "정식 출시 전에 공개된 테스트 빌드도 제안합니다. 새 모델을 먼저 지원하지만 버그가 있을 수 있습니다.";
 "Remove from Project" = "프로젝트에서 제거";
 "Reveal in Finder" = "Finder에서 보기";
+"Save as .ply" = ".ply로 저장";
+"For viewers that support .ply files." = ".ply 파일을 지원하는 뷰어용입니다.";
 "Which model" = "사용할 모델";
 "New agent" = "새로운 에이전트";
 "Run arbitrary shell commands (use with caution)" = "임의의 셸 명령 실행(주의해서 사용)";
 "Log to file" = "파일에 로그 기록";
 "Drafter checkpoint" = "드래프터 체크포인트";
 "Stop background process %@" = "백그라운드 프로세스 %@ 중단";
+"Ends the process right away." = "프로세스를 바로 종료합니다.";
 "degraded" = "저하됨";
 "%lld discarded" = "%lld개 제외됨";
 "Your system prompt and skills already match the latest built-in versions." = "시스템 프롬프트와 스킬이 이미 최신 내장 버전과 일치합니다.";
@@ -1908,6 +1930,7 @@
 "Hugging Face API error (HTTP %lld)" = "Hugging Face API 오류(HTTP %lld)";
 "Delete Turn" = "턴 삭제";
 "Stop" = "중단";
+"Send" = "보내기";
 "Describe your shot like a cinematographer — subject, action, camera movement, lighting, setting. 4–8 sentences. Put spoken dialogue in quotes to make characters talk. Click Examples above for a starting point." = "촬영 감독처럼 장면을 설명하세요 — 피사체, 동작, 카메라 움직임, 조명, 배경. 4–8문장으로 작성하세요. 인물이 말하게 하려면 대사를 따옴표로 묶으세요. 위의 예시를 클릭하면 시작점으로 사용할 수 있습니다.";
 "Continuous batching, KV-cache quantization, and the cross-request hot prefix cache. Server-launch flags — restart to apply." = "연속 배치, KV 캐시 양자화, 요청 간 접두사 캐시 설정입니다. 서버 실행 설정이므로 적용하려면 다시 시작하세요.";
 "Connection String (DSN)" = "연결 문자열(DSN)";
@@ -2150,6 +2173,7 @@
 "Joining shots…" = "샷을 잇는 중…";
 "Shot %lld of %lld: %@" = "샷 %lld/%lld: %@";
 "Cancel generation" = "생성 취소";
+"The unfinished track is lost." = "만들던 곡은 사라집니다.";
 "%@, %lld steps%@, %lld shots · %@" = "%@, %lld단계%@, 샷 %lld개 · %@";
 "Waiting for the model…" = "모델을 기다리는 중…";
 "The model used its whole token budget thinking and wrote nothing. Try again." = "모델이 토큰 예산을 모두 생각하는 데 써서 아무것도 작성하지 못했습니다. 다시 시도하세요.";
@@ -2409,9 +2433,10 @@
 "Voice needs its speech model" = "음성 모드에 음성 인식 모델이 필요합니다";
 "Voice mode turns what you say into words on this Mac with Qwen3-ASR (about 1 GB). Download it, then enable Voice again." = "음성 모드는 이 Mac에서 Qwen3-ASR(약 1GB)로 말한 내용을 글로 바꿉니다. 다운로드한 다음 음성을 다시 켜세요.";
 "Download Qwen3-ASR" = "Qwen3-ASR 다운로드";
+"Voice mode" = "음성 모드";
+"Talk to the model hands-free. What you say is transcribed on this Mac and the answer spoken in your chosen voice." = "손을 쓰지 않고 모델과 대화하세요. 말한 내용은 이 Mac에서 받아쓰고, 답은 선택한 목소리로 읽어 줍니다.";
 "Needs Nemotron 3.5 Transcribe" = "Nemotron 3.5 Transcribe 모델이 필요합니다";
 "Nemotron 3.5 Transcribe is unavailable on this Mac. Install the converted model or choose another transcription model in Settings → Voice & Transcribe." = "이 Mac에서 Nemotron 3.5 Transcribe를 사용할 수 없습니다. 변환한 모델을 설치하거나 설정 → 음성 및 받아쓰기에서 다른 음성 인식 모델을 선택하세요.";
-"Voice mode — talk to the model hands-free. What you say is transcribed on this Mac and the answer spoken in your chosen voice." = "음성 모드 — 손을 쓰지 않고 모델과 대화하세요. 말한 내용은 이 Mac에서 받아쓰고, 답은 선택한 목소리로 읽어 줍니다.";
 "LFM3 (19 languages)" = "LFM3 (19개 언어)";
 "LFM3 voice" = "LFM3 목소리";
 "Speaking needs LFM3 Audio 2B (about 2.5 GB)." = "읽어 주려면 LFM3 Audio 2B(약 2.5GB)가 필요합니다.";
@@ -2424,7 +2449,7 @@
 "Talk to it and it answers in its own voice: native voice mode, transcription and text to speech in 19 languages, all in one small model." = "말을 걸면 자기 목소리로 답합니다: 네이티브 음성 모드, 받아쓰기, 19개 언어 텍스트 음성 변환을 작은 모델 하나에 모두 담았습니다.";
 "Sees, hears and speaks" = "보고, 듣고, 말합니다";
 "Everything at once: pictures, video and your voice in, text or its own voice out. Native voice mode in a model under 3 GB." = "한 번에 모두: 사진, 동영상, 목소리를 넣으면 글이나 자기 목소리로 답합니다. 3GB 미만 모델로 쓰는 네이티브 음성 모드.";
-"Voice mode — the model hears you itself, and the voice chosen in Settings reads its answer." = "음성 모드 — 모델이 직접 듣고, 설정에서 고른 목소리가 답을 읽어 줍니다.";
+"The model hears you itself, and the voice chosen in Settings reads its answer." = "모델이 직접 듣고, 설정에서 고른 목소리가 답을 읽어 줍니다.";
 "LiquidAI's speech model: 19 languages, a female and a male voice each. When your chat model is LFM3 Audio or Omni, that same model reads the answers, with no second model." = "LiquidAI의 음성 모델: 19개 언어, 언어마다 여성과 남성 목소리가 하나씩 있습니다. 채팅 모델이 LFM3 Audio나 Omni이면 두 번째 모델 없이 같은 모델이 답을 읽어 줍니다.";
 
 /* Models > Plugins (list + detail) */
@@ -2558,7 +2583,9 @@
 "Intelligence: %lld" = "지능: %lld";
 "Speed: %lld" = "속도: %lld";
 "A decision model an outside plugin serves. It is not a chat model: it answers typed questions about the state with calibrated probabilities." = "외부 플러그인이 제공하는 의사결정 모델입니다. 채팅 모델이 아니며, 상태에 대한 유형이 지정된 질문에 보정된 확률과 함께 답합니다.";
-"Pause session (stops VM to free memory)" = "세션 일시 중지(VM을 중지하여 메모리 확보)";
+"Pause session" = "세션 일시 중지";
+"Stops it for now. Open it in the sidebar to resume." = "세션을 잠시 멈춥니다. 사이드바에서 열면 다시 이어집니다.";
+"Stops whatever is running in it." = "실행 중인 작업이 모두 중단됩니다.";
 "Pause Session" = "세션 일시 중지";
 "Resume Session" = "세션 재개";
 "Pause & Free Memory" = "일시 중지 및 메모리 확보";
@@ -2584,8 +2611,14 @@
 "Writes an intermediate ABC score and saves it beside the WAV so you can edit and re-render in Cover mode." = "중간 ABC 악보를 작성해 WAV 옆에 저장하므로 커버 모드에서 수정해 다시 렌더링할 수 있습니다.";
 "Cover needs an ABC score." = "커버 모드에는 ABC 악보가 필요합니다.";
 "Agent Sandbox: the RAM its virtual machine is using." = "에이전트 샌드박스: 가상 머신이 사용 중인 RAM입니다.";
-"Stop the Agent Sandbox. Its terminal sessions end; the next sandboxed command starts it again." = "에이전트 샌드박스를 중지합니다. 터미널 세션이 종료되며, 다음 샌드박스 명령이 다시 시작합니다.";
-"Start the Agent Sandbox." = "에이전트 샌드박스를 시작합니다.";
+"Stop the Agent Sandbox" = "에이전트 샌드박스 중지";
+"The next sandboxed command starts it again." = "다음 샌드박스 명령이 다시 시작합니다.";
+"Stops everything running in it, including terminal sessions." = "터미널 세션을 포함해 안에서 실행 중인 모든 작업이 중단됩니다.";
+"The recording is deleted." = "녹음이 삭제됩니다.";
+"You'll need to record it again." = "다시 녹음해야 합니다.";
+"You can't resume this session afterwards." = "닫으면 이 세션을 다시 이어갈 수 없습니다.";
+"Removes this turn's tool calls and results." = "이번 턴의 도구 호출과 결과가 삭제됩니다.";
+"Start the Agent Sandbox" = "에이전트 샌드박스 시작";
 "Voice chat silence" = "음성 대화 무음 대기 시간";
 "How long hands-free voice chat waits after you stop speaking before sending your turn." = "핸즈프리 음성 대화에서 말이 끝난 후 메시지를 보내기까지 기다리는 시간입니다.";
 "%.1f s" = "%.1f초";

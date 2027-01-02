@@ -313,7 +313,7 @@ struct BenchmarkView: View {
                         Image(systemName: "arrow.clockwise")
                     }
                     .controlSize(.small)
-                    .help("Re-read the server's settings")
+                    .hoverCard("Re-read the server's settings")
                 }
             }
         }

@@ -1198,7 +1198,9 @@ struct VideoGenView: View {
                     Image(systemName: "trash")
                 }
                 .buttonStyle(.borderless)
-                .help("Remove this shot")
+                .hoverCard("Remove this shot",
+                           warning: shot.wrappedValue.prompt.isEmpty && shot.wrappedValue.endFramePath == nil
+                               ? nil : "This can't be undone.")
             }
             if range.lowerBound < range.upperBound {
                 Slider(value: Binding(get: { Double(clampedSeconds(shot.wrappedValue.seconds)) },
@@ -1478,7 +1480,8 @@ struct VideoGenView: View {
                         }
                         .buttonStyle(.borderless)
                         .foregroundStyle(.secondary)
-                        .help("Clear \(title.lowercased())")
+                        .hoverCard(HoverCard(title: L10n.format("Clear %@", title.lowercased()),
+                                             body: L10n.text("The file stays on disk.")))
                     }
                 }
             } else {
@@ -1951,13 +1954,13 @@ struct VideoGenView: View {
                 Image(systemName: audioPlayer?.isPlaying == true ? "stop.circle.fill" : "play.circle")
             }
             .buttonStyle(.borderless)
-            .help(L10n.text(audioPlayer?.isPlaying == true ? "Stop preview" : "Preview the clip"))
+            .plainLabel(audioPlayer?.isPlaying == true ? "Stop preview" : "Preview the clip")
             Button(action: clear) {
                 Image(systemName: "multiply.circle.fill")
             }
             .buttonStyle(.borderless)
             .foregroundStyle(.secondary)
-            .help("Remove the clip")
+            .hoverCard("Remove the clip")
         }
     }
 
@@ -2499,7 +2502,7 @@ struct VideoGenView: View {
                     NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
                 } label: { Image(systemName: "folder") }
                 .buttonStyle(.borderless)
-                .help("Reveal in Finder")
+                .hoverCard("Reveal in Finder")
             }
         }
         .padding(8)

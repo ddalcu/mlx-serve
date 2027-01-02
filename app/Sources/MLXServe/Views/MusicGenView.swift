@@ -544,13 +544,13 @@ struct MusicGenView: View {
                             Spacer()
                             if clipPlayer.playingPath == url.path {
                                 Button { clipPlayer.stop() } label: { Image(systemName: "stop.circle.fill") }
-                                    .buttonStyle(.borderless).help("Stop preview")
+                                    .buttonStyle(.borderless).plainLabel("Stop preview")
                             } else {
                                 Button { clipPlayer.play(url.path) } label: { Image(systemName: "play.circle") }
-                                    .buttonStyle(.borderless).help("Preview source")
+                                    .buttonStyle(.borderless).plainLabel("Preview source")
                             }
                             Button { clearSource() } label: { Image(systemName: "xmark.circle.fill") }
-                                .buttonStyle(.borderless).foregroundStyle(.secondary).help("Clear source")
+                                .buttonStyle(.borderless).foregroundStyle(.secondary).hoverCard("Clear source")
                         }
                         // A header we cannot read leaves the pane with nothing
                         // to say about length, which is the one thing a source
@@ -677,13 +677,13 @@ struct MusicGenView: View {
                         Spacer()
                         if clipPlayer.playingPath == url.path {
                             Button { clipPlayer.stop() } label: { Image(systemName: "stop.circle.fill") }
-                                .buttonStyle(.borderless).help("Stop preview")
+                                .buttonStyle(.borderless).plainLabel("Stop preview")
                         } else {
                             Button { clipPlayer.play(url.path) } label: { Image(systemName: "play.circle") }
-                                .buttonStyle(.borderless).help("Preview reference")
+                                .buttonStyle(.borderless).plainLabel("Preview reference")
                         }
                         Button { clearReference() } label: { Image(systemName: "xmark.circle.fill") }
-                            .buttonStyle(.borderless).foregroundStyle(.secondary).help("Clear reference")
+                            .buttonStyle(.borderless).foregroundStyle(.secondary).hoverCard("Clear reference")
                     }
                 }
             } else if refBusy {
@@ -937,7 +937,7 @@ struct MusicGenView: View {
                                 Image(systemName: "chevron.down").modifier(PaneChip(square: true))
                             }
                             .modifier(PaneChipMenu())
-                            .help("Common tempos")
+                            .hoverCard("Common tempos")
                         }
                     }
                     advancedCell("Key") {
@@ -1046,7 +1046,7 @@ struct MusicGenView: View {
                     Image(systemName: "stop.fill").font(.app(.body))
                 }
                 .buttonStyle(.bordered)
-                .help("Cancel generation")
+                .hoverCard(.cancelSong)
             } else {
                 Button { tryGenerate() } label: {
                     Label("Generate", systemImage: "music.note").font(.app(.body)).frame(maxWidth: .infinity)

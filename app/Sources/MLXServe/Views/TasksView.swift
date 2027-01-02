@@ -188,7 +188,7 @@ private struct TaskDetailView: View {
                     Button(role: .destructive) {
                         scheduler.deleteTask(task.id)
                     } label: { Image(systemName: "trash") }
-                    .help("Delete task")
+                    .hoverCard(.deleteTask)
                 }
 
                 if server.status != .running {

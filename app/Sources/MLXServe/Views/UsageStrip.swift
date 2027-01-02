@@ -131,12 +131,12 @@ private struct SandboxRow: View {
             Button { sandbox.teardown() } label: { Image(systemName: "stop.fill").imageScale(.small) }
                 .buttonStyle(.plain)
                 .foregroundStyle(.secondary)
-                .help(L10n.text("Stop the Agent Sandbox. Its terminal sessions end; the next sandboxed command starts it again."))
+                .hoverCard(.stopSandbox)
         } else {
             Button { sandbox.start() } label: { Image(systemName: "play.fill").imageScale(.small) }
                 .buttonStyle(.plain)
                 .foregroundStyle(.secondary)
-                .help(L10n.text("Start the Agent Sandbox."))
+                .hoverCard("Start the Agent Sandbox")
         }
     }
 }

@@ -215,7 +215,8 @@ private struct AttachmentPreviewRow: View {
                 }
                 ForEach(Array(audio.enumerated()), id: \.offset) { idx, clip in
                     fileChip(idx: idx, name: clip.name, detail: L10n.format("Audio · %.1fs", clip.durationSeconds),
-                             icon: "waveform", tint: .purple) { audio.remove(at: idx) }
+                             icon: "waveform", tint: .purple,
+                             card: .removeAttachment(clip)) { audio.remove(at: idx) }
                 }
             }
         }
@@ -223,7 +224,8 @@ private struct AttachmentPreviewRow: View {
     }
 
     @ViewBuilder
-    private func removeButton(_ action: @escaping () -> Void) -> some View {
+    private func removeButton(_ card: HoverCard = HoverCard(title: L10n.text("Remove")),
+                              _ action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: "xmark.circle.fill")
                 .font(.app(.body))
@@ -231,6 +233,7 @@ private struct AttachmentPreviewRow: View {
                 .background(Circle().fill(.black.opacity(0.5)))
         }
         .buttonStyle(.plain)
+        .hoverCard(card)
         .offset(x: 4, y: -4)
     }
 
@@ -247,7 +250,9 @@ private struct AttachmentPreviewRow: View {
     }
 
     @ViewBuilder
-    private func fileChip(idx: Int, name: String, detail: String, icon: String, tint: Color, remove: @escaping () -> Void) -> some View {
+    private func fileChip(idx: Int, name: String, detail: String, icon: String, tint: Color,
+                          card: HoverCard = HoverCard(title: L10n.text("Remove")),
+                          remove: @escaping () -> Void) -> some View {
         ZStack(alignment: .topTrailing) {
             HStack(spacing: 6) {
                 Image(systemName: icon)
@@ -273,7 +278,7 @@ private struct AttachmentPreviewRow: View {
             .frame(maxWidth: 200, minHeight: 56, maxHeight: 56)
             .background(Color.secondary.opacity(0.15))
             .clipShape(RoundedRectangle(cornerRadius: 10))
-            removeButton(remove)
+            removeButton(card, remove)
         }
     }
 }
@@ -349,7 +354,7 @@ private struct DocumentFolderChip: View {
                     .foregroundStyle(.secondary)
             }
             .buttonStyle(.plain)
-            .help("Detach folder")
+            .hoverCard("Detach folder", "The folder stays on disk.")
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 4)
@@ -390,7 +395,7 @@ private struct MicButton: View {
     let toggle: () -> Void
 
     var body: some View {
-        Button(action: toggle) {
+        let button = Button(action: toggle) {
             HStack(spacing: 4) {
                 Image(systemName: recorder.isRecording ? "stop.fill" : "mic.fill")
                     .font(.app(.callout, weight: .medium))
@@ -419,7 +424,11 @@ private struct MicButton: View {
             .frame(minWidth: ChatMetrics.composerControlSize, minHeight: ChatMetrics.composerControlSize)
         }
         .buttonStyle(.plain)
-        .help(recorder.isRecording ? "Stop recording and attach" : "Record audio for the model to hear")
+        if recorder.isRecording {
+            button.plainLabel("Stop recording and attach")
+        } else {
+            button.hoverCard("Record audio for the model to hear")
+        }
     }
 
     private func timeString(_ t: TimeInterval) -> String {
@@ -1748,7 +1757,7 @@ struct ChatSidebar: View {
                 }
                 .buttonStyle(.plain)
                 .padding(.trailing, ChatMetrics.sidebarRowInset)
-                .help("Delete chat")
+                .hoverCard(.deleteChat)
             }
         }
         .onHover { isHovered in
@@ -1831,9 +1840,9 @@ struct ChatSidebar: View {
                                 .foregroundStyle(.secondary)
                         }
                         .buttonStyle(.plain)
-                        .help("Pause session (stops VM to free memory)")
+                        .hoverCard(.pauseSession)
                     }
-                    Button {
+                    let closeButton = Button {
                         requestCloseTerminal(t.id)
                     } label: {
                         Image(systemName: "xmark.circle.fill")
@@ -1842,7 +1851,13 @@ struct ChatSidebar: View {
                             .foregroundStyle(.secondary)
                     }
                     .buttonStyle(.plain)
-                    .help(t.isActive ? "End session" : "Close")
+                    if t.isActive {
+                        closeButton.hoverCard(.endSession(asksFirst: terminals.sessions.closeNeedsConfirmation(t.id)))
+                    } else if t.phase == .suspended {
+                        closeButton.hoverCard(.closePausedSession)
+                    } else {
+                        closeButton.plainLabel("Close")
+                    }
                 }
                 .padding(.trailing, ChatMetrics.sidebarRowInset)
             }
@@ -2345,7 +2360,7 @@ struct ChatDetailView: View {
         .buttonStyle(.plain)
         .menuIndicator(.hidden)
         .frame(width: ChatMetrics.composerControlSize, height: ChatMetrics.composerControlSize)
-        .composerTip(.attachments(audioSupported: audioSupported, videoSupported: videoSupported))
+        .hoverCard(.attachments(audioSupported: audioSupported, videoSupported: videoSupported))
     }
 
     private var attachmentMenuLabel: String {
@@ -2432,8 +2447,8 @@ struct ChatDetailView: View {
         .menuStyle(.button)
         .buttonStyle(.plain)
         .menuIndicator(.hidden)
-        .composerTip(.thinking(isOn: toolbarToggles.thinking,
-                               lockedBy: toolbarToggles.thinkingLockedBy))
+        .hoverCard(.thinking(isOn: toolbarToggles.thinking,
+                             lockedBy: toolbarToggles.thinkingLockedBy))
     }
 
     /// The brain disc's secondary-click menu: how hard the model thinks while
@@ -2471,9 +2486,9 @@ struct ChatDetailView: View {
         .menuStyle(.button)
         .buttonStyle(.plain)
         .menuIndicator(.hidden)
-        .composerTip(.tools(isOn: toolbarToggles.agent,
-                            workspace: session?.workingDirectory,
-                            lockedBy: toolbarToggles.toolsLockedBy))
+        .hoverCard(.tools(isOn: toolbarToggles.agent,
+                          workspace: session?.workingDirectory,
+                          lockedBy: toolbarToggles.toolsLockedBy))
     }
 
     /// Flip the tool loop for this chat. Shared by the wrench click and the
@@ -2605,7 +2620,7 @@ struct ChatDetailView: View {
         .menuStyle(.button)
         .buttonStyle(.plain)
         .menuIndicator(.hidden)
-        .composerTip(.mcp(isOn: toolbarToggles.mcp, lockedBy: toolbarToggles.mcpLockedBy))
+        .hoverCard(.mcp(isOn: toolbarToggles.mcp, lockedBy: toolbarToggles.mcpLockedBy))
     }
 
     @ViewBuilder
@@ -2752,6 +2767,7 @@ struct ChatDetailView: View {
             onDelete: onDelete,
             onEdit: onEdit,
             onRegenerate: onRegenerate,
+            regenerateWarning: onRegenerate == nil ? nil : HoverCard.regenerateWarning(session?.messages ?? []),
             onContinue: onContinue,
             onSelectRevision: { index in
                 appState.selectRevision(in: sessionId, messageId: m.id, index: index)
@@ -2791,6 +2807,7 @@ struct ChatDetailView: View {
                     TurnEndFooter(
                         endedAt: last.timestamp,
                         onRegenerate: canRegenerate ? { regenerateLastResponse() } : nil,
+                        regenerateWarning: HoverCard.regenerateWarning(session?.messages ?? []),
                         onDelete: { deleteTurn(endingAt: last.id) })
                 }
                 // Live media generation, under the tool-call row that
@@ -2969,10 +2986,6 @@ struct ChatDetailView: View {
                 .slashSkillMenu(matches: slashMatches,
                                 selection: min(slashSelection, max(0, slashMatches.count - 1)),
                                 onPick: { pickSlashSkill($0) })
-                // Hover cards for the row's bare glyphs. Drawn HERE, past the
-                // clip: an overlay on the control itself is cut off at the
-                // container's rounded edge and lands over the text field.
-                .composerTipOverlay()
               }   // end else (non-Telegram composer)
             }
             .frame(maxWidth: contentWidth)
@@ -3375,7 +3388,7 @@ struct ChatDetailView: View {
         // app-level controller when voice starts from the tray.
         voiceToggle
 
-        Button {
+        let sendButton = Button {
             if composerState == .generatingHere {
                 stopGeneration()
             } else {
@@ -3395,6 +3408,11 @@ struct ChatDetailView: View {
                   || (composerState == .idle
                       && inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                       && pendingImages.isEmpty && pendingDocs.isEmpty && pendingVideos.isEmpty && pendingAudio.isEmpty))
+        if composerState == .generatingHere {
+            sendButton.plainLabel("Stop")
+        } else {
+            sendButton.hoverCard("Send")
+        }
         }
     }
 
@@ -3663,7 +3681,7 @@ struct ChatDetailView: View {
             if let pcm = recorder.stop(), pcm.count >= 4 {
                 // The chips print the duration themselves; a name carrying it too read
                 // "Recording · 4s · 3.8s" and would land in the filename.
-                pendingAudio.append(ChatAudio(name: "Recording", pcm: pcm))
+                pendingAudio.append(ChatAudio(name: ChatAudio.recordingName, pcm: pcm))
             }
             return
         }
@@ -3875,7 +3893,7 @@ struct ChatDetailView: View {
                 .glassEffect(.regular.interactive(), in: .circle)
         }
         .buttonStyle(.plain)
-        .help("Jump to the latest message")
+        .hoverCard("Jump to the latest message")
         .padding(.bottom, 12)
     }
 
@@ -4470,7 +4488,7 @@ extension MessageBubble: Equatable {
         a.message == b.message && a.sources == b.sources && a.liveTokens == b.liveTokens
             && (a.onDelete == nil) == (b.onDelete == nil)
             && (a.onEdit == nil) == (b.onEdit == nil)
-            && (a.onRegenerate == nil) == (b.onRegenerate == nil)
+            && (a.onRegenerate == nil) == (b.onRegenerate == nil) && a.regenerateWarning == b.regenerateWarning
             && (a.onContinue == nil) == (b.onContinue == nil)
             && (a.onSelectRevision == nil) == (b.onSelectRevision == nil)
             && (a.onFork == nil) == (b.onFork == nil)
@@ -4501,6 +4519,7 @@ struct MessageBubble: View {
     /// the caller decides that, so the bubble itself doesn't need to know its
     /// position in the transcript.
     var onRegenerate: (() -> Void)?
+    var regenerateWarning: String?
     /// Hand this reply back to the model to finish. Present only on the last
     /// message, and only when it is continuable (`ContinueReply.isEligible`).
     var onContinue: (() -> Void)?
@@ -5072,11 +5091,12 @@ struct MessageBubble: View {
                                  action: onContinue)
                 }
                 if let onRegenerate {
-                    footerButton("arrow.clockwise", help: "Regenerate this reply (⌘R)",
+                    footerButton("arrow.clockwise", help: "Regenerate this reply", shortcut: "⌘R", warning: regenerateWarning,
                                  action: onRegenerate)
                 }
                 if let onDelete {
                     footerButton("trash", help: "Delete this turn from the conversation",
+                                 warning: "This can't be undone.",
                                  action: onDelete)
                 }
             }
@@ -5084,7 +5104,7 @@ struct MessageBubble: View {
             if let tps = message.tokensPerSecond, tps > 0 {
                 // The format moves to the producer: `StatPill` renders its
                 // strings verbatim, so a lookup of an already-built `"42 tok/sec"`
-                // could never match a `%lld` key. Same shape as `ComposerTip`.
+                // could never match a `%lld` key. Same shape as `HoverCard`.
                 let speed = L10n.format("%lld tok/sec", Int(tps))
                 StatPill(text: speed,
                          expanded: message.completionTokens.map {
@@ -5113,11 +5133,12 @@ struct MessageBubble: View {
             if let onFork {
                 // Flipped: this branches back from a message above you.
                 footerButton("arrow.trianglehead.branch",
-                             help: "Start a new chat from this message",
+                             help: "Start a new chat from this message", explainer: "This chat stays as it is.",
                              flipped: true, action: onFork)
             }
             if let onDelete {
                 footerButton("trash", help: "Delete this message from the conversation",
+                             warning: "This can't be undone.",
                              action: onDelete)
             }
         }
@@ -5128,9 +5149,10 @@ struct MessageBubble: View {
         .allowsHitTesting(isHovered)
     }
 
-    private func footerButton(_ icon: String, help: String, flipped: Bool = false,
-                              action: @escaping () -> Void) -> some View {
-        FooterIconButton(icon: icon, help: help, flipped: flipped, action: action)
+    private func footerButton(_ icon: String, help: String, explainer: String = "", shortcut: String? = nil, warning: String? = nil,
+                              flipped: Bool = false, action: @escaping () -> Void) -> some View {
+        FooterIconButton(icon: icon, help: help, explainer: explainer, shortcut: shortcut, warning: warning,
+                         flipped: flipped, action: action)
     }
 
     private func copyMessage() {
@@ -5143,6 +5165,9 @@ struct MessageBubble: View {
 private struct FooterIconButton: View {
     let icon: String
     let help: String
+    var explainer = ""
+    var shortcut: String? = nil
+    var warning: String? = nil
     var flipped = false
     let action: () -> Void
 
@@ -5156,7 +5181,7 @@ private struct FooterIconButton: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .help(L10n.text(help))
+        .hoverCard(help, explainer, shortcut: shortcut, warning: warning)
     }
 }
 
@@ -5167,6 +5192,7 @@ private struct FooterIconButton: View {
 private struct TurnEndFooter: View {
     let endedAt: Date
     var onRegenerate: (() -> Void)?
+    var regenerateWarning: String?
     let onDelete: () -> Void
 
     var body: some View {
@@ -5175,10 +5201,11 @@ private struct TurnEndFooter: View {
                      expanded: endedAt.formatted(date: .numeric, time: .shortened))
             HStack(spacing: 2) {
                 if let onRegenerate {
-                    FooterIconButton(icon: "arrow.clockwise", help: "Regenerate this reply (⌘R)",
+                    FooterIconButton(icon: "arrow.clockwise", help: "Regenerate this reply", shortcut: "⌘R", warning: regenerateWarning,
                                      action: onRegenerate)
                 }
                 FooterIconButton(icon: "trash", help: "Delete this turn from the conversation",
+                                 warning: "This can't be undone.",
                                  action: onDelete)
             }
             Spacer(minLength: 0)
@@ -5650,8 +5677,7 @@ private struct StopProcessButton: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .help(L10n.format("Stop background process %@", handle))
-        .accessibilityLabel(L10n.format("Stop background process %@", handle))
+        .hoverCard(.stopProcess(handle))
     }
 }
 
