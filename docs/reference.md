@@ -109,8 +109,18 @@ What a plugin's `AGENTS.md` leaves out: checkpoint layout, preprocessing contrac
 
 ### MiniMax-H3 (`minimax_h3`)
 
+To generate a soundtrack on a base FL2VA pack, send `video_to_audio: true` to `/v1/video/generations` with a prompt,
+width, height, `num_frames` and `init_video.frames` (base64 PNG or JPEG at that size, exactly 17k+5 frames).
+The response carries only a 32 kHz stereo soundtrack in the usual `audio_*` fields. The client keeps the picture and
+mixes the track. Repeat the last picture to reach the next supported count (120 → 124, 240 → 243, 360 → 362). Verify exactly
+`round(padded_frames × 40 / 24) × 800` stereo sample frames, then trim or zero-pad to `round(original_frames × 32000 / 24)`.
+Set `soundtrack_mlx_noise: true` only to compare staged MLX anchor and noise draws. It leaves the source video fixed.
+Use one window, up to 1 GiB of decoded RGB and 15 seconds at 24 fps (362 frames after padding). Admission also prices
+one row per UTF-8 prompt byte. Frozen video uses every denoising step and the exact audio clock.
+Omit `init_step`, input audio, keyframes, references, adapters and acceleration options.
+
 - Position coordinates are normalized by area on each axis, so the aspect ratio moves every one: raw indices give the wrong framing. RoPE covers 96 of the 128 head dims.
-- Video and audio have their own sigma shifts (12 and 3). The audio velocity is scaled by the ratio of the two clocks so both integrate on the video schedule; with Turbo it steps by the exact audio difference (`audioStepFactor`).
+- Video and audio have their own sigma shifts (12 and 3). The audio velocity is scaled by the ratio of the two clocks so both integrate on the video schedule; with Turbo or frozen video it steps by the exact audio difference (`audioStepFactor`).
 - The visual VAE is a transformer whose positions normalize over the extent it is given, so a tile is not a slice of an untiled pass. Its 5-token chunks with 2 of overlap are trained in.
 - The text encoder is cut at layer 50 and its output is not normalized; ids are raw, with no chat template.
 - AdaLN is computed once per request over the schedule's timesteps, then its weights are freed (`precomputeAdaln`); a LoRA on it must attach first. A Turbo file must attach every module it ships; a style LoRA must attach at least one.

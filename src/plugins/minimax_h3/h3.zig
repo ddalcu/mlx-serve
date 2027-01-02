@@ -54,6 +54,7 @@ const gen_sse = @import("../../sdk/media/progress.zig");
 pub const h3v = @import("vision.zig");
 pub const audio_mod = @import("audio.zig");
 const ops = @import("../../mlx/ops.zig");
+const staged_rng = @import("staged_noise.zig");
 const qwen3_te = @import("../../sdk/blocks/text_encoders/qwen3.zig");
 const rope_blk = @import("../../sdk/blocks/dit/rope.zig");
 const timestep_blk = @import("../../sdk/blocks/dit/timestep.zig");
@@ -1993,6 +1994,7 @@ pub const TimestepPlan = struct {
 /// PDD student's grid ends at 0.999).
 pub const StepClock = struct {
     clean_audio: bool = false,
+    clean_video: bool = false,
     visual: f64 = VISUAL_COND_TIMESTEP,
     audio: f64 = AUDIO_COND_TIMESTEP,
     max_t: f64 = 1.0,
@@ -2046,7 +2048,9 @@ pub fn buildTimestepPlan(
         .ref_audio => has_aud_cond = true,
         else => {},
     };
+    if (aug.clean_video and has_aud_cond) return error.FrozenVideoWithAudioReference;
     TimePair.add(&uniq, &n, video);
+    if (aug.clean_video) TimePair.add(&uniq, &n, .same(1));
     if (layout.audio_t > 0 or layout.audio_update.len > 0) TimePair.add(&uniq, &n, audio);
     if (has_vis_cond) TimePair.add(&uniq, &n, vis_cond);
     if (has_aud_cond) TimePair.add(&uniq, &n, aud_cond);
@@ -2069,7 +2073,8 @@ pub fn buildTimestepPlan(
     for (layout.segments) |seg| {
         if (seg.end == seg.start) continue; // an image layout's empty audio segment
         const t = switch (seg.kind) {
-            .text, .video => video,
+            .text => video,
+            .video => if (aug.clean_video) TimePair.same(1) else video,
             .audio => audio,
             .cond, .ref_img => vis_cond,
             .ref_audio => aud_cond,
@@ -3823,6 +3828,7 @@ pub const RefMedia = struct {
 };
 
 pub const GenRequest = struct {
+    staged_noise: bool = false,
     driving_audio: ?mlx.mlx_array = null,
     motions: []const []const u8 = &.{},
     motion_starts: []const u32 = &.{0},
@@ -3899,8 +3905,9 @@ pub const InitClip = struct {
     waveform: ?mlx.mlx_array = null,
     /// The waveform is the silent stand-in for a request that sent no soundtrack, not one the client sent.
     silent: bool = false,
-    /// In [1, steps - 1].
+    /// Zero for a frozen target, otherwise in [1, steps - 1].
     step: u32,
+    freeze_video: bool = false,
 
     /// Where the clip's audio rows come from, as the encode and init_step log lines say it.
     pub fn soundtrackSource(c: InitClip) enum { sent, silence, none } {
@@ -3949,6 +3956,11 @@ pub fn audioStepFactor(turbo: bool, sigma_cur: f64, sigma_next: f64, shift_v: f6
     const sa_c = timeShiftSigma(sigma_cur, shift_v, shift_a);
     const sa_n = timeShiftSigma(sigma_next, shift_v, shift_a);
     return (sa_n - sa_c) / timeShiftSlope(@max(sigma_cur, 1e-6), shift_v, shift_a);
+}
+
+// A fixed picture has its own audio scheduler even on a non-distilled checkpoint.
+fn audioAdvance(distilled: bool, frozen: bool, cur: f64, next: f64, video: f64, audio: f64) f64 {
+    return audioStepFactor(distilled or frozen, cur, next, video, audio);
 }
 
 /// The slope the step cache divides a forward's audio velocity by: the one that forward was scaled
@@ -4192,6 +4204,31 @@ const LapClock = struct {
     }
 };
 
+fn stagedVideoNoise(channels: u32, t: u32, h: u32, w: u32, seed: u64, s: S) !mlx.mlx_array {
+    // One draw for the concatenated conditions precedes the video, which is drawn before packing.
+    const raw = try staged_rng.normal(&.{ 1, @intCast(channels), @intCast(t), @intCast(h), @intCast(w) }, seed, 1, s);
+    defer _ = mlx.mlx_array_free(raw);
+    return patchifyVideo(raw, s);
+}
+
+fn conditionRows(cat: mlx.mlx_array, seed: u64, use_staged: bool, s: S) !mlx.mlx_array {
+    const noise = if (use_staged)
+        try staged_rng.normal(mlx.getShape(cat), seed, 0, s)
+    else
+        try randomNormal(mlx.getShape(cat), seed, .float32, s);
+    defer _ = mlx.mlx_array_free(noise);
+    const t: f32 = @floatCast(VISUAL_COND_TIMESTEP);
+    const aug = try scalarLike(t, cat, s);
+    defer _ = mlx.mlx_array_free(aug);
+    const one_m = try scalarLike(if (use_staged) 1 - t else @floatCast(1.0 - VISUAL_COND_TIMESTEP), cat, s);
+    defer _ = mlx.mlx_array_free(one_m);
+    const ra = try mulA(cat, aug, s);
+    defer _ = mlx.mlx_array_free(ra);
+    const na = try mulA(noise, one_m, s);
+    defer _ = mlx.mlx_array_free(na);
+    return addA(ra, na, s);
+}
+
 pub fn randomNormal(shape: []const c_int, seed: u64, dt: mlx.mlx_dtype, s: S) !mlx.mlx_array {
     var key = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(key);
@@ -4351,7 +4388,11 @@ pub fn generate(
         r.in_use = false;
     };
     // Audio rows left at pure noise would run from init_step with a mid-schedule audio timestep.
-    if (req.init) |ic| if (ic.waveform == null and paths.audio_vae != null) return error.InitClipNoSoundtrack;
+    if (req.init) |ic| {
+        if (ic.freeze_video) {
+            if (paths.audio_vae == null or ic.waveform != null or ic.step != 0) return error.BadFrozenVideo;
+        } else if (ic.waveform == null and paths.audio_vae != null) return error.InitClipNoSoundtrack;
+    }
     if (req.chain_windows > 1) {
         if (req.init != null) return error.InitClipChained;
         return generateChain(allocator, io, paths, req, progress, s);
@@ -4528,6 +4569,8 @@ fn generateOne(
     defer allocator.free(ref_blocks);
     for (req.refs, 0..) |m, i| ref_blocks[i] = refBlockFor(m.ref);
 
+    const frozen = if (req.init) |ic| ic.freeze_video else false;
+    const source_progress = if (frozen) progress else null;
     var anchors_buf: [2]KeyframeAnchor = undefined;
     var anchors: []const KeyframeAnchor = &.{};
     if (req.keyframes.len > 0 or req.refs.len > 0) {
@@ -4565,7 +4608,11 @@ fn generateOne(
             }
             for (req.keyframes, 0..) |kf, ki| {
                 anchors_buf[ki] = kf.anchor;
-                const lat = try enc.?.encodeImage(kf.pixels, req.encode_lift, allocator, s);
+                if (source_progress) |p| p.emit("Encoding first frame", 0, req.steps);
+                const lat = if (req.staged_noise)
+                    try enc.?.encodeStagedAnchor(kf.pixels, ki, req.encode_lift, allocator, s, source_progress)
+                else
+                    try enc.?.encodeVideoProgress(kf.pixels, req.encode_lift, allocator, s, source_progress);
                 defer _ = mlx.mlx_array_free(lat);
                 try rows_list.append(allocator, try patchifyVideo(lat, s));
             }
@@ -4624,22 +4671,7 @@ fn generateOne(
         if (rows_list.items.len > 0) {
             const cat = if (rows_list.items.len == 1) try contig(rows_list.items[0], s) else try concat(rows_list.items, 0, s);
             defer _ = mlx.mlx_array_free(cat);
-            // Condition noise augmentation: r = aug*r + (1-aug)*noise, aug
-            // 0.999, CONSTANT for the whole generation (the reference restarts
-            // the same RNG stream every forward, which is the same thing). mlx
-            // RNG, not torch's — seeds are not portable across implementations,
-            // the same class as the initial latents.
-            const noise = try randomNormal(mlx.getShape(cat), req.seed, mlx.mlx_dtype.float32, s);
-            defer _ = mlx.mlx_array_free(noise);
-            const aug = try scalarLike(@floatCast(VISUAL_COND_TIMESTEP), cat, s);
-            defer _ = mlx.mlx_array_free(aug);
-            const one_m = try scalarLike(@floatCast(1.0 - VISUAL_COND_TIMESTEP), cat, s);
-            defer _ = mlx.mlx_array_free(one_m);
-            const ra = try mulA(cat, aug, s);
-            defer _ = mlx.mlx_array_free(ra);
-            const na2 = try mulA(noise, one_m, s);
-            defer _ = mlx.mlx_array_free(na2);
-            cond_rows = try addA(ra, na2, s);
+            cond_rows = try conditionRows(cat, req.seed, req.staged_noise, s);
             try mlx.check(mlx.mlx_array_eval(cond_rows.?));
         }
         _ = mlx.mlx_clear_cache();
@@ -4663,7 +4695,7 @@ fn generateOne(
     };
     if (req.init) |ic| {
         if (req.pdd != null) return error.InitClipOnPdd;
-        if (ic.step < 1 or ic.step >= req.steps) return error.InitStepOutOfRange;
+        if ((!frozen and ic.step == 0) or ic.step >= req.steps) return error.InitStepOutOfRange;
         var split = LapClock.init(io);
         var vload_ms: u64 = 0;
         var venc_ms: u64 = 0;
@@ -4675,7 +4707,8 @@ fn generateOne(
             defer venc.deinit();
             try venc.materialize();
             vload_ms = split.lapMs();
-            const lat = try venc.encodeVideo(ic.pixels, req.encode_lift, allocator, s);
+            if (source_progress) |p| p.emit("Encoding source video", 0, req.steps);
+            const lat = try venc.encodeVideoProgress(ic.pixels, req.encode_lift, allocator, s, source_progress);
             defer _ = mlx.mlx_array_free(lat);
             const ls = mlx.getShape(lat);
             if (ls[2] != shape.latent_t or ls[3] != lat_h or ls[4] != lat_w) return error.InitLatentShapeMismatch;
@@ -4842,6 +4875,12 @@ fn generateOne(
         te_ms,
     });
 
+    // A cold set is credited only after loading the DiT. Don't strand an unbilled encoder.
+    if (frozen and progress != null and progress.?.boundary()) {
+        if (req.resident) |r| if (r.dit == null) r.dropTextEncoder();
+        return error.Cancelled;
+    }
+
     // ── 4. DiT sampling ──
     var layout = try PackedLayout.initFull(allocator, te_len, shape.latent_t, lat_h, lat_w, shape.audio_t, anchors, shape.frame_count, ref_blocks);
     defer layout.deinit();
@@ -4853,9 +4892,16 @@ fn generateOne(
     const n_audio_rows: c_int = @intCast(shape.audio_t * 2);
 
     const vpatch: c_int = @intCast(req.geometry.dit.videoPatchDim());
-    var video_x = try randomNormal(&[_]c_int{ n_video_rows, vpatch }, req.seed, mlx.mlx_dtype.float32, s);
+    var video_x = if (req.staged_noise)
+        try stagedVideoNoise(req.geometry.dit.latents_dim, shape.latent_t, lat_h, lat_w, req.seed, s)
+    else
+        try randomNormal(&[_]c_int{ n_video_rows, vpatch }, req.seed, mlx.mlx_dtype.float32, s);
     defer _ = mlx.mlx_array_free(video_x);
-    var audio_x = try randomNormal(&[_]c_int{ n_audio_rows, @intCast(req.geometry.dit.audio_latents_dim) }, req.seed +% 1, mlx.mlx_dtype.float32, s);
+    const audio_shape = [_]c_int{ n_audio_rows, @intCast(req.geometry.dit.audio_latents_dim) };
+    var audio_x = if (req.staged_noise)
+        try staged_rng.normal(&audio_shape, req.seed, 2, s)
+    else
+        try randomNormal(&audio_shape, req.seed +% 1, mlx.mlx_dtype.float32, s);
     defer _ = mlx.mlx_array_free(audio_x);
 
     const max_t: f64 = if (req.pdd) |p| p.max_t else 1.0;
@@ -4883,7 +4929,12 @@ fn generateOne(
     }
     // init_video: the target rows start on the schedule at step k from the clip, the same seeded noise mixed in.
     const start_step: usize = if (req.init) |ic| ic.step else 0;
-    if (req.init) |ic| {
+    if (frozen) {
+        // The source occupies the target rows at t=1 throughout the audio trajectory.
+        const clean = try astype(init_video_rows.?, .float32, s);
+        _ = mlx.mlx_array_free(video_x);
+        video_x = clean;
+    } else if (req.init) |ic| {
         const sv = sigmas[ic.step];
         const sa = audioSigmaAt(sv, max_t, req.shift_video, req.shift_audio);
         const nv = try noisedAt(init_video_rows.?, video_x, sv, s);
@@ -4959,7 +5010,7 @@ fn generateOne(
         // precomputeAdaln. Default ON: it is what keeps the DiT residency at
         // ~22 GB instead of ~35 on the 8-bit pack.
         if (req.resident == null) {
-            const ts = try collectScheduleTs(allocator, &layout, sigmas[0 .. req.steps + 1], req.shift_video, req.shift_audio, .{ .max_t = max_t }, two_time);
+            const ts = try collectScheduleTs(allocator, &layout, sigmas[0 .. req.steps + 1], req.shift_video, req.shift_audio, .{ .max_t = max_t, .clean_video = frozen }, two_time);
             defer allocator.free(ts);
             try model.precomputeAdaln(ts, s);
             log.info("[minimax-h3] adaln precomputed for {d} timesteps; 13B modulation weights released\n", .{ts.len});
@@ -4988,7 +5039,8 @@ fn generateOne(
         // only on every k-th mid-schedule step and reuses the cached output
         // between — the branch is ~70% of a 768p step. Cache cost: one
         // [S, hidden] bf16 per block (~20 GB at 768p, ~1.4 GB at 256px).
-        const speed = req.speed;
+        // A fixed picture says nothing about the changing audio velocity.
+        const speed = if (frozen) resolveSpeed(false, false) else req.speed;
         log.info("[minimax-h3] speed recipe: step-cache {d:.3}, attn-broadcast k={d} (turbo={})\n", .{ speed.step_cache, speed.bcast_k, req.turbo });
         const bcast_k: u32 = speed.bcast_k;
         var attn_bcast: ?AttnBroadcast = if (bcast_k > 1) try AttnBroadcast.init(allocator, model.blocks.len) else null;
@@ -5098,7 +5150,7 @@ fn generateOne(
                 log.info("[minimax-h3] step {d}/{d} sigma {d:.4} (cached velocity, {d} ms)\n", .{ i + 1, req.steps, sigma, step_timer.lapMs() });
                 continue;
             }
-            const clock: StepClock = .{ .max_t = max_t, .endpoint = if (two_time) sigmas[i + 1] else null };
+            const clock: StepClock = .{ .max_t = max_t, .clean_video = frozen, .endpoint = if (two_time) sigmas[i + 1] else null };
             var plan = if (model.adaln_tables) |tt|
                 try buildTimestepPlanGlobal(allocator, &layout, sigma, req.shift_video, req.shift_audio, clock, tt.ts)
             else
@@ -5141,7 +5193,7 @@ fn generateOne(
             // above without a preview. A failed JPEG never fails the job.
             if (progress) |p| {
                 if (p.boundary()) return error.Cancelled;
-                tryEmitH3Preview(p, allocator, "Generating", @intCast(i + 1), req.steps, video_x, out.video, sigma, shape.latent_t, lat_h, lat_w, preview_first_frame, s);
+                if (!frozen) tryEmitH3Preview(p, allocator, "Generating", @intCast(i + 1), req.steps, video_x, out.video, sigma, shape.latent_t, lat_h, lat_w, preview_first_frame, s);
             }
 
             // Euler on the flat ODE: x += model_output * dsigma. The audio
@@ -5150,15 +5202,16 @@ fn generateOne(
             // turbo, where the audio advance is the EXACT mapped Δσa
             // (`audioStepFactor`): at 4-8 steps the first-order form
             // over-steps the audio clock by up to 2.5x on the last leg.
-            const dv = try scalarLike(@floatCast(dsigma), out.video, s);
-            defer _ = mlx.mlx_array_free(dv);
-            const stepv = try mulA(out.video, dv, s);
-            defer _ = mlx.mlx_array_free(stepv);
-            const nv = try addA(video_x, stepv, s);
-            _ = mlx.mlx_array_free(video_x);
-            video_x = nv;
-
-            const da = try scalarLike(@floatCast(max_t * audioStepFactor(distilled, unit, sigmas[i + 1] / max_t, req.shift_video, req.shift_audio)), out.audio, s);
+            if (!frozen) {
+                const dv = try scalarLike(@floatCast(dsigma), out.video, s);
+                defer _ = mlx.mlx_array_free(dv);
+                const stepv = try mulA(out.video, dv, s);
+                defer _ = mlx.mlx_array_free(stepv);
+                const nv = try addA(video_x, stepv, s);
+                _ = mlx.mlx_array_free(video_x);
+                video_x = nv;
+            }
+            const da = try scalarLike(@floatCast(max_t * audioAdvance(distilled, frozen, unit, sigmas[i + 1] / max_t, req.shift_video, req.shift_audio)), out.audio, s);
             defer _ = mlx.mlx_array_free(da);
             const stepa = try mulA(out.audio, da, s);
             defer _ = mlx.mlx_array_free(stepa);
@@ -5204,24 +5257,28 @@ fn generateOne(
     log.info("[minimax-h3] sampling done in {d} ms, DiT released\n", .{phase_timer.lapMs()});
 
     // ── 4. VAE decode ──
-    // Unpatchify the video rows back to a latent volume: rows are
-    // (t, h/2, w/2) major with C*2*2 per row.
-    const zlat = try unpatchifyVideoRows(video_x, shape.latent_t, lat_h, lat_w, s);
-    errdefer _ = mlx.mlx_array_free(zlat);
-
-    if (progress) |p| p.emit("Decoding video", req.steps, req.steps);
-    _ = phase_timer.lapMs();
     var local = Resident.init(allocator);
     defer if (req.resident == null) {
         _ = local.release();
     };
     const codecs = req.resident orelse &local;
-    const dec = try codecs.videoDecoder(paths.vae, req.geometry.vae, .bfloat16, s);
-    const pixels = try vae_mod.decode(dec, zlat, req.fast_decode, allocator, s);
+    var zlat: ?mlx.mlx_array = null;
+    errdefer if (zlat) |z| {
+        _ = mlx.mlx_array_free(z);
+    };
+    const pixels: mlx.mlx_array = if (frozen) .{} else blk: {
+        zlat = try unpatchifyVideoRows(video_x, shape.latent_t, lat_h, lat_w, s);
+        if (progress) |p| p.emit("Decoding video", req.steps, req.steps);
+        _ = phase_timer.lapMs();
+        const dec = try codecs.videoDecoder(paths.vae, req.geometry.vae, .bfloat16, s);
+        const decoded = try vae_mod.decode(dec, zlat.?, req.fast_decode, allocator, s);
+        errdefer _ = mlx.mlx_array_free(decoded);
+        try mlx.check(mlx.mlx_array_eval(decoded));
+        _ = mlx.mlx_clear_cache();
+        log.info("[minimax-h3] video decoded in {d} ms (load+decode)\n", .{phase_timer.lapMs()});
+        break :blk decoded;
+    };
     errdefer _ = mlx.mlx_array_free(pixels);
-    try mlx.check(mlx.mlx_array_eval(pixels));
-    _ = mlx.mlx_clear_cache();
-    log.info("[minimax-h3] video decoded in {d} ms (load+decode)\n", .{phase_timer.lapMs()});
 
     const audio_latent = try audioRowsToLatent(audio_x, shape.audio_t, s);
     errdefer _ = mlx.mlx_array_free(audio_latent);
@@ -5231,13 +5288,14 @@ fn generateOne(
     if (paths.audio_vae) |apath| {
         if (progress) |p| p.emit("Decoding audio", req.steps, req.steps);
         const wave = try audio_mod.decode(allocator, try codecs.audioWeights(apath), audio_latent, dt, s);
+        errdefer _ = mlx.mlx_array_free(wave);
         try mlx.check(mlx.mlx_array_eval(wave));
         audio_wave = wave;
         _ = mlx.mlx_clear_cache();
         log.info("[minimax-h3] audio decoded: {d} samples/ch at {d} Hz ({d} ms)\n", .{ mlx.getShape(wave)[1], audio_mod.SAMPLE_RATE, phase_timer.lapMs() });
     }
 
-    const pshape = mlx.getShape(pixels);
+    const pshape = mlx.getShape(if (frozen) req.init.?.pixels else pixels);
     return .{
         .pixels = pixels,
         .video_latent = zlat,
@@ -5263,7 +5321,7 @@ pub const CHAIN_OVERLAP_SAMPLES: usize = audio_mod.SAMPLE_RATE / FPS;
 /// [1,3,F,H,W] -> [1,3,hi-lo,H,W]. The frame slice is never row-contiguous
 /// (channel planes are strided across it), so `contig` materializes a REAL
 /// copy and the window's 0.7 GB pixel buffer is not pinned by a view.
-fn sliceFrames(x: mlx.mlx_array, lo: c_int, hi: c_int, s: S) !mlx.mlx_array {
+pub fn sliceFrames(x: mlx.mlx_array, lo: c_int, hi: c_int, s: S) !mlx.mlx_array {
     const shp = mlx.getShape(x);
     const start = [_]c_int{ 0, 0, lo, 0, 0 };
     const stop = [_]c_int{ shp[0], shp[1], hi, shp[3], shp[4] };
@@ -5726,6 +5784,11 @@ fn pixelBytes(allocator: std.mem.Allocator, pixels: mlx.mlx_array, s: S) ![]u8 {
     return allocator.dupe(u8, raw[0..n]);
 }
 
+pub fn checkSoundtrackShape(shape: []const c_int, frames: u32) !void {
+    const count = audio_mod.outputSamples(geometry.temporalShape(frames).audio_t);
+    if (shape.len != 2 or shape[0] != 2 or shape[1] != count) return error.BadSoundtrackShape;
+}
+
 /// Stereo [2, L] f32 -> interleaved little-endian 16-bit PCM. Caller owns.
 pub fn audioToPcm16(allocator: std.mem.Allocator, wave: mlx.mlx_array, s: S) ![]u8 {
     const t = try transpose(wave, &[_]c_int{ 1, 0 }, s);
@@ -5737,9 +5800,14 @@ pub fn audioToPcm16(allocator: std.mem.Allocator, wave: mlx.mlx_array, s: S) ![]
     try mlx.check(mlx.mlx_array_eval(f));
     const n: usize = @intCast(mlx.mlx_array_size(f));
     const raw = mlx.mlx_array_data_float32(f) orelse return error.NoAudioData;
-    const out = try allocator.alloc(u8, n * 2);
+    return pcm16Bytes(allocator, raw[0..n]);
+}
+
+fn pcm16Bytes(allocator: std.mem.Allocator, raw: []const f32) ![]u8 {
+    const out = try allocator.alloc(u8, raw.len * 2);
     errdefer allocator.free(out);
-    for (0..n) |i| {
+    for (0..raw.len) |i| {
+        if (!std.math.isFinite(raw[i])) return error.NonfiniteAudio;
         // The vocoder already clamps to [-1,1]; clamp again so a future change
         // upstream cannot wrap a sample to the opposite rail.
         const v = std.math.clamp(raw[i], -1.0, 1.0);
@@ -9631,4 +9699,80 @@ test "minimax_h3 releases resident codecs even after partial load" {
     try std.testing.expect(r.held());
     _ = r.release();
     try std.testing.expect(r.audio_vae == null and r.video_decoder == null and !r.held());
+}
+
+test "minimax_h3 video_to_audio pins only the picture in the modulation table" {
+    const a = testing.allocator;
+    var l = try PackedLayout.initFull(a, 6, 2, 8, 8, 3, &.{.first}, 5, &.{});
+    defer l.deinit();
+    const sigmas = [_]f64{ 1, 0.5, 0 };
+    const clock = StepClock{ .clean_video = true };
+    const ts = try collectScheduleTs(a, &l, &sigmas, 12, 3, clock, false);
+    defer a.free(ts);
+    for (sigmas[0..2]) |sigma| {
+        var plan = try buildTimestepPlanGlobal(a, &l, sigma, 12, 3, clock, ts);
+        defer plan.deinit();
+        try testing.expectEqual(VISUAL_COND_TIMESTEP, ts[plan.timestepRow(l.segments[1])].t);
+        try testing.expectEqual(1.0, ts[plan.timestepRow(l.videoSegment())].t);
+        try testing.expectEqual(1.0 - sigma, ts[plan.timestepRow(l.segments[0])].t);
+        try testing.expectEqual(1.0 - timeShiftSigma(sigma, 12, 3), ts[plan.timestepRow(l.audioSegment())].t);
+    }
+}
+
+test "minimax h3: frozen picture follows every interval of the independent audio clock" {
+    const a = std.testing.allocator;
+    for ([_]u32{ 2, 4, 30 }) |steps| {
+        const video = try sigmaSchedule(a, steps, 12);
+        defer a.free(video);
+        const audio = try sigmaSchedule(a, steps, 3);
+        defer a.free(audio);
+        for (0..steps) |i| {
+            const factor = audioAdvance(false, true, video[i], video[i + 1], 12, 3);
+            try testing.expectApproxEqAbs(audio[i + 1] - audio[i], factor * timeShiftSlope(video[i], 12, 3), 1e-12);
+            try testing.expectEqual(video[i + 1] - video[i], audioAdvance(false, false, video[i], video[i + 1], 12, 3));
+        }
+    }
+}
+
+test "minimax_h3 soundtrack requires complete stereo hops and finite samples before conversion" {
+    try checkSoundtrackShape(&.{ 2, 74400 }, 56);
+    try checkSoundtrackShape(&.{ 2, 165600 }, 124);
+    for ([_][]const c_int{ &.{74400}, &.{ 1, 74400 }, &.{ 2, 74399 }, &.{ 2, 74401 } }) |shape|
+        try std.testing.expectError(error.BadSoundtrackShape, checkSoundtrackShape(shape, 56));
+    const a = std.testing.allocator;
+    for ([_]f32{ std.math.nan(f32), std.math.inf(f32), -std.math.inf(f32) }) |value|
+        try std.testing.expectError(error.NonfiniteAudio, pcm16Bytes(a, &.{ 0, value }));
+    const pcm = try pcm16Bytes(a, &.{ -2, 2 });
+    defer a.free(pcm);
+    try std.testing.expectEqualSlices(u8, &.{ 1, 128, 255, 127 }, pcm);
+}
+
+test "minimax_h3 staged MLX conditioning and first update match the Python oracle" {
+    const path = envStr("MINIMAX_H3_NOISE_FIXTURE") orelse return error.SkipZigTest;
+    const a = testing.allocator;
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var g = ops.Graph.init(a, s);
+    defer g.deinit();
+    var fx = try model_mod.loadWeightsSingleFile(a, path);
+    defer fx.deinit();
+    const moments = fx.get("moments") orelse return error.MissingFixtureTensor;
+    var parts: [2]mlx.mlx_array = undefined;
+    for (&parts, 0..) |*part, i| {
+        const sample = try @import("vae.zig").stagedPosterior(&g, moments, .anchor, i);
+        part.* = try g.adopt(try patchifyVideo(sample, s));
+    }
+    const anchors = try g.concat(&parts, 0);
+    try expectClose(anchors, fx.get("anchors") orelse return error.MissingFixtureTensor, 0.0001, s);
+    const condition = try g.adopt(try conditionRows(anchors, 37, true, s));
+    try expectClose(condition, fx.get("condition") orelse return error.MissingFixtureTensor, 0.0001, s);
+    const video = try g.adopt(try stagedVideoNoise(24, 2, 2, 2, 37, s));
+    try expectClose(video, fx.get("video") orelse return error.MissingFixtureTensor, 1e-5, s);
+    const audio = try g.adopt(try staged_rng.normal(&.{ 16, 32 }, 37, 2, s));
+    try expectClose(audio, fx.get("audio") orelse return error.MissingFixtureTensor, 1e-5, s);
+    const sigmas = try sigmaSchedule(a, 15, SIGMA_SHIFT_VIDEO);
+    defer a.free(sigmas);
+    // The DiT negates the prediction before the sampler multiplies by delta sigma.
+    const first = try g.add(video, try g.mulScalar(anchors, @floatCast(sigmas[0] - sigmas[1])));
+    try expectClose(first, fx.get("first") orelse return error.MissingFixtureTensor, 1e-5, s);
 }

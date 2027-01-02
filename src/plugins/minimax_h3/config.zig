@@ -284,7 +284,7 @@ pub fn billLoad(dir: *const abi.PackDir, m: *const abi.Machine) callconv(.c) u64
 /// What a video VAE encode holds beside the VAE and its lifted pool: one tile pass, and the clip's own copies for an
 /// init_video clip (keyframes and references are small beside a pass).
 pub fn encodeHeldBytes(width: u32, height: u32, frames: u32) u64 {
-    return h3.encodePassBytes() + h3.encodeClipBytes(width, height, frames);
+    return h3.encodePassBytes() +| h3.encodeClipBytes(width, height, frames);
 }
 
 /// The pool an encode may lift to inside a plan that has `room` and holds `held` beside the lift, never past `billed`.
@@ -307,7 +307,9 @@ pub fn billRequest(dir: *const abi.PackDir, m: *const abi.Machine, body: abi.Str
     const c = initCanvas(body.slice()) orelse return 0;
     const held = encodeHeldBytes(c.width, c.height, h3.temporalShape(c.frames).frame_count);
     const vae = dir.fileBytes("video_vae.safetensors");
-    return @max(billLoad(dir, m), vae + held + billedEncodeLift(vae, held, m));
+    if (held > std.math.maxInt(u64) - vae) return std.math.maxInt(u64);
+    const text = if (c.frozen) c.prompt_bytes * ROW_BYTES else 0;
+    return @max(billLoad(dir, m) +| text, vae + held +| billedEncodeLift(vae, held, m));
 }
 
 /// The pack's file sizes a plan prices.
@@ -382,7 +384,31 @@ pub fn plan(in: PlanIn) Plan {
     };
 }
 
-const InitCanvas = struct { width: u32 = h3.DEFAULT_CANVAS.w, height: u32 = h3.DEFAULT_CANVAS.h, frames: u32 = h3.DEFAULT_FRAMES };
+// Consume every fragment of an escaped key even when it is too long to be a known field.
+// For a prompt only the decoded UTF-8 length matters, as a conservative token bound.
+fn stringBytes(sc: *std.json.Scanner, buf: []u8) ?usize {
+    var n: usize = 0;
+    while (true) {
+        const token = sc.next() catch return null;
+        const part: []const u8 = switch (token) {
+            .string, .partial_string => |s| s,
+            .partial_string_escaped_1 => &token.partial_string_escaped_1,
+            .partial_string_escaped_2 => &token.partial_string_escaped_2,
+            .partial_string_escaped_3 => &token.partial_string_escaped_3,
+            .partial_string_escaped_4 => &token.partial_string_escaped_4,
+            else => return null,
+        };
+        if (n + part.len <= buf.len) @memcpy(buf[n..][0..part.len], part);
+        n += part.len;
+        if (token == .string) return n;
+    }
+}
+
+fn promptBytes(sc: *std.json.Scanner) ?u64 {
+    return stringBytes(sc, &.{}) orelse return null;
+}
+
+const InitCanvas = struct { prompt_bytes: u64 = 0, frozen: bool = false, width: u32 = h3.DEFAULT_CANVAS.w, height: u32 = h3.DEFAULT_CANVAS.h, frames: u32 = h3.DEFAULT_FRAMES };
 
 /// The canvas of a body that carries `init_video`, read without copying its frames; null without one.
 fn initCanvas(body: []const u8) ?InitCanvas {
@@ -392,20 +418,23 @@ fn initCanvas(body: []const u8) ?InitCanvas {
     if ((sc.next() catch return null) != .object_begin) return null;
     var c: InitCanvas = .{};
     var has_init = false;
-    while (true) {
-        const key = switch (sc.next() catch return null) {
-            .string => |k| k,
-            else => break,
-        };
+    var key_buf: [16]u8 = undefined;
+    while ((sc.peekNextTokenType() catch return null) != .object_end) {
+        const len = stringBytes(&sc, &key_buf) orelse return null;
+        const key = if (len <= key_buf.len) key_buf[0..len] else "";
         const field: ?*u32 = if (std.mem.eql(u8, key, "width")) &c.width else if (std.mem.eql(u8, key, "height")) &c.height else if (std.mem.eql(u8, key, "num_frames")) &c.frames else null;
         if (field) |f| {
-            switch (sc.next() catch return null) {
-                .number => |n| f.* = std.fmt.parseInt(u32, n, 10) catch f.*,
-                .array_begin, .object_begin => return null,
-                else => {},
-            }
+            if ((sc.peekNextTokenType() catch return null) == .number) {
+                const token = sc.next() catch return null;
+                if (token == .number) f.* = std.fmt.parseInt(u32, token.number, 10) catch f.*;
+            } else sc.skipValue() catch return null;
             continue;
         }
+        if (std.mem.eql(u8, key, "prompt") and (sc.peekNextTokenType() catch return null) == .string) {
+            c.prompt_bytes = promptBytes(&sc) orelse return null;
+            continue;
+        }
+        if (std.mem.eql(u8, key, "video_to_audio")) c.frozen = (sc.peekNextTokenType() catch return null) == .true;
         if (std.mem.eql(u8, key, "init_video")) has_init = (sc.peekNextTokenType() catch return null) != .null;
         sc.skipValue() catch return null;
     }
@@ -792,4 +821,27 @@ test "h3 plan: stock 768x448 REF2VA image+video request bills user refs on singl
     const chained_rows = worstChainRows(768, 448, 124, 0, false, 2, true, &refs, true);
     try std.testing.expectEqual(single_rows + 2426, chained_rows);
     try std.testing.expectEqual(single_held, requestEncodeHeld(768, 448, 124, false, 2, true, &refs));
+}
+
+test "minimax_h3 video_to_audio prices prompt rows without counting uploaded frames" {
+    const mem: @import("../../sdk/testing/fixture.zig").MemDir = .{ .files = &.{} };
+    const d = mem.packDir();
+    const body = "{\"prompt\":\"" ++ @as([32768]u8, @splat('x')) ++ "\",\"width\":32,\"height\":32,\"num_frames\":5,\"init_video\":{\"frames\":[]},\"video_to_audio\":true}";
+    try std.testing.expect(billRequest(&d, &.{}, .of(body)) >= 32768 * ROW_BYTES);
+}
+
+test "minimax_h3 video_to_audio: escaped names and oversized unknown keys keep the full bill" {
+    const mem: @import("../../sdk/testing/fixture.zig").MemDir = .{ .files = &.{} };
+    const d = mem.packDir();
+    const escaped = "{\"" ++ @as([1800]u8, @bitCast(@as([300][6]u8, @splat("\\u0061".*)))) ++ "\":0," ++
+        \\"init_\u0076ideo":{"frames":[]},"video_to_\u0061udio":true,"width":32,"height":32,"num_frames":5,
+    ++ "\"\\u0070rompt\":\"" ++ @as([32768]u8, @splat('x')) ++ "\"}";
+    try std.testing.expect(billRequest(&d, &.{}, .of(escaped)) >= 32768 * ROW_BYTES);
+}
+
+test "minimax_h3 video_to_audio admission saturates before an impossible canvas can wrap" {
+    const mem: @import("../../sdk/testing/fixture.zig").MemDir = .{ .files = &.{.{ .name = "video_vae.safetensors", .bytes = "v" }} };
+    const d = mem.packDir();
+    const body = "{\"width\":4294967295,\"height\":4294967295,\"num_frames\":124,\"init_video\":{\"frames\":[]},\"video_to_audio\":true}";
+    try std.testing.expectEqual(std.math.maxInt(u64), billRequest(&d, &.{}, .of(body)));
 }

@@ -29,11 +29,24 @@ pub fn members(a: std.mem.Allocator, frames: u32, height: u32, width: u32, fps: 
     try appendB64(a, &out, rgb);
     try out.append(a, '"');
     if (audio) |x| {
-        try out.print(a, ",\"audio_sample_rate\":{d},\"audio_channels\":{d},\"audio_format\":\"pcm_s16le\",\"audio_data\":\"", .{ x.sample_rate, x.channels });
-        try appendB64(a, &out, x.pcm16);
-        try out.append(a, '"');
+        try out.append(a, ',');
+        try appendAudio(a, &out, x);
     }
     return out.toOwnedSlice(a);
+}
+
+/// Audio fields only for a video-to-audio request. Caller frees.
+pub fn soundtrack(a: std.mem.Allocator, audio: Audio) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    try appendAudio(a, &out, audio);
+    return out.toOwnedSlice(a);
+}
+
+fn appendAudio(a: std.mem.Allocator, out: *std.ArrayList(u8), x: Audio) !void {
+    try out.print(a, "\"audio_sample_rate\":{d},\"audio_channels\":{d},\"audio_format\":\"pcm_s16le\",\"audio_data\":\"", .{ x.sample_rate, x.channels });
+    try appendB64(a, out, x.pcm16);
+    try out.append(a, '"');
 }
 
 /// f32 samples in [-1, 1] (clamped) as PCM16 little-endian bytes. Caller frees.
@@ -88,4 +101,10 @@ test "pcm16le converts, clamps, and is little-endian" {
     try testing.expectEqual(@as(i16, 32767), read(bytes, 3)); // 2.0 clamps to 1.0
     try testing.expectEqual(@as(i16, -32767), read(bytes, 4)); // -2.0 clamps to -1.0
     try testing.expectEqual(@as(i16, @intFromFloat(@round(0.5 * 32767.0))), read(bytes, 5));
+}
+
+test "video out: a generated soundtrack omits all video fields" {
+    const m = try soundtrack(testing.allocator, .{ .sample_rate = 32000, .channels = 2, .pcm16 = &.{ 0, 1, 2, 3 } });
+    defer testing.allocator.free(m);
+    try testing.expectEqualStrings("\"audio_sample_rate\":32000,\"audio_channels\":2,\"audio_format\":\"pcm_s16le\",\"audio_data\":\"AAECAw==\"", m);
 }
